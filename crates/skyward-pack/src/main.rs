@@ -11,6 +11,9 @@ mod described;
 
 use skyward_bootimg::{BootImage, Ramdisk};
 
+/// Default Marble recovery partition size (100 MiB).
+const MARBLE_RECOVERY_PARTITION_BYTES: usize = 104_857_600;
+
 /// Builds Skyward recovery images from a device's own stock images.
 #[derive(Parser)]
 #[command(name = "skyward-pack")]
@@ -30,8 +33,51 @@ enum Cmd {
     Repack { image: PathBuf, out: PathBuf },
     /// Refresh an audited Marble r2, retaining the original init and HAL environment.
     MarbleRefresh {
-        base: PathBuf, binary: PathBuf, system_init: PathBuf, tools: PathBuf,
-        config: PathBuf, profiles: PathBuf, out: PathBuf,
+        base: PathBuf,
+        binary: PathBuf,
+        system_init: PathBuf,
+        tools: PathBuf,
+        config: PathBuf,
+        profiles: PathBuf,
+        out: PathBuf,
+    },
+    /// Package a 100 MiB 6.6-only Marble recovery partition image from a
+    /// kernel-less Marble recovery base and signed 6.6 modules compiled from
+    /// LazyBonesLZY/Marble-6.6-Porting.
+    Marble66 {
+        /// Kernel-less Marble recovery base image (r2, ota3, or stock Marble recovery).
+        #[arg(long)]
+        base: PathBuf,
+        /// Skyward recovery binary built for aarch64-linux-android.
+        #[arg(long)]
+        binary: PathBuf,
+        /// Statically linked skyward-system-init binary.
+        #[arg(long)]
+        system_init: PathBuf,
+        /// Statically linked skyward-tools binary (unpackbootimg + depmod + commands).
+        #[arg(long)]
+        tools: PathBuf,
+        /// Marble 6.6 device configuration (`devices/marble.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Profiles directory (`profiles/`).
+        #[arg(long)]
+        profiles: PathBuf,
+        /// Flat directory holding staged 6.6 `.ko` modules, `modules.dep`, and `modules.load`.
+        #[arg(long)]
+        modules_66: PathBuf,
+        /// Full partition size in bytes (defaults to 100 MiB = 104,857,600).
+        #[arg(long, default_value_t = MARBLE_RECOVERY_PARTITION_BYTES)]
+        partition_size: usize,
+        /// AVB rollback index override (defaults to base image rollback index or 1).
+        #[arg(long)]
+        rollback_index: Option<u64>,
+        /// Enable persistent diagnostic log on `/metadata`.
+        #[arg(long)]
+        diag: bool,
+        /// Output recovery.img path.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Join a kernel and another image's ramdisk into one boot image.
     Boot {
@@ -130,43 +176,123 @@ fn main() -> Result<()> {
         }
         Cmd::MarbleRefresh { base, binary, system_init, tools, config, profiles, out } => {
             let original = std::fs::read(&base)?;
-            ensure!(format!("{:x}", Sha256::digest(&original)) ==
-                    "da43d6881d586c4e8898844ae68d4a8a3a481c07204623c724ac79bbd3e89634", "unexpected Marble base");
+            ensure!(
+                format!("{:x}", Sha256::digest(&original))
+                    == "da43d6881d586c4e8898844ae68d4a8a3a481c07204623c724ac79bbd3e89634",
+                "unexpected Marble base"
+            );
             let mut img = BootImage::read(&base)?;
             ensure!(img.kernel.is_empty(), "expected kernel-less recovery");
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
             let stock_cfg = profiles.join("marble-510.toml");
-            for (file, series) in [(&config,"6.6"), (&stock_cfg,"5.10")] {
+            for (file, series) in [(&config, "6.6"), (&stock_cfg, "5.10")] {
                 let profile = skyward_config::DeviceConfig::load(file)?;
-                ensure!(profile.device.codename == "marble" && profile.modules.kernel_series.as_deref() == Some(series),
-                        "wrong module profile");
+                ensure!(
+                    profile.device.codename == "marble" && profile.modules.kernel_series.as_deref() == Some(series),
+                    "wrong module profile"
+                );
             }
             rd.replace(paths::RECOVERY, std::fs::read(binary)?)?;
             rd.replace(paths::SYSTEM_INIT, std::fs::read(system_init)?)?;
             rd.replace(paths::CONFIG, std::fs::read(config)?)?;
-            rd.add("skyward/marble-510.toml", 0o644, std::fs::read(stock_cfg)?)?;
+            upsert_file(&mut rd, "skyward/marble-510.toml", 0o644, std::fs::read(stock_cfg)?)?;
             rd.link("skyward/map", "system-init")?;
-            rd.add("system/bin/skyward-tools", 0o755, std::fs::read(tools)?)?;
+            upsert_file(&mut rd, "system/bin/skyward-tools", 0o755, std::fs::read(tools)?)?;
             for command in paths::COMMANDS {
                 rd.link(command, "skyward-tools")?;
             }
-            rd.link("system/bin/unpackbootimg","skyward-tools")?;
-            rd.link("system/bin/depmod","skyward-tools")?;
-            rd.add("skyward/load-marble.sh",0o750,std::fs::read(profiles.join("load-marble.sh"))?)?;
-            rd.add("init.recovery.qcom.rc",0o644,std::fs::read(profiles.join("init.recovery.qcom.rc"))?)?;
-            rd.add("init.recovery.marble.rc",0o644,std::fs::read(profiles.join("init.recovery.marble.rc"))?)?;
+            rd.link("system/bin/unpackbootimg", "skyward-tools")?;
+            rd.link("system/bin/depmod", "skyward-tools")?;
+            upsert_file(&mut rd, "skyward/load-marble.sh", 0o750, std::fs::read(profiles.join("load-marble.sh"))?)?;
+            merge_qcom_rc(&mut rd, &std::fs::read(profiles.join("init.recovery.qcom.rc"))?)?;
+            upsert_file(&mut rd, "init.recovery.marble.rc", 0o644, std::fs::read(profiles.join("init.recovery.marble.rc"))?)?;
             if rd.find(paths::MTP_RC).is_none() {
                 rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
             }
-            ensure!(rd.find("init.recovery.hardware.rc").is_some_and(|e|e.data.is_empty()),"unexpected hardware init");
-            rd.replace("init.recovery.hardware.rc",b"import /init.recovery.marble.rc\n".to_vec())?;
-            for (name,series) in [("stock","5.10"),("run6","6.6")] {
+            ensure!(rd.find("init.recovery.hardware.rc").is_some_and(|e| e.data.is_empty()), "unexpected hardware init");
+            rd.replace("init.recovery.hardware.rc", b"import /init.recovery.marble.rc\n".to_vec())?;
+            for (name, series) in [("stock", "5.10"), ("run6", "6.6")] {
                 let directory = profiles.join(name);
                 let at = format!("lib/modules/{series}");
                 add_driver_set(&mut rd, &directory, &at)?;
             }
             img.ramdisk = rd.encode()?;
             write(&out, &img, &img.to_bytes()?)
+        }
+        Cmd::Marble66 {
+            base,
+            binary,
+            system_init,
+            tools,
+            config,
+            profiles,
+            modules_66,
+            partition_size,
+            rollback_index,
+            diag,
+            out,
+        } => {
+            let original = std::fs::read(&base).with_context(|| format!("read {}", base.display()))?;
+            let mut img = BootImage::read(&base)?;
+            ensure!(img.kernel.is_empty(), "expected kernel-less Marble recovery base");
+            let profile = skyward_config::DeviceConfig::load(&config)?;
+            ensure!(
+                profile.device.codename == "marble" && profile.modules.kernel_series.as_deref() == Some("6.6"),
+                "expected Marble 6.6 device configuration in {}",
+                config.display()
+            );
+            verify_run6_coverage(&profiles.join("run6/modules.dep"), &modules_66)?;
+
+            let mut rd = Ramdisk::decode(&img.ramdisk)?;
+            ensure!(
+                rd.find("system/etc/recovery.fstab").is_some() && rd.find(paths::RECOVERY).is_some(),
+                "{} is not an Android recovery ramdisk",
+                base.display()
+            );
+            if rd.find("skyward-platform-binder").is_none() {
+                add_marble_runtime(&mut rd)?;
+                upsert_file(&mut rd, "skyward-data-readonly", 0o644, Vec::new())?;
+                upsert_file(&mut rd, "skyward-platform-binder", 0o644, Vec::new())?;
+            }
+
+            strip_marble_module_trees(&mut rd);
+
+            upsert_file(&mut rd, paths::RECOVERY, 0o755, std::fs::read(&binary)?)?;
+            upsert_file(&mut rd, paths::SYSTEM_INIT, 0o755, std::fs::read(&system_init)?)?;
+            upsert_file(&mut rd, paths::CONFIG, 0o644, std::fs::read(&config)?)?;
+            let stock_cfg = profiles.join("marble-510.toml");
+            if stock_cfg.is_file() {
+                upsert_file(&mut rd, "skyward/marble-510.toml", 0o644, std::fs::read(stock_cfg)?)?;
+            }
+            rd.link("skyward/map", "system-init")?;
+            upsert_file(&mut rd, "system/bin/skyward-tools", 0o755, std::fs::read(&tools)?)?;
+            for command in paths::COMMANDS {
+                rd.link(command, "skyward-tools")?;
+            }
+            rd.link("system/bin/unpackbootimg", "skyward-tools")?;
+            rd.link("system/bin/depmod", "skyward-tools")?;
+            upsert_file(&mut rd, "skyward/load-marble.sh", 0o750, std::fs::read(profiles.join("load-marble.sh"))?)?;
+            merge_qcom_rc(&mut rd, &std::fs::read(profiles.join("init.recovery.qcom.rc"))?)?;
+            upsert_file(&mut rd, "init.recovery.marble.rc", 0o644, std::fs::read(profiles.join("init.recovery.marble.rc"))?)?;
+            upsert_file(&mut rd, paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            if rd.find(paths::TASK_PROFILES).is_none() {
+                rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
+            }
+            upsert_file(&mut rd, "init.recovery.hardware.rc", 0o750, b"import /init.recovery.marble.rc\n".to_vec())?;
+            if diag {
+                upsert_file(&mut rd, "skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
+            } else {
+                rd.entries.retain(|e| e.name != "skyward-diag");
+            }
+
+            add_driver_set(&mut rd, &modules_66, "lib/modules/6.6")?;
+            img.ramdisk = rd.encode()?;
+            let bytes = img.to_bytes()?;
+            let rb = rollback_index
+                .or_else(|| avb::stock_rollback_index(&original))
+                .unwrap_or(1)
+                .max(1);
+            write(&out, &img, &avb::footed(&bytes, "recovery", partition_size, &Sha256::digest(&bytes), rb)?)
         }
         Cmd::Repack { image, out } => {
             let mut img = BootImage::read(&image)?;
@@ -217,10 +343,11 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
-            if rd.find("init.recovery.qcom.rc").is_none() {
-                rd.add("init.recovery.qcom.rc", 0o644, QCOM_RC.to_vec())?;
-            }
-            if let Some(hw) = rd.find("init.recovery.hardware.rc").map(|e| e.data.clone()) {
+            let had_qcom_rc = rd.find("init.recovery.qcom.rc").is_some();
+            merge_qcom_rc(&mut rd, QCOM_RC)?;
+            if !had_qcom_rc
+                && let Some(hw) = rd.find("init.recovery.hardware.rc").map(|e| e.data.clone())
+            {
                 let hw_text = String::from_utf8_lossy(&hw);
                 if !hw_text.contains("init.recovery.qcom.rc") {
                     let mut next = b"import /init.recovery.qcom.rc\n".to_vec();
@@ -263,12 +390,77 @@ fn main() -> Result<()> {
     }
 }
 
+/// Replace an existing regular file in `rd` or add it with `mode`.
+fn upsert_file(rd: &mut Ramdisk, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+    if rd.find(name).is_some() {
+        rd.replace(name, data)
+    } else {
+        rd.add(name, mode, data)
+    }
+}
+
+/// Preserve stock Qualcomm recovery `init.recovery.qcom.rc` rules (such as
+/// `/dev/block/bootdevice` symlink and USB peripheral mode) while idempotently
+/// appending Skyward's CPU, UFS, and block-queue performance boost.
+fn merge_qcom_rc(rd: &mut Ramdisk, tuning: &[u8]) -> Result<()> {
+    const MARKER: &[u8] = b"policy0/scaling_governor performance";
+    if let Some(existing) = rd.find("init.recovery.qcom.rc").map(|e| e.data.clone()) {
+        if !existing.windows(MARKER.len()).any(|w| w == MARKER) {
+            let mut merged = existing;
+            if !merged.ends_with(b"\n") {
+                merged.push(b'\n');
+            }
+            merged.push(b'\n');
+            merged.extend_from_slice(tuning);
+            rd.replace("init.recovery.qcom.rc", merged)?;
+        }
+    } else {
+        rd.add("init.recovery.qcom.rc", 0o750, tuning.to_vec())?;
+    }
+    Ok(())
+}
+
+/// Strip bundled 5.10 and stale 6.6 module trees before injecting freshly
+/// compiled 6.6 kernel modules.
+fn strip_marble_module_trees(rd: &mut Ramdisk) {
+    let prefixes = ["lib/modules/5.10", "lib/modules/6.6", paths::MARBLE_FASTBOOT_MODULES];
+    rd.entries.retain(|e| {
+        !prefixes.into_iter().any(|p| {
+            e.name == p || e.name.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+        })
+    });
+}
+
+/// Verify that `modules_66` supplies every `.ko` listed in `run6_dep`.
+fn verify_run6_coverage(run6_dep: &Path, modules_66: &Path) -> Result<()> {
+    let dep_text = std::fs::read_to_string(run6_dep)
+        .with_context(|| format!("read {}", run6_dep.display()))?;
+    for line in dep_text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once(':') {
+            let ko = lhs.trim();
+            if ko.ends_with(".ko") {
+                ensure!(
+                    modules_66.join(ko).is_file(),
+                    "staged 6.6 module directory {} lacks required module {ko}",
+                    modules_66.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The partition a recovery is made on, as a full update package names it.
 const RECOVERY: &str = "recovery";
 
 fn add_marble_fastboot_modules(rd: &mut Ramdisk, directory: &Path) -> Result<()> {
     add_driver_set(rd, directory, paths::MARBLE_FASTBOOT_MODULES)
 }
+
 fn add_driver_set(rd: &mut Ramdisk, directory: &Path, at: &str) -> Result<()> {
     for name in ["modules.load", "modules.dep", "msm_drm.ko", "dwc3-msm.ko"] {
         ensure!(directory.join(name).is_file(), "Marble Fastbootd modules lack {name}");
@@ -279,9 +471,15 @@ fn add_driver_set(rd: &mut Ramdisk, directory: &Path, at: &str) -> Result<()> {
         ensure!(entry.file_type()?.is_file(), "not a regular file: {}", entry.path().display());
         let name = entry.file_name();
         let name = name.to_str().context("invalid Fastbootd module filename")?;
-        ensure!(name.ends_with(".ko") || matches!(name, "modules.load" | "modules.dep" | "modules.options"),
-                "unexpected Fastbootd module file {name}");
-        let name = if at.starts_with("lib/modules/") && name=="modules.load" { "modules.skyward" } else {name};
+        ensure!(
+            name.ends_with(".ko") || matches!(name, "modules.load" | "modules.dep" | "modules.options"),
+            "unexpected Fastbootd module file {name}"
+        );
+        let name = if at.starts_with("lib/modules/") && name == "modules.load" {
+            "modules.skyward"
+        } else {
+            name
+        };
         rd.add(&format!("{at}/{name}"), 0o644, std::fs::read(entry.path())?)?;
     }
     Ok(())
@@ -499,6 +697,42 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
         ] {
             assert!(rc.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn merge_qcom_rc_preserves_stock_bootdevice_and_is_idempotent() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        let stock = b"on fs\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n";
+        rd.add("init.recovery.qcom.rc", 0o750, stock.to_vec()).unwrap();
+        merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
+        let once = rd.find("init.recovery.qcom.rc").unwrap().data.clone();
+        let text = std::str::from_utf8(&once).unwrap();
+        assert!(text.contains("/dev/block/bootdevice"));
+        assert!(text.contains("policy0/scaling_governor performance"));
+        merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
+        assert_eq!(rd.find("init.recovery.qcom.rc").unwrap().data, once);
+    }
+
+    #[test]
+    fn strip_marble_module_trees_removes_510_and_replaces_66_cleanly() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add("lib/modules/5.10/msm_drm.ko", 0o644, b"old510".to_vec()).unwrap();
+        rd.add("lib/modules/6.6/msm_drm.ko", 0o644, b"old66".to_vec()).unwrap();
+        rd.add("skyward/device.toml", 0o644, b"keep".to_vec()).unwrap();
+        strip_marble_module_trees(&mut rd);
+        assert!(rd.find("lib/modules/5.10/msm_drm.ko").is_none());
+        assert!(rd.find("lib/modules/5.10").is_none());
+        assert!(rd.find("lib/modules/6.6/msm_drm.ko").is_none());
+        assert!(rd.find("skyward/device.toml").is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("modules.load"), b"msm_drm\ndwc3-msm\n").unwrap();
+        std::fs::write(dir.path().join("modules.dep"), b"msm_drm.ko:\ndwc3-msm.ko:\n").unwrap();
+        std::fs::write(dir.path().join("msm_drm.ko"), b"new66drm").unwrap();
+        std::fs::write(dir.path().join("dwc3-msm.ko"), b"new66usb").unwrap();
+        add_driver_set(&mut rd, dir.path(), "lib/modules/6.6").unwrap();
+        assert_eq!(rd.find("lib/modules/6.6/msm_drm.ko").unwrap().data, b"new66drm");
+        assert!(rd.find("lib/modules/6.6/modules.skyward").is_some());
     }
 
     #[test]
