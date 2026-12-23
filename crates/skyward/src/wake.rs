@@ -1,8 +1,8 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 //! Screen-off wake gesture state machine (ST2W / DT2W), `/dev/xiaomi-touch`
-//! kernel interface (Linux 5.10 & 6.6), and unconditional `panel0-backlight`
-//! brightness restoration helpers.
+//! & `/proc/touchpanel` kernel interface (Linux 5.10 & 6.6), and unconditional
+//! `panel0-backlight` brightness restoration helpers.
 
 use std::fs;
 use std::io;
@@ -17,10 +17,28 @@ pub const MAX_DOUBLE_GAP_MS: u64 = 450;
 /// Maximum distance (pixels) between first tap and second tap for DT2W.
 pub const MAX_DOUBLE_DIST_PX: f32 = 120.0;
 
-/// Linux input key codes emitted by Xiaomi / Goodix touch gesture firmware.
+/// Linux input key codes emitted by Xiaomi / Goodix / OPlus touch gesture firmware.
 pub const KEY_WAKEUP_CODE: u16 = 143;
 pub const KEY_GOTO_CODE: u16 = 354;
 pub const KEY_FOD_SINGLE_TAP_CODE: u16 = 750;
+
+/// OPlus / Marble 6.6 `/proc/touchpanel/double_tap_enable_indep` bitmasks:
+/// `BIT(1)` = Double Tap to Wake, `BIT(16)` = Single Tap to Wake.
+pub const OPLUS_GESTURE_DOUBLE_TAP_BIT: u32 = 1 << 1;
+pub const OPLUS_GESTURE_SINGLE_TAP_BIT: u32 = 1 << 16;
+
+/// Compute `(double_tap_enable_indep, double_tap_enable)` values expected by
+/// Marble 6.6 `goodix_ts` (`goodix_game_init` / `gsx_gesture_ist`).
+pub const fn oplus_touchpanel_values(single_tap: bool, double_tap: bool) -> (u32, &'static str) {
+    let indep = (if double_tap { OPLUS_GESTURE_DOUBLE_TAP_BIT } else { 0 })
+        | (if single_tap { OPLUS_GESTURE_SINGLE_TAP_BIT } else { 0 });
+    let mode = match (single_tap, double_tap) {
+        (true, true) => "3",
+        (true, false) | (false, true) => "1",
+        (false, false) => "0",
+    };
+    (indep, mode)
+}
 
 /// Xiaomi 5.10 / common `xiaomi_touch` ioctl payload (`sizeof == 1032`).
 #[repr(C)]
@@ -241,8 +259,8 @@ pub fn write_backlight_sysfs(
     Ok(())
 }
 
-/// Program `/dev/xiaomi-touch` ioctls and touchpanel procfs/sysfs nodes for
-/// ST2W and DT2W across both Marble 5.10 and 6.6 kernels.
+/// Program `/proc/touchpanel`, `/sys/class/touch`, and `/dev/xiaomi-touch`
+/// ioctls for ST2W and DT2W across both Marble 5.10 and 6.6 kernels.
 #[cfg(target_os = "android")]
 pub fn configure_xiaomi_touch(single_tap: bool, double_tap: bool) {
     use std::os::fd::AsRawFd;
@@ -251,9 +269,19 @@ pub fn configure_xiaomi_touch(single_tap: bool, double_tap: bool) {
     let wake_str = if any { "enabled" } else { "disabled" };
     let _ = fs::write("/sys/bus/spi/devices/spi4.0/power/wakeup", wake_str);
 
+    // Order matters on Marble 6.6 Goodix/OPlus touchpanel: write the decimal
+    // bitmask to `double_tap_enable_indep` BEFORE arming `double_tap_enable`
+    // ("0"=off, "1"=indep bitmask active, "3"=DT+ST).
+    let (indep_mask, enable_mode) = oplus_touchpanel_values(single_tap, double_tap);
+    let indep_path = Path::new("/proc/touchpanel/double_tap_enable_indep");
+    if indep_path.exists() {
+        let _ = fs::write(indep_path, indep_mask.to_string());
+    }
+    let dt_path = Path::new("/proc/touchpanel/double_tap_enable");
+    if dt_path.exists() {
+        let _ = fs::write(dt_path, enable_mode);
+    }
     for (path, on) in [
-        ("/proc/touchpanel/double_tap_enable_indep", double_tap),
-        ("/proc/touchpanel/double_tap_enable", double_tap),
         ("/proc/touchpanel/single_tap_enable", single_tap),
         ("/sys/class/touch/touch_dev/gesture_wakeup", any),
     ] {
@@ -309,7 +337,7 @@ pub fn configure_xiaomi_touch(single_tap: bool, double_tap: bool) {
         }
     }
     let _ = skyward_sys::kmsg(&format!(
-        "xiaomi-touch wake gestures updated: st2w={single_tap}, dt2w={double_tap}, k66={is_66}"
+        "xiaomi-touch wake gestures updated: st2w={single_tap}, dt2w={double_tap}, indep={indep_mask}, mode={enable_mode}, k66={is_66}"
     ));
 }
 
@@ -349,10 +377,18 @@ mod tests {
     }
 
     #[test]
-    fn gesture_keycodes_respect_enabled_modes() {
+    fn gesture_keycodes_and_oplus_bitmasks_respect_enabled_modes() {
+        assert_eq!(oplus_touchpanel_values(false, false), (0, "0"));
+        assert_eq!(oplus_touchpanel_values(false, true), (2, "1"));
+        assert_eq!(oplus_touchpanel_values(true, false), (65536, "1"));
+        assert_eq!(oplus_touchpanel_values(true, true), (65538, "3"));
+
         let mut off = TapWakeMachine::new(false, false);
         assert!(off.on_gesture_key(KEY_WAKEUP_CODE, 1));
         assert!(!off.on_gesture_key(KEY_GOTO_CODE, 1));
+
+        let mut st = TapWakeMachine::new(true, false);
+        assert!(st.on_gesture_key(KEY_GOTO_CODE, 1));
 
         let mut dt = TapWakeMachine::new(false, false);
         dt.set_modes(false, true);
@@ -360,8 +396,8 @@ mod tests {
         assert!(dt.on_gesture_key(KEY_GOTO_CODE, 1));
         let pkt = XiaomiCommonData::set_cur_value(TOUCH_DOUBLETAP_MODE, 1);
         assert_eq!((pkt.mode, pkt.data_len, pkt.data_buf[0]), (14, 1, 1));
-        let st = XiaomiCommonData::set_cur_value(TOUCH_SINGLETAP_GESTURE, 1);
-        assert_eq!((st.mode, XIAOMI_TOUCH_IOC_V2, XIAOMI_TOUCH_IOC_COMMON, XIAOMI_TOUCH_IOC_RAW), (21, 0x4008_5400, 0xc408_5400, 0x5400));
+        let st_pkt = XiaomiCommonData::set_cur_value(TOUCH_SINGLETAP_GESTURE, 1);
+        assert_eq!((st_pkt.mode, XIAOMI_TOUCH_IOC_V2, XIAOMI_TOUCH_IOC_COMMON, XIAOMI_TOUCH_IOC_RAW), (21, 0x4008_5400, 0xc408_5400, 0x5400));
     }
 
     #[test]

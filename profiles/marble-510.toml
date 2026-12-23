@@ -24,16 +24,9 @@ load = ["pinctrl-spmi-gpio", "qcom-pon", "pm8941-pwrkey", "sg", "pmic_glink", "q
 [firmware]
 partition = "modem"
 
-# The persist partition holds the secure world's own files, the key
-# service's anti-rollback state and the WLAN MAC address. The stock system
-# mounts it at /mnt/vendor/persist; a recovery does not.
 [partitions]
 mounted = ["persist"]
 
-# The security services a recovery needs to decrypt the data partition.
-# Without them the binder call to keymint gets no answer and the data
-# partition stays closed. They run as the system user, as init runs them,
-# and the libraries are where the vendor build keeps them.
 [[services]]
 path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
 libraries = ["/vendor/lib64", "/system/lib64"]
@@ -46,48 +39,15 @@ libraries = ["/vendor/lib64", "/system/lib64"]
 ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
 user = "system"
 
-# WLAN: Qualcomm's QCA6490 on PCIe, driven by qca_cld3_qca6490 over cnss2.
-# Once fs_ready is written cnss2 powers the chip and loads its firmware
-# from the modem partition, and wlan0 appears.
-[wlan]
-modules = ["qrtr-mhi", "cnss2", "cnss_prealloc", "cnss_utils", "cnss_plat_ipc_qmi_svc", "cnss_nl", "qca_cld3_qca6490"]
-writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
-interface = "wlan0"
-supplicant = "/vendor/bin/hw/wpa_supplicant"
-libraries = ["/system/lib64", "/vendor/lib64"]
-service = "android.hardware.wifi.supplicant.ISupplicant/default"
-probe = "http://connect.rom.miui.com/generate_204"
-
-# The update server the stock updater of the Chinese system asks.
-[update]
-server = "https://update.miui.com/updates/miotaV3.php"
-
-# The stock build this recovery is made on top of: the Chinese system's
-# OS3.0.5.0.VMRCNXM, whose recovery partition is the one on this phone.
-#
-# `package` is deliberately absent. The packer only needs it for `stock --out`,
-# which downloads the build's full update package and checks the recovery
-# partition against `recovery` below. No such URL has been confirmed for this
-# build: a URL guessed from the naming pattern returns 404 (NoSuchKey) from the
-# download server. Leave it out rather than record an address that does not
-# resolve; `recovery` stays, since it is the measured digest of the stock image
-# in ../stock/recovery.img, which is what this recovery was built on.
 [stock]
 version = "OS3.0.5.0.VMRCNXM"
 recovery = "707cc936e55169fcfc208b4faa92bea27310067b1cfebd6d8965ba2ffe400303"
 
-# qcom-hv-haptics drives the LRA through the PM8350B HV haptics block: on
-# this phone aw8697_haptic loads but never binds, and qcom-hv-haptics is the
-# driver that registers the input device. It measures the motor's resonant
-# frequency as it starts and exposes it as a class attribute of the
-# "haptics" class, in Hz.
 [haptics]
 constant_pulse = true
 resonance = "/sys/class/haptics/lra_frequency_hz"
 strength = { lightest = 0.25, strongest = 0.75 }
 
-# What a backup of the baseband and EFS takes, and what of /data a backup
-# leaves out because the secure world keeps it in step with itself.
 [backup]
 efs = ["modemst1", "modemst2", "fsg", "fsc"]
 data_skipped = [
@@ -100,7 +60,6 @@ data_skipped = [
     "vendor/misc/mi_fp",
 ]
 
-# Where the phone's own programs keep logs in /data.
 [wipe]
 logs = [
     "/data/miuilog",

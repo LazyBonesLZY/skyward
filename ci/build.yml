@@ -2,7 +2,8 @@ name: Build
 
 # Pushes and manual runs automatically compile Marble 6.6 signed kernel modules
 # from LazyBonesLZY/Marble-6.6-Porting (cached by kernel commit SHA) and pack +
-# AVB-sign a directly flashable 100 MiB Marble 6.6 recovery.img. Stock-device
+# AVB-sign a directly flashable 100 MiB Marble 6.6 recovery.img with built-in
+# 6.6 KernelSU LKM (kernelsu.ko + ksuinit) and no WLAN bloat. Stock-device
 # images remain opt-in on manual runs or version tags.
 on:
   push:
@@ -309,6 +310,32 @@ jobs:
           BASE_SHA256: ${{ vars.MARBLE_BASE_SHA256 || 'c53651ed3cc228437a9c7ec51e35cc7c000e557259ad28feaa164e8980090b98' }}
         run: echo "$BASE_SHA256  base/marble-base.img" | sha256sum --check
 
+      - name: Restore cached built-in 6.6 KernelSU LKM bundle
+        id: ksu-cache
+        uses: actions/cache@v6
+        with:
+          path: ksu
+          key: marble-ksu66-${{ vars.MARBLE_KSU_LKM_SHA256 || 'e95d40f51d5a6aa59f5321a39e704240569c6bd167131a052678a4871984ec3e' }}-${{ vars.MARBLE_KSU_INIT_SHA256 || '8ccf81d30ba553aae9c66e17e0440fbad3d1ad48c5f046c636566a448ea1763' }}
+
+      - name: Fetch built-in 6.6 KernelSU LKM bundle (SukiSU-Nova v3.0.0)
+        if: steps.ksu-cache.outputs.cache-hit != 'true'
+        env:
+          KSU_LKM_URL: ${{ vars.MARBLE_KSU_LKM_URL || 'https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/lkm-aarch64-android15-6.6_kernelsu.ko' }}
+          KSU_INIT_URL: ${{ vars.MARBLE_KSU_INIT_URL || 'https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/ksuinit-aarch64' }}
+        run: |
+          mkdir -p ksu
+          curl -fLsS --retry 3 "$KSU_LKM_URL" -o ksu/kernelsu.ko
+          curl -fLsS --retry 3 "$KSU_INIT_URL" -o ksu/ksuinit
+          chmod 0755 ksu/ksuinit
+
+      - name: Verify built-in 6.6 KernelSU LKM SHA-256
+        env:
+          KSU_LKM_SHA256: ${{ vars.MARBLE_KSU_LKM_SHA256 || 'e95d40f51d5a6aa59f5321a39e704240569c6bd167131a052678a4871984ec3e' }}
+          KSU_INIT_SHA256: ${{ vars.MARBLE_KSU_INIT_SHA256 || '8ccf81d30ba553aae9c66e17e0440fbad3d1ad48c5f046c636566a448ea1763' }}
+        run: |
+          echo "$KSU_LKM_SHA256  ksu/kernelsu.ko" | sha256sum --check
+          echo "$KSU_INIT_SHA256  ksu/ksuinit" | sha256sum --check
+
       - name: Pack and AVB-sign Marble 6.6 recovery.img
         id: pack
         env:
@@ -329,6 +356,8 @@ jobs:
             --config devices/marble.toml \
             --profiles profiles \
             --modules-66 marble66-bundle/modules \
+            --ksu-lkm ksu/kernelsu.ko \
+            --ksu-init ksu/ksuinit \
             --partition-size 104857600 \
             --rollback-index 1 \
             --out "out/$name.img"
@@ -341,14 +370,19 @@ jobs:
           for entry in \
             "lib/modules/6.6/msm_drm.ko" \
             "lib/modules/6.6/goodix_ts.ko" \
-            "lib/modules/6.6/qca_cld3_qca6490.ko" \
             "lib/modules/6.6/qti_battery_charger_main.ko" \
             "lib/modules/6.6/qcom-hv-haptics.ko" \
+            "skyward/lkm/kernelsu.ko" \
+            "skyward/lkm/ksuinit" \
             "skyward/device.toml"; do
             grep -Fq "  $entry" out/manifest.txt || { echo "::error::Missing $entry in packed ramdisk"; exit 1; }
           done
           if grep -Fq "  lib/modules/5.10" out/manifest.txt; then
             echo "::error::5.10 modules were not stripped from 6.6 recovery image"
+            exit 1
+          fi
+          if grep -Fq "qca_cld3" out/manifest.txt; then
+            echo "::error::WLAN modules were not stripped from Marble 6.6 recovery image"
             exit 1
           fi
           cp "out/$name.img" "out/$raw_img"

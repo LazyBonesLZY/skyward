@@ -74,23 +74,6 @@ xiaomi_touch.ko: panel_event_notifier.ko
 qts.ko: gh_irq_lend.ko gunyah_loader.ko gh_mem_notifier.ko panel_event_notifier.ko secure_buffer.ko pinctrl-msm.ko mdt_loader.ko qcom-scm.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
 goodix_ts.ko: qts.ko gh_irq_lend.ko gunyah_loader.ko gh_mem_notifier.ko xiaomi_touch.ko panel_event_notifier.ko secure_buffer.ko pinctrl-msm.ko mdt_loader.ko qcom-scm.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
 goodix_tee.ko: panel_event_notifier.ko
-rfkill.ko: 
-qrtr-mhi.ko: qrtr.ko mhi.ko pci-msm-drv.ko clk-qcom.ko gdsc-regulator.ko debug-regulator.ko proxy-consumer.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
-qrtr.ko: qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
-mhi.ko: pci-msm-drv.ko clk-qcom.ko gdsc-regulator.ko debug-regulator.ko proxy-consumer.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
-pci-msm-drv.ko: clk-qcom.ko gdsc-regulator.ko debug-regulator.ko proxy-consumer.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
-cnss2.ko: wlan_firmware_service.ko cnss_prealloc.ko cnss_utils.ko memory_dump_v2.ko cnss_plat_ipc_qmi_svc.ko mhi.ko pci-msm-drv.ko hwid.ko clk-qcom.ko gdsc-regulator.ko debug-regulator.ko proxy-consumer.ko cmd-db.ko pinctrl-msm.ko qcom_iommu_util.ko qcom-scm.ko qcom_ramdump.ko qcom_aoss.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko qmi_helpers.ko
-wlan_firmware_service.ko: qmi_helpers.ko
-cnss_prealloc.ko: 
-cnss_utils.ko: 
-memory_dump_v2.ko: qcom-scm.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
-cnss_plat_ipc_qmi_svc.ko: qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko qmi_helpers.ko
-hwid.ko: 
-qcom_ramdump.ko: 
-qcom_aoss.ko: qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
-cnss_nl.ko: 
-qca_cld3_qca6490.ko: cnss2.ko wlan_firmware_service.ko cnss_prealloc.ko cnss_utils.ko memory_dump_v2.ko cnss_plat_ipc_qmi_svc.ko cnss_nl.ko mhi.ko pci-msm-drv.ko cfg80211.ko hwid.ko clk-qcom.ko gdsc-regulator.ko debug-regulator.ko proxy-consumer.ko cmd-db.ko rfkill.ko pinctrl-msm.ko qcom_iommu_util.ko qcom-scm.ko qcom_ramdump.ko qcom_aoss.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko qmi_helpers.ko
-cfg80211.ko: rfkill.ko
 qcom-hv-haptics.ko: qpnp-pbs.ko qti_battery_charger_main.ko panel_event_notifier.ko qti_pmic_glink.ko pdr_interface.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko qcom_pdr_msg.ko qmi_helpers.ko
 qpnp-pbs.ko: 
 qti_battery_charger_main.ko: panel_event_notifier.ko qti_pmic_glink.ko pdr_interface.ko rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko qcom_pdr_msg.ko qmi_helpers.ko

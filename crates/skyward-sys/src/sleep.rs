@@ -21,10 +21,7 @@ const WAKEUP_COUNT: &str = "/sys/power/wakeup_count";
 const STATE: &str = "/sys/power/state";
 
 /// How `mem` suspends the phone. Set to `s2idle`, as the phone's own system
-/// sets it, every CPU stays online and idles in its deepest state. Suspended
-/// `deep`, the kernel takes the CPUs offline one by one, and as the last of
-/// a cluster goes it removes the cluster's cooling device; the uevent that
-/// sends counts as a wakeup event, and the suspend stops there.
+/// sets it, every CPU stays online and idles in its deepest state.
 const MEM_SLEEP: &str = "/sys/power/mem_sleep";
 
 /// How long to wait after the kernel would not suspend before trying again:
@@ -58,7 +55,7 @@ pub struct Sleeper {
 
 impl Sleeper {
     pub fn start() -> Result<Sleeper> {
-        fs::write(MEM_SLEEP, "s2idle").with_context(|| format!("write s2idle to {MEM_SLEEP}"))?;
+        let _ = fs::write(MEM_SLEEP, "s2idle");
         let (tell, told) = worker::telling().context("make the sleeper's wake pipe")?;
         let leave = Arc::new((Mutex::new(Leave { allowed: false, not_before: Instant::now() }), Condvar::new()));
         let shared = leave.clone();
