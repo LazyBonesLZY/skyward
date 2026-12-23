@@ -5,6 +5,7 @@ use skyward_config::ramdisk as paths;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 mod avb;
 mod described;
@@ -13,6 +14,17 @@ use skyward_bootimg::{BootImage, Ramdisk};
 
 /// Default Marble recovery partition size (100 MiB).
 const MARBLE_RECOVERY_PARTITION_BYTES: usize = 104_857_600;
+
+/// Pinned SukiSU-Nova v3.0.0 (`35000`) prebuilt Linux 6.6 `android15-6.6` LKM & `ksuinit`
+/// bundled inside the Marble 6.6 recovery ramdisk when not overridden on the CLI.
+const BUILTIN_KSU_LKM_URL: &str =
+    "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/lkm-aarch64-android15-6.6_kernelsu.ko";
+const BUILTIN_KSU_LKM_SHA256: &str =
+    "e95d40f51d5a6aa59f5321a39e704240569c6bd167131a052678a4871984ec3e";
+const BUILTIN_KSU_INIT_URL: &str =
+    "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/ksuinit-aarch64";
+const BUILTIN_KSU_INIT_SHA256: &str =
+    "8ccf81d30ba553aae9c66e17e0440fbad3d1ad48c5f046c636566a448ea1763";
 
 /// Builds Skyward recovery images from a device's own stock images.
 #[derive(Parser)]
@@ -67,6 +79,15 @@ enum Cmd {
         /// Flat directory holding staged 6.6 `.ko` modules, `modules.dep`, and `modules.load`.
         #[arg(long)]
         modules_66: PathBuf,
+        /// Optional pre-staged Linux 6.6 `kernelsu.ko` to bundle at `/skyward/lkm/kernelsu.ko`.
+        #[arg(long)]
+        ksu_lkm: Option<PathBuf>,
+        /// Optional pre-staged `ksuinit` aarch64 binary to bundle at `/skyward/lkm/ksuinit`.
+        #[arg(long)]
+        ksu_init: Option<PathBuf>,
+        /// Skip bundling built-in 6.6 KernelSU LKM assets into the recovery ramdisk.
+        #[arg(long)]
+        no_builtin_ksu: bool,
         /// Full partition size in bytes (defaults to 100 MiB = 104,857,600).
         #[arg(long, default_value_t = MARBLE_RECOVERY_PARTITION_BYTES)]
         partition_size: usize,
@@ -228,6 +249,9 @@ fn main() -> Result<()> {
             config,
             profiles,
             modules_66,
+            ksu_lkm,
+            ksu_init,
+            no_builtin_ksu,
             partition_size,
             rollback_index,
             diag,
@@ -286,6 +310,13 @@ fn main() -> Result<()> {
                 rd.entries.retain(|e| e.name != "skyward-diag");
             }
 
+            if no_builtin_ksu {
+                rd.entries.retain(|e| e.name != paths::KSU_LKM && e.name != paths::KSU_INIT);
+            } else {
+                let (lkm_bytes, init_bytes) = load_builtin_ksu_bundle(&profiles, ksu_lkm.as_deref(), ksu_init.as_deref())?;
+                pack_builtin_ksu_bundle(&mut rd, lkm_bytes, init_bytes)?;
+            }
+
             add_driver_set(&mut rd, &modules_66, "lib/modules/6.6")?;
             img.ramdisk = rd.encode()?;
             let bytes = img.to_bytes()?;
@@ -309,8 +340,6 @@ fn main() -> Result<()> {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
-            // A stock recovery ramdisk has no third-party tree; refuse to build
-            // on top of another custom recovery.
             if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
@@ -326,9 +355,6 @@ fn main() -> Result<()> {
                 rd.add("skyward-platform-binder", 0o644, Vec::new())?;
             }
             rd.replace(paths::RECOVERY, read(&binary)?)?;
-            // Install scripts look for the commands a stock recovery lacks
-            // among its programs, and its unzip there too, a link to ziptool
-            // until it points here; the recovery binary is each of them.
             let (_, recovery) = paths::RECOVERY.rsplit_once('/').expect("the recovery binary is in a folder");
             for command in paths::COMMANDS {
                 rd.link(command, recovery)?;
@@ -338,8 +364,6 @@ fn main() -> Result<()> {
             rd.add(paths::FONT, 0o644, read(&font)?)?;
             rd.add(paths::MONO, 0o644, read(&mono)?)?;
             rd.add(paths::MONO_LICENSE, 0o644, read(&mono_license)?)?;
-            // A stock ramdisk may run logd without any scheduling profiles,
-            // and logd stops as soon as it cannot find the one it asks for.
             if rd.find(paths::TASK_PROFILES).is_none() {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
@@ -356,9 +380,6 @@ fn main() -> Result<()> {
                     rd.replace("init.recovery.hardware.rc", next)?;
                 }
             }
-            // A diagnostic build says so with a file in the ramdisk, which
-            // the recovery service looks for before it keeps a second copy
-            // of its log on the metadata partition.
             if diag {
                 rd.add("skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
             }
@@ -391,6 +412,57 @@ fn main() -> Result<()> {
     }
 }
 
+fn fetch_verified_asset(url: &str, expected_sha256: &str, label: &str) -> Result<Vec<u8>> {
+    let tmp = tempfile::NamedTempFile::new().with_context(|| format!("stage temporary file for {label}"))?;
+    let status = Command::new("curl")
+        .args(["-fLsS", "--retry", "3", url, "-o"])
+        .arg(tmp.path())
+        .status()
+        .with_context(|| format!("invoke curl to fetch {label} from {url}"))?;
+    ensure!(status.success(), "curl exited with {status} while fetching {url}");
+    let bytes = std::fs::read(tmp.path()).with_context(|| format!("read downloaded {label}"))?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    ensure!(
+        actual == expected_sha256,
+        "{label} SHA-256 mismatch: got {actual}, expected {expected_sha256}"
+    );
+    Ok(bytes)
+}
+
+fn load_builtin_ksu_bundle(
+    profiles: &Path,
+    ksu_lkm: Option<&Path>,
+    ksu_init: Option<&Path>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let default_lkm = profiles.join("run6/lkm/kernelsu.ko");
+    let default_init = profiles.join("run6/lkm/ksuinit");
+    let lkm_bytes = if let Some(path) = ksu_lkm {
+        std::fs::read(path).with_context(|| format!("read {}", path.display()))?
+    } else if default_lkm.is_file() {
+        std::fs::read(&default_lkm).with_context(|| format!("read {}", default_lkm.display()))?
+    } else {
+        fetch_verified_asset(BUILTIN_KSU_LKM_URL, BUILTIN_KSU_LKM_SHA256, "built-in 6.6 kernelsu.ko")?
+    };
+
+    let init_bytes = if let Some(path) = ksu_init {
+        std::fs::read(path).with_context(|| format!("read {}", path.display()))?
+    } else if default_init.is_file() {
+        std::fs::read(&default_init).with_context(|| format!("read {}", default_init.display()))?
+    } else {
+        fetch_verified_asset(BUILTIN_KSU_INIT_URL, BUILTIN_KSU_INIT_SHA256, "built-in ksuinit-aarch64")?
+    };
+
+    Ok((lkm_bytes, init_bytes))
+}
+
+fn pack_builtin_ksu_bundle(rd: &mut Ramdisk, lkm_bytes: Vec<u8>, init_bytes: Vec<u8>) -> Result<()> {
+    ensure!(lkm_bytes.starts_with(b"\x7fELF"), "built-in kernelsu.ko is not an ELF kernel module");
+    ensure!(init_bytes.starts_with(b"\x7fELF"), "built-in ksuinit is not an ELF binary");
+    upsert_file(rd, paths::KSU_LKM, 0o644, lkm_bytes)?;
+    upsert_file(rd, paths::KSU_INIT, 0o755, init_bytes)?;
+    Ok(())
+}
+
 /// Replace an existing regular file in `rd` or add it with `mode`.
 fn upsert_file(rd: &mut Ramdisk, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
     if rd.find(name).is_some() {
@@ -400,23 +472,40 @@ fn upsert_file(rd: &mut Ramdisk, name: &str, mode: u32, data: Vec<u8>) -> Result
     }
 }
 
+fn strip_blocking_qcom_waits(rc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rc.len());
+    for line in rc.split_inclusive(|b| *b == b'\n') {
+        let trimmed = std::str::from_utf8(line).map(str::trim_start).unwrap_or("");
+        if trimmed.starts_with("wait /sys/kernel/boot_adsp")
+            || trimmed.starts_with("wait /sys/class/power_supply/battery")
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
 /// Preserve stock Qualcomm recovery `init.recovery.qcom.rc` rules (such as
-/// `/dev/block/bootdevice` symlink and USB peripheral mode) while idempotently
-/// appending Skyward's CPU, UFS, and block-queue performance boost.
+/// `/dev/block/bootdevice` symlink and USB peripheral mode) while stripping
+/// 10-second unbooted ADSP/battery `wait` stalls and idempotently appending
+/// Skyward's CPU, UFS, and block-queue performance boost.
 fn merge_qcom_rc(rd: &mut Ramdisk, tuning: &[u8]) -> Result<()> {
     const MARKER: &[u8] = b"policy0/scaling_governor performance";
     if let Some(existing) = rd.find("init.recovery.qcom.rc").map(|e| e.data.clone()) {
-        if !existing.windows(MARKER.len()).any(|w| w == MARKER) {
-            let mut merged = existing;
-            if !merged.ends_with(b"\n") {
-                merged.push(b'\n');
+        let mut cleaned = strip_blocking_qcom_waits(&existing);
+        if !cleaned.windows(MARKER.len()).any(|w| w == MARKER) {
+            if !cleaned.ends_with(b"\n") {
+                cleaned.push(b'\n');
             }
-            merged.push(b'\n');
-            merged.extend_from_slice(tuning);
-            rd.replace("init.recovery.qcom.rc", merged)?;
+            cleaned.push(b'\n');
+            cleaned.extend_from_slice(tuning);
+        }
+        if cleaned != existing {
+            rd.replace("init.recovery.qcom.rc", cleaned)?;
         }
     } else {
-        rd.add("init.recovery.qcom.rc", 0o750, tuning.to_vec())?;
+        rd.add("init.recovery.qcom.rc", 0o750, strip_blocking_qcom_waits(tuning))?;
     }
     Ok(())
 }
@@ -639,6 +728,10 @@ mod tests {
             "profiles",
             "--modules-66",
             "modules",
+            "--ksu-lkm",
+            "ksu/kernelsu.ko",
+            "--ksu-init",
+            "ksu/ksuinit",
             "--partition-size",
             "104857600",
             "--rollback-index",
@@ -649,8 +742,25 @@ mod tests {
         .expect("marble-66 CLI flags parse");
         assert!(matches!(
             cli.cmd,
-            Cmd::Marble66 { partition_size: 104_857_600, rollback_index: Some(1), diag: false, .. }
+            Cmd::Marble66 { partition_size: 104_857_600, rollback_index: Some(1), diag: false, no_builtin_ksu: false, .. }
         ));
+    }
+
+    #[test]
+    fn pack_builtin_ksu_bundle_injects_lkm_and_ksuinit_into_ramdisk() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        pack_builtin_ksu_bundle(
+            &mut rd,
+            b"\x7fELF66-kernelsu.ko".to_vec(),
+            b"\x7fELFksuinit-aarch64".to_vec(),
+        )
+        .unwrap();
+        let ko = rd.find(paths::KSU_LKM).expect("kernelsu.ko packed");
+        let init = rd.find(paths::KSU_INIT).expect("ksuinit packed");
+        assert_eq!(ko.mode & 0o777, 0o644);
+        assert_eq!(init.mode & 0o777, 0o755);
+        assert_eq!(ko.data, b"\x7fELF66-kernelsu.ko");
+        assert_eq!(init.data, b"\x7fELFksuinit-aarch64");
     }
 
     #[test]
@@ -734,14 +844,16 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
     }
 
     #[test]
-    fn merge_qcom_rc_preserves_stock_bootdevice_and_is_idempotent() {
+    fn merge_qcom_rc_preserves_stock_bootdevice_strips_blocking_waits_and_is_idempotent() {
         let mut rd = Ramdisk { entries: Vec::new() };
-        let stock = b"on fs\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n";
+        let stock = b"on fs\n    wait /dev/block/platform/soc/${ro.boot.bootdevice}\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n    wait /sys/kernel/boot_adsp/boot\n    wait /sys/class/power_supply/battery\n";
         rd.add("init.recovery.qcom.rc", 0o750, stock.to_vec()).unwrap();
         merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
         let once = rd.find("init.recovery.qcom.rc").unwrap().data.clone();
         let text = std::str::from_utf8(&once).unwrap();
         assert!(text.contains("/dev/block/bootdevice"));
+        assert!(!text.contains("wait /sys/kernel/boot_adsp"));
+        assert!(!text.contains("wait /sys/class/power_supply/battery"));
         assert!(text.contains("policy0/scaling_governor performance"));
         merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
         assert_eq!(rd.find("init.recovery.qcom.rc").unwrap().data, once);

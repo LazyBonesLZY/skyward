@@ -102,48 +102,95 @@ fn format_data_page(cx: &Ctx) -> Frame {
     Frame::new(t, fit(c, t, track.y + track.h), out, title, top)
 }
 
+fn slot_ksu_subtitle(l: Lang, installed: Option<bool>) -> &'static str {
+    match installed {
+        Some(true) => l.among(
+            "当前状态：已安装 KernelSU（滑动可用内置 6.6 模块重新修补）",
+            "目前狀態：已安裝 KernelSU（滑動可用內建 6.6 模組重新修補）",
+            "Status: KernelSU installed (slide to re-patch with built-in 6.6 LKM)",
+        ),
+        Some(false) => l.among(
+            "当前状态：未安装 KernelSU（将直接使用内置 6.6 模块修补）",
+            "目前狀態：未安裝 KernelSU（將直接使用內建 6.6 模組修補）",
+            "Status: KernelSU not installed (will patch directly with built-in 6.6 LKM)",
+        ),
+        None => l.among(
+            "当前状态：将直接使用内置 6.6 模块修补",
+            "目前狀態：將直接使用內建 6.6 模組修補",
+            "Status: Will patch directly with built-in 6.6 LKM",
+        ),
+    }
+}
+
 fn ksu_lkm_page(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
     let desc = l.among(
-        "自动提取目标槽位 init_boot（若无则回退 boot），向 Ramdisk 注入 kernelsu.ko / bakasu.ko 与 init.ksu.rc，保留 AVB 签名尾块并以 4MB 对齐缓冲刷回。",
-        "自動提取目標槽位 init_boot（若無則回退 boot），向 Ramdisk 注入 kernelsu.ko / bakasu.ko 與 init.ksu.rc，保留 AVB 尾塊並刷回。",
-        "Extracts target slot init_boot (or boot fallback), injects kernelsu.ko / bakasu.ko and init.ksu.rc into the ramdisk while preserving the AVB footer, and flashes back.",
+        "直接修补目标槽位 boot 分区（Marble 无 init_boot）：若未安装 KernelSU，将直接使用内置 Linux 6.6 kernelsu.ko 与 ksuinit 注入 Ramdisk，并重建 AVB 校验尾块后以 4MB 对齐刷回。",
+        "直接修補目標槽位 boot 分區（Marble 無 init_boot）：若未安裝 KernelSU，將直接使用內建 Linux 6.6 kernelsu.ko 與 ksuinit 注入 Ramdisk，並重建 AVB 尾塊後刷回。",
+        "Directly patches the target slot boot partition (Marble has no init_boot): uses the built-in Linux 6.6 kernelsu.ko and ksuinit to patch the ramdisk and rebuilds the AVB hash footer.",
     );
     let y = widgets::paragraph(&mut c, t, f, top, desc);
-    let slot_heading = l.among("目标槽位", "目標槽位", "Target Slot");
+    let slot_heading = l.among("目标引导分区", "目標引導分區", "Target Boot Partition");
     let y = widgets::section(&mut c, t, f, y, slot_heading);
-    let slot_a = l.among("槽位 A (_a)", "槽位 A (_a)", "Slot A (_a)");
-    let slot_b = l.among("槽位 B (_b)", "槽位 B (_b)", "Slot B (_b)");
+    let slot_a_title = match l {
+        Lang::Hans => format!("槽位 A ({})", s.ksu_part_a),
+        Lang::Hant => format!("槽位 A ({})", s.ksu_part_a),
+        Lang::En => format!("Slot A ({})", s.ksu_part_a),
+    };
+    let slot_b_title = match l {
+        Lang::Hans => format!("槽位 B ({})", s.ksu_part_b),
+        Lang::Hant => format!("槽位 B ({})", s.ksu_part_b),
+        Lang::En => format!("Slot B ({})", s.ksu_part_b),
+    };
+    let sub_a = slot_ksu_subtitle(l, s.ksu_slot_a_installed);
+    let sub_b = slot_ksu_subtitle(l, s.ksu_slot_b_installed);
     let slots = widgets::list(
         &mut c,
         t,
         f,
         y,
         &[
-            Row::new(slot_a).trail(Trail::Check(!s.ksu_slot_b)),
-            Row::new(slot_b).trail(Trail::Check(s.ksu_slot_b)),
+            Row::new(&slot_a_title).subtitle(sub_a).trail(Trail::Check(!s.ksu_slot_b)),
+            Row::new(&slot_b_title).subtitle(sub_b).trail(Trail::Check(s.ksu_slot_b)),
         ],
     );
     out.extend(hits(&slots.rows, &[Action::SelectKsuSlot(false), Action::SelectKsuSlot(true)]));
 
-    let lkm_heading = l.among("检测到的 LKM 模块", "偵測到的 LKM 模組", "Detected LKM Module");
+    let lkm_heading = l.among("内置 6.6 LKM 组件", "內建 6.6 LKM 組件", "Built-in 6.6 LKM Bundle");
     let y = widgets::section(&mut c, t, f, slots.bottom, lkm_heading);
-    let detected = s.ksu_detected_lkm.as_deref().unwrap_or_else(|| {
-        l.among(
-            "自动检索 /skyward/lkm、/data/adb/ksu、/sdcard/Download、/tmp",
-            "自動檢索 /skyward/lkm、/data/adb/ksu、/sdcard/Download、/tmp",
-            "Auto-search /skyward/lkm, /data/adb/ksu, /sdcard/Download, /tmp",
+    let (badge_color, lkm_sub) = if s.ksu_builtin_ready {
+        (
+            GREEN,
+            l.among(
+                "内置 Linux 6.6 模块已就绪 (/skyward/lkm/kernelsu.ko + ksuinit)，无需手动选择文件",
+                "內建 Linux 6.6 模組已就緒 (/skyward/lkm/kernelsu.ko + ksuinit)，無需手動選擇檔案",
+                "Built-in Linux 6.6 bundle ready (/skyward/lkm/kernelsu.ko + ksuinit), no file selection needed",
+            ),
         )
-    });
+    } else if let Some(det) = s.ksu_detected_lkm.as_deref() {
+        (GREEN, det)
+    } else {
+        (
+            ORANGE,
+            l.among(
+                "未检测到 /skyward/lkm/kernelsu.ko",
+                "未偵測到 /skyward/lkm/kernelsu.ko",
+                "Built-in /skyward/lkm/kernelsu.ko not found",
+            ),
+        )
+    };
     let info_list = widgets::list(
         &mut c,
         t,
         f,
         y,
-        &[Row::new("KernelSU / BakaSU (.ko)").icon(GREEN, Icon::Shield).subtitle(detected).trail(Trail::None)],
+        &[Row::new("KernelSU 6.6 (kernelsu.ko + ksuinit)")
+            .icon(badge_color, Icon::Shield)
+            .subtitle(lkm_sub)
+            .trail(Trail::None)],
     );
     let cancel_label = l.among("返回高级设置", "返回進階設定", "Back to Advanced");
     let back_list = widgets::list(
@@ -154,10 +201,15 @@ fn ksu_lkm_page(cx: &Ctx) -> Frame {
         &[Row::new(cancel_label).icon(SLATE, Icon::Folder)],
     );
     out.extend(hits(&back_list.rows, &[Action::CloseCustomScreen]));
-    let slide_label = l.among("滑动修补并刷入 LKM", "滑動修補並刷入 LKM", "Slide to Patch & Flash LKM");
-    let track = widgets::confirm(&mut c, t, f, back_list.bottom + t.m.dp(24.0), slide_label, false, s.confirm);
+    let target_part = if s.ksu_slot_b { &s.ksu_part_b } else { &s.ksu_part_a };
+    let slide_label = match l {
+        Lang::Hans => format!("滑动直接修补 {target_part}"),
+        Lang::Hant => format!("滑動直接修補 {target_part}"),
+        Lang::En => format!("Slide to Patch {target_part}"),
+    };
+    let track = widgets::confirm(&mut c, t, f, back_list.bottom + t.m.dp(24.0), &slide_label, false, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::RunScript) });
-    let title = l.among("安装 KernelSU / BakaSU", "安裝 KernelSU / BakaSU", "Install KernelSU / BakaSU");
+    let title = l.among("修补 KernelSU (内置 6.6)", "修補 KernelSU (內建 6.6)", "Patch KernelSU (Built-in 6.6)");
     Frame::new(t, fit(c, t, track.y + track.h), out, title, top)
 }
 
@@ -607,9 +659,9 @@ pub fn install(cx: &Ctx) -> Frame {
     }
 
     let ksu_row = Row::new(l.among(
-        "自动安装 KernelSU / BakaSU",
-        "自動安裝 KernelSU / BakaSU",
-        "Auto-install KernelSU / BakaSU",
+        "未安装 KernelSU 时自动修补 boot",
+        "未安裝 KernelSU 時自動修補 boot",
+        "Auto-patch boot if KernelSU is absent",
     ))
     .trail(Trail::Switch(cx.state.auto_install_ksu));
     let ksu_list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[ksu_row]);
@@ -620,9 +672,9 @@ pub fn install(cx: &Ctx) -> Frame {
         f,
         ksu_list.bottom,
         l.among(
-            "刷入 ROM 或引导镜像完成后自动修补目标槽位 init_boot / boot LKM",
-            "刷入 ROM 或引導映像完成後自動修補目標槽位 init_boot / boot LKM",
-            "Automatically patch target slot init_boot / boot with KernelSU / BakaSU LKM after flashing",
+            "刷入 ROM 或 boot 镜像完成后检测目标槽位 boot 分区；若未安装 KernelSU，直接使用内置 6.6 kernelsu.ko 与 ksuinit 修补",
+            "刷入 ROM 或 boot 映像完成後偵測目標槽位 boot 分區；若未安裝 KernelSU，直接使用內建 6.6 kernelsu.ko 與 ksuinit 修補",
+            "Checks target slot boot partition after flashing; if KernelSU is not installed, patches directly with built-in 6.6 kernelsu.ko and ksuinit",
         ),
     );
 
@@ -646,15 +698,15 @@ pub fn advanced(cx: &Ctx) -> Frame {
             Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
             Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
             Row::new(l.among(
-                "安装 KernelSU / BakaSU LKM",
-                "安裝 KernelSU / BakaSU LKM",
-                "Install KernelSU / BakaSU LKM",
+                "修补 KernelSU (内置 6.6 LKM)",
+                "修補 KernelSU (內建 6.6 LKM)",
+                "Patch KernelSU (Built-in 6.6 LKM)",
             ))
             .icon(GREEN, Icon::Shield)
             .subtitle(l.among(
-                "修补当前或指定槽位 init_boot / boot Ramdisk 注入 LKM",
-                "修補目前或指定槽位 init_boot / boot Ramdisk 注入 LKM",
-                "Patch target slot init_boot / boot ramdisk with LKM",
+                "检测 boot_a / boot_b 状态，未安装时使用内置 6.6 kernelsu.ko 直接修补",
+                "偵測 boot_a / boot_b 狀態，未安裝時使用內建 6.6 kernelsu.ko 直接修補",
+                "Inspect boot_a / boot_b and patch directly with built-in 6.6 kernelsu.ko",
             )),
         ],
     );
