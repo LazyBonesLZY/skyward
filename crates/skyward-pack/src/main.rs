@@ -15,16 +15,16 @@ use skyward_bootimg::{BootImage, Ramdisk};
 /// Default Marble recovery partition size (100 MiB).
 const MARBLE_RECOVERY_PARTITION_BYTES: usize = 104_857_600;
 
-/// Pinned SukiSU-Nova v3.0.0 (`35000`) prebuilt Linux 6.6 `android15-6.6` LKM & `ksuinit`
+/// Pinned official `tiann/KernelSU` v3.3.2 (`32767`) prebuilt Linux 6.6 `android15-6.6` LKM & `ksuinit`
 /// bundled inside the Marble 6.6 recovery ramdisk when not overridden on the CLI.
 const BUILTIN_KSU_LKM_URL: &str =
-    "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/lkm-aarch64-android15-6.6_kernelsu.ko";
+    "https://github.com/tiann/KernelSU/releases/download/v3.3.2/lkm-aarch64-android15-6.6_kernelsu.ko";
 const BUILTIN_KSU_LKM_SHA256: &str =
-    "e95d40f51d5a6aa59f5321a39e704240569c6bd167131a052678a4871984ec3e";
+    "37f33047c4574ecf376757897a1abc043bc1525344c259b5b865d37c7e2accb3";
 const BUILTIN_KSU_INIT_URL: &str =
-    "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/ksuinit-aarch64";
+    "https://github.com/tiann/KernelSU/releases/download/v3.3.2/ksuinit-aarch64";
 const BUILTIN_KSU_INIT_SHA256: &str =
-    "8ccf81d30ba553aae9c66e17e0440fbad3d1ad48c5f046c636566a448ea1763";
+    "3136bb33b578d4629fa7473052479935d245f8b0117ae2a98afbb3708eba07eb";
 
 /// Builds Skyward recovery images from a device's own stock images.
 #[derive(Parser)]
@@ -708,6 +708,16 @@ fn list(image: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_tiann_kernelsu_bundle_constants_are_pinned_and_valid() {
+        assert!(BUILTIN_KSU_LKM_URL.starts_with("https://github.com/tiann/KernelSU/releases/download/"));
+        assert!(BUILTIN_KSU_INIT_URL.starts_with("https://github.com/tiann/KernelSU/releases/download/"));
+        assert_eq!(BUILTIN_KSU_LKM_SHA256.len(), 64);
+        assert_eq!(BUILTIN_KSU_INIT_SHA256.len(), 64);
+        assert!(BUILTIN_KSU_LKM_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(BUILTIN_KSU_INIT_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn cli_parses_marble_66_subcommand_and_flags() {
