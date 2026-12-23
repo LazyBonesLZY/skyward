@@ -6,6 +6,7 @@ fn marble_config_matches_recorded_hardware_and_orders_usb_phy_first() {
     assert_eq!(cfg.device.codename, "marble");
     assert_eq!(cfg.device.brand, "Redmi");
     assert_eq!(cfg.device.model, "23049RAD8C");
+    assert_eq!(cfg.device.maintainer.as_deref(), Some("LazyBones"));
     assert!(cfg.device.ab);
     assert!(cfg.modules.kernel_release.is_none());
     assert_eq!(cfg.modules.kernel_series.as_deref(), Some("6.6"));
@@ -15,7 +16,7 @@ fn marble_config_matches_recorded_hardware_and_orders_usb_phy_first() {
     for release in ["5.10.0", "6.60.1", "6.6", "6.6.fake"] {
         assert!(!cfg.modules.supports_kernel(release));
     }
-    assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density), (1080, 2400, 440));
+    assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density, cfg.display.corner_radius), (1080, 2400, 440, 96));
     assert_eq!(cfg.modules.sources, ["vendor_dlkm", "vendor", "system_dlkm"]);
     let modules = &cfg.modules.load;
     let pos = |name: &str| modules.iter().position(|m| m == name).expect("module is listed");
@@ -70,7 +71,14 @@ fn marble_mounts_the_partitions_its_firmware_and_keys_are_on() {
     let cfg = DeviceConfig::parse(include_str!("../../../devices/marble.toml")).unwrap();
     assert_eq!(cfg.firmware.as_ref().expect("marble names a firmware partition").partition, "modem");
     assert_eq!(cfg.partitions.mounted, ["persist"]);
-    assert_eq!(cfg.wlan.as_ref().expect("marble names its WLAN").interface, "wlan0");
+    let wlan = cfg.wlan.as_ref().expect("marble names its WLAN");
+    assert_eq!(wlan.interface, "wlan0");
+    assert_eq!(
+        wlan.modules,
+        ["cnss_prealloc", "cnss_nl", "cnss_utils", "mhi", "qrtr", "cnss2", "qca_cld3_wlan"]
+    );
+    assert_eq!(wlan.writes.len(), 1);
+    assert_eq!((wlan.writes[0].path.as_str(), wlan.writes[0].value.as_str()), ("/sys/kernel/cnss/fs_ready", "1"));
     assert_eq!(
         cfg.haptics.as_ref().expect("marble names its motor").resonance,
         "/sys/class/haptics/lra_frequency_hz"

@@ -41,9 +41,8 @@ pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
             }).or_insert(option);
         }
     }
+    let present = kernel_present_modules();
     if dirs.iter().any(|p| p.starts_with("/lib/modules/5.10") || p.starts_with("/lib/modules/6.6")) {
-        let present=fs::read_to_string("/proc/modules").unwrap_or_default().lines()
-            .filter_map(|s|s.split_whitespace().next().map(str::to_owned)).collect();
         let files=priority_plan(dirs,names,&present)?;
         for dir in dirs {
             for line in fs::read_to_string(dir.join("modules.options")).unwrap_or_default().lines() {
@@ -61,11 +60,12 @@ pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
     }
     let mut loaded = Vec::new();
     for name in names {
-        let file = format!("{name}.ko");
-        let dir = dirs
-            .iter()
-            .find(|d| d.join(&file).is_file())
-            .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
+        if modprobe::canonical(name).is_some_and(|c| present.contains(&c)) {
+            continue;
+        }
+        let Some((dir, file)) = find_module_file(dirs, name) else {
+            bail!("{name}.ko is in none of {dirs:?}");
+        };
         // A module's settings may also be in the source's own modules.options,
         // as Android's libmodprobe reads them.
         for line in fs::read_to_string(dir.join("modules.options")).unwrap_or_default().lines() {
@@ -300,6 +300,54 @@ mod tests {
     }
 }
 
+/// Modules already active in the running kernel, either dynamically loaded
+/// (`/proc/modules`) or built into `Image` (`/sys/module/<name>`).
+fn kernel_present_modules() -> BTreeSet<String> {
+    let mut present: BTreeSet<String> = fs::read_to_string("/proc/modules")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|s| s.split_whitespace().next().and_then(modprobe::canonical))
+        .collect();
+    if let Ok(entries) = fs::read_dir("/sys/module") {
+        for e in entries.flatten() {
+            if let Ok(name) = e.file_name().into_string()
+                && let Some(canon) = modprobe::canonical(&name)
+            {
+                present.insert(canon);
+            }
+        }
+    }
+    present
+}
+
+/// Alternate `.ko` names used across Qualcomm 5.10 / 6.6 trees for the same
+/// logical WLAN driver.
+fn module_aliases(canonical: &str) -> &'static [&'static str] {
+    match canonical {
+        "qca_cld3_wlan" => &["qca_cld3_qca6490", "wlan"],
+        "qca_cld3_qca6490" => &["qca_cld3_wlan", "wlan"],
+        _ => &[],
+    }
+}
+
+fn find_module_file<'a>(dirs: &'a [PathBuf], name: &str) -> Option<(&'a PathBuf, String)> {
+    let mut candidates = vec![format!("{name}.ko")];
+    if let Some(canon) = modprobe::canonical(name) {
+        if format!("{canon}.ko") != candidates[0] {
+            candidates.push(format!("{canon}.ko"));
+        }
+        for alias in module_aliases(&canon) {
+            candidates.push(format!("{alias}.ko"));
+        }
+    }
+    for candidate in candidates {
+        if let Some(dir) = dirs.iter().find(|d| d.join(&candidate).is_file()) {
+            return Some((dir, candidate));
+        }
+    }
+    None
+}
+
 /// Resolve every edge against the first provider, including dependencies of a
 /// module that lives in another partition. Never retry a rejected signature.
 pub fn priority_plan(dirs:&[PathBuf], names:&[String], present:&BTreeSet<String>) -> Result<Vec<PathBuf>> {
@@ -320,7 +368,17 @@ pub fn priority_plan(dirs:&[PathBuf], names:&[String], present:&BTreeSet<String>
         }
     }
     for name in present {graph.deps.remove(name);}
-    let ask:Vec<_>=names.iter().filter_map(|n|modprobe::canonical(n)).collect();
+    let mut ask = Vec::new();
+    for n in names {
+        let Some(canon) = modprobe::canonical(n) else { continue };
+        if present.contains(&canon) || map.contains_key(&canon) {
+            ask.push(canon);
+        } else if let Some(alias) = module_aliases(&canon).iter().copied().find(|a| present.contains(*a) || map.contains_key(*a)) {
+            ask.push(alias.to_string());
+        } else {
+            ask.push(canon);
+        }
+    }
     if ask.is_empty() {return Ok(Vec::new())}
     graph.load_order(&ask).into_iter().filter(|m|!present.contains(m))
         .map(|m|map.get(&m).cloned().with_context(||format!("missing module {m} in {dirs:?}"))).collect()
@@ -339,4 +397,20 @@ fn marble_priority_and_missing_module_fallback() {
     assert_eq!(priority_plan(&dirs[1..],&want,&BTreeSet::new()).unwrap()[0],dirs[1].join("bus.ko"));
     assert!(priority_plan(&dirs[..2],&want,&BTreeSet::new()).is_err());
     assert!(priority_plan(&dirs[..2],&want,&BTreeSet::from(["touch".into()])).unwrap().is_empty());
+}
+
+#[test]
+fn qcacld_alias_and_builtin_modules_resolve_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("dlkm");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("cnss2.ko"), []).unwrap();
+    fs::write(dir.join("qca_cld3_qca6490.ko"), []).unwrap();
+    fs::write(dir.join("modules.dep"), "qca_cld3_qca6490.ko: cnss2.ko
+cnss2.ko:
+").unwrap();
+    let ask = ["mhi".to_string(), "qrtr".to_string(), "cnss2".to_string(), "qca_cld3_wlan".to_string()];
+    let present = BTreeSet::from(["mhi".to_string(), "qrtr".to_string()]);
+    let plan = priority_plan(std::slice::from_ref(&dir), &ask, &present).unwrap();
+    assert_eq!(plan, [dir.join("cnss2.ko"), dir.join("qca_cld3_qca6490.ko")]);
 }

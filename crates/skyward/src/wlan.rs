@@ -746,31 +746,172 @@ impl Station {
     }
 }
 
+/// Candidate locations where Qualcomm vendor trees store `WCNSS_qcom_cfg.ini`.
+const WCNSS_CFG_CANDIDATES: [&str; 6] = [
+    "/vendor/etc/wifi/qca6490/WCNSS_qcom_cfg.ini",
+    "/vendor/etc/wifi/WCNSS_qcom_cfg.ini",
+    "/odm/etc/wifi/qca6490/WCNSS_qcom_cfg.ini",
+    "/odm/etc/wifi/WCNSS_qcom_cfg.ini",
+    "/mnt/vendor/persist/wlan/WCNSS_qcom_cfg.ini",
+    "/vendor/firmware_mnt/image/wlan/qca_cld/WCNSS_qcom_cfg.ini",
+];
+
+/// Candidate locations for factory WLAN MAC calibration in `persist`.
+const WLAN_MAC_CANDIDATES: [&str; 2] = [
+    "/mnt/vendor/persist/wlan_mac.bin",
+    "/mnt/vendor/persist/wlan/wlan_mac.bin",
+];
+
+/// Optional Qualcomm CNSS/QRTR helper modules loaded opportunistically before
+/// `cnss2` when present as `.ko` files in the module directories.
+const CNSS_OPTIONAL_HELPERS: [&str; 4] = [
+    "rfkill",
+    "qrtr-mhi",
+    "cnss_plat_ipc_qmi_svc",
+    "wlan_firmware_service",
+];
+
+/// Ensure `firmware_mnt` (`modem` + `/firmware`) and `persist` (`/mnt/vendor/persist`)
+/// are mounted before notifying `/sys/kernel/cnss/fs_ready` or loading `qca_cld3_wlan`.
+fn ensure_firmware_and_persist_mounts() {
+    let _ = fs::write("/proc/sys/kernel/firmware_config/force_sysfs_fallback", "1");
+    let fw_shown = Path::new("/firmware");
+    let fw_vendor = Path::new("/vendor/firmware_mnt");
+    let fw_mounted = skyward_block::mount::is_mount_point(fw_vendor).unwrap_or(false)
+        || skyward_block::mount::is_mount_point(fw_shown).unwrap_or(false);
+    if !fw_mounted {
+        if let Ok(at) = skyward_block::fstab::mount("modem") {
+            let _ = skyward_sys::kmsg(&format!("wlan: mounted modem firmware on {}", at.display()));
+            if !skyward_block::mount::is_mount_point(fw_shown).unwrap_or(false) {
+                let _ = fs::create_dir_all(fw_shown);
+                let _ = skyward_block::mount::bind(&at, fw_shown);
+            }
+        } else {
+            let _ = skyward_sys::kmsg("wlan: modem firmware partition not mounted");
+        }
+    } else if skyward_block::mount::is_mount_point(fw_vendor).unwrap_or(false)
+        && !skyward_block::mount::is_mount_point(fw_shown).unwrap_or(false)
+    {
+        let _ = fs::create_dir_all(fw_shown);
+        let _ = skyward_block::mount::bind(fw_vendor, fw_shown);
+    }
+
+    let persist = Path::new("/mnt/vendor/persist");
+    if !skyward_block::mount::is_mount_point(persist).unwrap_or(false)
+        && let Ok(at) = skyward_block::fstab::mount("persist")
+    {
+        let _ = skyward_sys::kmsg(&format!("wlan: mounted persist on {}", at.display()));
+    }
+}
+
+/// Ensure `WCNSS_qcom_cfg.ini` (and `wlan_mac.bin` if present) symlinks exist
+/// under `firmware_root/wlan/qca_cld/{,qca6490/}` so `request_firmware` succeeds
+/// without `/data/vendor/wlan`.
+fn ensure_wcnss_symlinks_in(firmware_root: &Path, cfg_candidates: &[&Path], mac_candidates: &[&Path]) -> Result<Option<PathBuf>> {
+    let Some(&source) = cfg_candidates.iter().find(|p| fs::metadata(p).is_ok_and(|m| m.is_file())) else {
+        return Ok(None);
+    };
+    let targets = [
+        firmware_root.join("wlan/qca_cld/WCNSS_qcom_cfg.ini"),
+        firmware_root.join("wlan/qca_cld/qca6490/WCNSS_qcom_cfg.ini"),
+    ];
+    for link in &targets {
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
+        }
+        if fs::symlink_metadata(link).is_ok() {
+            let _ = fs::remove_file(link);
+        }
+        std::os::unix::fs::symlink(source, link)
+            .with_context(|| format!("symlink {} -> {}", link.display(), source.display()))?;
+    }
+    if let Some(&mac_src) = mac_candidates.iter().find(|p| fs::metadata(p).is_ok_and(|m| m.is_file())) {
+        for link in [
+            firmware_root.join("wlan/qca_cld/wlan_mac.bin"),
+            firmware_root.join("wlan/qca_cld/qca6490/wlan_mac.bin"),
+        ] {
+            if fs::symlink_metadata(&link).is_ok() {
+                let _ = fs::remove_file(&link);
+            }
+            let _ = std::os::unix::fs::symlink(mac_src, &link);
+        }
+    }
+    Ok(Some(source.to_path_buf()))
+}
+
+/// Split WLAN modules into the CNSS platform stage (up to and including `cnss2`)
+/// and the host driver stage (`qca_cld3_wlan`), so `fs_ready = 1` can be written
+/// as soon as `cnss2` registers `/sys/kernel/cnss/fs_ready`.
+fn split_cnss_stages(configured: &[String]) -> (Vec<String>, Vec<String>) {
+    match configured.iter().position(|m| m == "cnss2") {
+        Some(idx) => (configured[..=idx].to_vec(), configured[idx + 1..].to_vec()),
+        None => (configured.to_vec(), Vec::new()),
+    }
+}
+
+fn apply_wlan_writes(writes: &[skyward_config::Write], wait_for_node: bool) -> Result<()> {
+    for w in writes {
+        let p = Path::new(&w.path);
+        if wait_for_node && !p.exists() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !p.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if p.exists() || !wait_for_node {
+            fs::write(p, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+        }
+    }
+    Ok(())
+}
+
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
 fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
     if !net.exists() {
+        ensure_firmware_and_persist_mounts();
+        let cfg_refs: Vec<&Path> = WCNSS_CFG_CANDIDATES.iter().map(Path::new).collect();
+        let mac_refs: Vec<&Path> = WLAN_MAC_CANDIDATES.iter().map(Path::new).collect();
+        if let Some(ini) = ensure_wcnss_symlinks_in(Path::new(FIRMWARE), &cfg_refs, &mac_refs)? {
+            let _ = skyward_sys::kmsg(&format!("wlan: linked WCNSS_qcom_cfg.ini -> {}", ini.display()));
+        }
         for file in &cfg.firmware {
             place(file)?;
         }
-        for path in skyward_modules::load(modules, &cfg.modules)? {
+        let (mut stage1, stage2) = split_cnss_stages(&cfg.modules);
+        // Opportunistically include platform QMI/MHI helper .ko modules before
+        // cnss2 when present on the device's module partitions.
+        if !stage2.is_empty() {
+            let insert_at = stage1.len().saturating_sub(1);
+            for helper in CNSS_OPTIONAL_HELPERS {
+                let already = stage1.iter().chain(&stage2).any(|m| m == helper);
+                let exists = modules.iter().any(|d| d.join(format!("{helper}.ko")).is_file() || d.join(format!("{}.ko", helper.replace('-', "_"))).is_file());
+                if !already && exists {
+                    stage1.insert(insert_at, helper.to_string());
+                }
+            }
+        }
+        for path in skyward_modules::load(modules, &stage1)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
-        for w in &cfg.writes {
-            fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+        if !stage2.is_empty() {
+            apply_wlan_writes(&cfg.writes, true)?;
+            for path in skyward_modules::load(modules, &stage2)? {
+                skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+            }
         }
+        apply_wlan_writes(&cfg.writes, false)?;
     }
     let until = Instant::now() + INTERFACE_WAIT;
-    while !net.exists() {
+    let ifindex = net.join("ifindex");
+    while !net.exists() || fs::read_to_string(&ifindex).map(|s| s.trim().is_empty()).unwrap_or(true) {
         ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
         thread::sleep(INTERFACE_POLL);
     }
     // The driver makes its interface before it will take it up: on a cold
     // start it is still handing the chip its firmware, and the open answers
-    // busy until that ends, seconds after the interface appears. Waiting
-    // for the interface alone left the first try to fail, and the screen to
-    // say so until the WLAN was asked for a second time.
+    // busy until that ends, seconds after the interface appears.
     loop {
         match iface::set_up(&cfg.interface, true) {
             Ok(()) => return Ok(()),
@@ -783,7 +924,9 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
 /// Whether what the driver answered says it has the interface but is not
 /// ready to have it taken up yet.
 fn still_coming_up(e: &anyhow::Error) -> bool {
-    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| io.raw_os_error() == Some(libc::EBUSY))
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| {
+        matches!(io.raw_os_error(), Some(libc::EBUSY | libc::ENODEV | libc::EAGAIN))
+    })
 }
 
 /// Put a file the driver asks for where the firmware loader looks. One the
@@ -837,7 +980,7 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
         path.push(dir.to_string_lossy().into_owned());
     }
     let mut child = Process::new(&cfg.supplicant)
-        .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
+        .args(["-i", &cfg.interface, "-Dnl80211", "-c"])
         .arg(&settings)
         .env("LD_LIBRARY_PATH", path.join(":"))
         .current_dir("/")
@@ -874,4 +1017,43 @@ fn end(child: &mut Child, control: Option<&Control>) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_cnss_chain_before_qcacld_host_driver() {
+        let chain: Vec<String> = ["cnss_prealloc", "cnss_nl", "cnss_utils", "mhi", "qrtr", "cnss2", "qca_cld3_wlan"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (stage1, stage2) = split_cnss_stages(&chain);
+        assert_eq!(stage1, ["cnss_prealloc", "cnss_nl", "cnss_utils", "mhi", "qrtr", "cnss2"]);
+        assert_eq!(stage2, ["qca_cld3_wlan"]);
+    }
+
+    #[test]
+    fn links_wcnss_cfg_skipping_dangling_targets_and_populating_qca6490_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("etc_firmware");
+        let dangling = tmp.path().join("dangling_WCNSS_qcom_cfg.ini");
+        std::os::unix::fs::symlink("/nonexistent/data/vendor/wlan/WCNSS_qcom_cfg.ini", &dangling).unwrap();
+        let real_ini = tmp.path().join("vendor_WCNSS_qcom_cfg.ini");
+        fs::write(&real_ini, "END
+").unwrap();
+        let real_mac = tmp.path().join("wlan_mac.bin");
+        fs::write(&real_mac, [0x02, 0x00, 0x00, 0x11, 0x22, 0x33]).unwrap();
+
+        let chosen = ensure_wcnss_symlinks_in(&fw, &[dangling.as_path(), real_ini.as_path()], &[real_mac.as_path()])
+            .unwrap()
+            .expect("found real ini");
+        assert_eq!(chosen, real_ini);
+        assert_eq!(fs::read_to_string(fw.join("wlan/qca_cld/WCNSS_qcom_cfg.ini")).unwrap(), "END
+");
+        assert_eq!(fs::read_to_string(fw.join("wlan/qca_cld/qca6490/WCNSS_qcom_cfg.ini")).unwrap(), "END
+");
+        assert!(fw.join("wlan/qca_cld/qca6490/wlan_mac.bin").is_file());
+    }
 }
