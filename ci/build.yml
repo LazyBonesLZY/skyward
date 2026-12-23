@@ -109,6 +109,8 @@ jobs:
       kernel_short: ${{ steps.kref.outputs.short }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Resolve Marble 6.6 kernel commit
         id: kref
         env:
@@ -175,6 +177,7 @@ jobs:
           KERNEL_SHA: ${{ steps.kref.outputs.sha }}
         run: |
           set -euo pipefail
+          rm -rf kernel-src "$RUNNER_TEMP/marble"
           git init -q kernel-src
           git -C kernel-src fetch --depth=1 --no-tags "https://github.com/${KERNEL_REPO}.git" "$KERNEL_SHA"
           git -C kernel-src checkout -q --detach "$KERNEL_SHA"
@@ -197,10 +200,15 @@ jobs:
         working-directory: kernel-src
         env:
           VARIANT: rootless
-          GITHUB_WORKSPACE: ${{ github.workspace }}/kernel-src
           LC_ALL: C
           TZ: UTC
-        run: bash ci/marble-sources.sh
+        run: |
+          set -euo pipefail
+          # GitHub Actions ignores overrides of default GITHUB_* variables in YAML `env:`,
+          # so export GITHUB_WORKSPACE inside the shell for ci/marble-sources.sh.
+          export GITHUB_WORKSPACE="$PWD"
+          test -f "$GITHUB_WORKSPACE/config/upstream-lock.json"
+          bash ci/marble-sources.sh
 
       - name: Build and CMS-sign Marble 6.6 Image & external driver groups
         if: steps.ko-cache.outputs.cache-hit != 'true'
@@ -208,7 +216,6 @@ jobs:
         env:
           VARIANT: rootless
           MARBLE_ALLOW_SKIP_DTBO: "1"
-          GITHUB_WORKSPACE: ${{ github.workspace }}/kernel-src
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_BASEDIR: ${{ runner.temp }}/marble
           CCACHE_COMPILERCHECK: content
@@ -220,6 +227,7 @@ jobs:
           TZ: UTC
         run: |
           set -euo pipefail
+          export GITHUB_WORKSPACE="$PWD"
           clang --version
           ccache -z
           python3 -u ci/marble-build.py --kernel
@@ -236,7 +244,7 @@ jobs:
             --kernel-modules "$RUNNER_TEMP/marble/artifacts/modules" \
             --profile-run6 profiles/run6 \
             --out marble66-bundle/modules
-          for f in Image early.tar.zst modules.tar.zst kernel.release kernel-build-identity.json verified-modules.tsv; do
+          for f in Image dtbo.img early.tar.zst modules.tar.zst kernel.release kernel-build-identity.json verified-modules.tsv; do
             if [ -f "$RUNNER_TEMP/marble/artifacts/$f" ]; then
               cp "$RUNNER_TEMP/marble/artifacts/$f" marble66-bundle/kernel/
             fi
