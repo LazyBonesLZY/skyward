@@ -1,0 +1,677 @@
+
+pub use crate::orig_pages::*;
+
+use crate::app::{
+    slider_place, Action, BackupField, Confirm, CustomScreen, Data, Frame, Hit, Place, Screen,
+    SkywardEnd, SkywardJob, Slider, Source, State, Switch, UsbDrive, Wipe, BACKUP_PARTS,
+    SCREEN_OFF, WIPES,
+};
+use crate::canvas::Canvas;
+use crate::color::Rgba;
+use crate::fmt;
+use crate::geom::Rect;
+use crate::icons::Icon;
+use crate::lang::{Lang, Text};
+use crate::texts;
+use crate::theme::Theme;
+use crate::widgets::{self, Caption, Row, Trail};
+use skyward_info::VERSION;
+
+const BLUE: Rgba = Rgba::rgb(0x34, 0x82, 0xff);
+const GREEN: Rgba = Rgba::rgb(0x1d, 0xcd, 0x3a);
+const PURPLE: Rgba = Rgba::rgb(0x77, 0x67, 0xf9);
+const SLATE: Rgba = Rgba::rgb(0x8c, 0x9d, 0xb0);
+const ORANGE: Rgba = Rgba::rgb(0xff, 0x69, 0x00);
+const RED: Rgba = Rgba::rgb(0xfa, 0x38, 0x2e);
+
+const WIPE_GROUPS: [(Text, &[Wipe]); 2] = [
+    (texts::wipe::SINGLE, &[Wipe::AppData, Wipe::Media, Wipe::Modules]),
+    (
+        texts::wipe::FREE_SPACE,
+        &[Wipe::AppCaches, Wipe::SystemCaches, Wipe::Art, Wipe::Logs, Wipe::Updates, Wipe::Cache],
+    ),
+];
+
+fn sheet(cx: &Ctx, h: u32, bg: Rgba) -> Canvas {
+    let w = cx.t.m.w;
+    let Band { rows, cols } = cx.band.unwrap_or(Band { rows: (0, h), cols: (0, w) });
+    Canvas::band(w, h, rows.0..rows.1, cols.0..cols.1, bg)
+}
+
+fn page(cx: &Ctx) -> Canvas {
+    sheet(cx, cx.t.m.h, cx.t.pal.bg)
+}
+
+fn long_page(cx: &Ctx) -> Canvas {
+    sheet(cx, cx.t.m.h * 3, cx.t.pal.bg)
+}
+
+fn fitted(t: &Theme, bottom: f32) -> u32 {
+    ((bottom + t.m.bottom_margin).ceil() as u32).max(t.m.h)
+}
+
+fn fit(c: Canvas, t: &Theme, bottom: f32) -> Canvas {
+    c.crop_height(fitted(t, bottom))
+}
+
+fn hits(rects: &[Rect], actions: &[Action]) -> Vec<Hit> {
+    rects.iter().zip(actions).map(|(&rect, &action)| Hit { rect, action }).collect()
+}
+
+pub fn render(screen: Screen, cx: &Ctx) -> Frame {
+    if let Some(custom) = cx.state.custom_screen {
+        return match custom {
+            CustomScreen::FormatData => format_data_page(cx),
+            CustomScreen::KsuLkm => ksu_lkm_page(cx),
+        };
+    }
+    match screen {
+        Screen::Settings => settings(cx),
+        Screen::Wipe => wipe(cx),
+        Screen::Backup => backup(cx),
+        Screen::Install => install(cx),
+        Screen::Advanced => advanced(cx),
+        _ => crate::orig_pages::render(screen, cx),
+    }
+}
+
+fn format_data_page(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let warn = l.among(
+        "此操作将直接格式化 /data 分区（重建 f2fs/ext4 文件系统并清除全部内部存储文件与 FBEv2 加密密钥），操作不可撤销。",
+        "此操作將直接格式化 /data 分區（重建檔案系統並清除全部內部儲存與 FBEv2 加密金鑰），無法復原。",
+        "This formats the /data partition directly (recreating the filesystem and erasing all internal storage and FBEv2 encryption keys). This cannot be undone.",
+    );
+    let y = widgets::paragraph(&mut c, t, f, top, warn);
+    let cancel_label = l.among("返回清除数据页", "返回清除資料頁", "Back to Wipe");
+    let back_list = widgets::list(
+        &mut c,
+        t,
+        f,
+        y + t.m.card_gap,
+        &[Row::new(cancel_label).icon(SLATE, Icon::Folder)],
+    );
+    out.extend(hits(&back_list.rows, &[Action::CloseCustomScreen]));
+    let slide_label = l.among("滑动格式化 Data", "滑動格式化 Data", "Slide to Format Data");
+    let track = widgets::confirm(&mut c, t, f, back_list.bottom + t.m.dp(24.0), slide_label, true, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::Wipe) });
+    let title = l.among("格式化 Data 分区", "格式化 Data 分區", "Format Data");
+    Frame::new(t, fit(c, t, track.y + track.h), out, title, top)
+}
+
+fn ksu_lkm_page(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let desc = l.among(
+        "自动提取目标槽位 init_boot（若无则回退 boot），向 Ramdisk 注入 kernelsu.ko / bakasu.ko 与 init.ksu.rc，保留 AVB 签名尾块并以 4MB 对齐缓冲刷回。",
+        "自動提取目標槽位 init_boot（若無則回退 boot），向 Ramdisk 注入 kernelsu.ko / bakasu.ko 與 init.ksu.rc，保留 AVB 尾塊並刷回。",
+        "Extracts target slot init_boot (or boot fallback), injects kernelsu.ko / bakasu.ko and init.ksu.rc into the ramdisk while preserving the AVB footer, and flashes back.",
+    );
+    let y = widgets::paragraph(&mut c, t, f, top, desc);
+    let slot_heading = l.among("目标槽位", "目標槽位", "Target Slot");
+    let y = widgets::section(&mut c, t, f, y, slot_heading);
+    let slot_a = l.among("槽位 A (_a)", "槽位 A (_a)", "Slot A (_a)");
+    let slot_b = l.among("槽位 B (_b)", "槽位 B (_b)", "Slot B (_b)");
+    let slots = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(slot_a).trail(Trail::Check(!s.ksu_slot_b)),
+            Row::new(slot_b).trail(Trail::Check(s.ksu_slot_b)),
+        ],
+    );
+    out.extend(hits(&slots.rows, &[Action::SelectKsuSlot(false), Action::SelectKsuSlot(true)]));
+
+    let lkm_heading = l.among("检测到的 LKM 模块", "偵測到的 LKM 模組", "Detected LKM Module");
+    let y = widgets::section(&mut c, t, f, slots.bottom, lkm_heading);
+    let detected = s.ksu_detected_lkm.as_deref().unwrap_or_else(|| {
+        l.among(
+            "自动检索 /skyward/lkm、/data/adb/ksu、/sdcard/Download、/tmp",
+            "自動檢索 /skyward/lkm、/data/adb/ksu、/sdcard/Download、/tmp",
+            "Auto-search /skyward/lkm, /data/adb/ksu, /sdcard/Download, /tmp",
+        )
+    });
+    let info_list = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[Row::new("KernelSU / BakaSU (.ko)").icon(GREEN, Icon::Shield).subtitle(detected).trail(Trail::None)],
+    );
+    let cancel_label = l.among("返回高级设置", "返回進階設定", "Back to Advanced");
+    let back_list = widgets::list(
+        &mut c,
+        t,
+        f,
+        info_list.bottom + t.m.card_gap,
+        &[Row::new(cancel_label).icon(SLATE, Icon::Folder)],
+    );
+    out.extend(hits(&back_list.rows, &[Action::CloseCustomScreen]));
+    let slide_label = l.among("滑动修补并刷入 LKM", "滑動修補並刷入 LKM", "Slide to Patch & Flash LKM");
+    let track = widgets::confirm(&mut c, t, f, back_list.bottom + t.m.dp(24.0), slide_label, false, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::RunScript) });
+    let title = l.among("安装 KernelSU / BakaSU", "安裝 KernelSU / BakaSU", "Install KernelSU / BakaSU");
+    Frame::new(t, fit(c, t, track.y + track.h), out, title, top)
+}
+
+fn skyward_value(cx: &Ctx) -> Option<&'static str> {
+    let (s, l) = (cx.state, cx.state.lang);
+    if s.updating_skyward() {
+        return Some(l.pick(texts::skyward_update::UPDATING));
+    }
+    match (s.skyward_newest(), &s.skyward_job) {
+        (_, Some(SkywardJob { outcome: Some(SkywardEnd::Updated(_)), .. })) => {
+            Some(l.pick(texts::skyward_update::UPDATED))
+        }
+        (Some(n), _) if n.newer && n.build.is_some() => Some(l.pick(texts::update::NEW_VERSION)),
+        _ => None,
+    }
+}
+
+fn update_value(cx: &Ctx) -> &'static str {
+    let (s, l) = (cx.state, cx.state.lang);
+    if let Some(job) = s.download.as_ref().filter(|job| job.outcome.is_none()) {
+        return l.pick(if job.waiting { texts::update::WAITING_NETWORK } else { texts::update::DOWNLOADING });
+    }
+    if s.newest().is_some_and(|r| cx.info.os_version.as_deref() != Some(r.version.as_str())) {
+        return l.pick(texts::update::NEW_VERSION);
+    }
+    fmt::update_value(l, &s.update)
+}
+
+pub fn settings(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let themes = widgets::theme_picker(&mut c, t, f, l, top + t.m.dp(8.9));
+    out.extend(hits(&themes.rows, &[Action::Theme { dark: false }, Action::Theme { dark: true }]));
+    let mut y = widgets::section(&mut c, t, f, themes.bottom, l.pick(texts::settings::BRIGHTNESS));
+    let off = fmt::screen_off(l, SCREEN_OFF[s.screen_off]);
+    let below = Row::new(l.pick(texts::page::SCREEN_TIMEOUT)).trail(Trail::Value(&off));
+    let slider = widgets::slider_card(
+        &mut c,
+        t,
+        f,
+        y,
+        Caption::Sun,
+        l.pick(texts::settings::SCREEN_BRIGHTNESS),
+        slider_place(s.brightness),
+        Some(below),
+    );
+    out.push(Hit { rect: slider.track, action: Action::Slider(Slider::Brightness) });
+    if let Some(r) = slider.below {
+        out.push(Hit { rect: r, action: Action::Open(Screen::ScreenOff) });
+    }
+
+    y = widgets::section(&mut c, t, f, slider.bottom, l.pick(texts::settings::VIBRATION));
+    let below = Row::new(l.pick(texts::settings::TOUCH_VIBRATION)).trail(Trail::Switch(s.vibrate));
+    let vibration = widgets::slider_card(
+        &mut c,
+        t,
+        f,
+        y,
+        Caption::Vibrate,
+        l.pick(texts::settings::VIBRATION_INTENSITY),
+        s.vibration,
+        Some(below),
+    );
+    out.push(Hit { rect: vibration.track, action: Action::Slider(Slider::Vibration) });
+    if let Some(r) = vibration.below {
+        out.push(Hit { rect: r, action: Action::Toggle(Switch::Vibrate) });
+    }
+    y = widgets::section(&mut c, t, f, vibration.bottom, l.pick(texts::settings::GENERAL));
+    let general = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::page::LANGUAGE)).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
+            Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
+        ],
+    );
+    out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
+    y = widgets::section(&mut c, t, f, general.bottom, "USB");
+    let usb = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer))],
+    );
+    out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+    y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
+    let adb = widgets::list(
+        &mut c,
+        t,
+        f,
+        y + t.m.card_gap,
+        &[Row::new(l.pick(texts::settings::ADB)).icon(GREEN, Icon::Terminal).trail(Trail::Switch(s.adb))],
+    );
+    out.extend(hits(&adb.rows, &[Action::Toggle(Switch::Adb)]));
+    y = widgets::footnote(&mut c, t, f, adb.bottom, l.pick(texts::settings::ADB_NOTE));
+    y = widgets::section(&mut c, t, f, y, l.among("屏幕唤醒手势", "螢幕喚醒手勢", "Wake Gestures"));
+    let gestures = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.among("单击亮屏 (ST2W)", "單擊亮屏 (ST2W)", "Single Tap to Wake (ST2W)"))
+                .subtitle(l.among("息屏时单击触摸屏唤醒显示", "息屏時單擊觸控螢幕喚醒顯示", "Wake screen with a single tap"))
+                .trail(Trail::Switch(s.single_tap_wake)),
+            Row::new(l.among("双击亮屏 (DT2W)", "雙擊亮屏 (DT2W)", "Double Tap to Wake (DT2W)"))
+                .subtitle(l.among("息屏时快速双击触摸屏唤醒显示", "息屏時快速雙擊觸控螢幕喚醒顯示", "Wake screen with a double tap"))
+                .trail(Trail::Switch(s.double_tap_wake)),
+        ],
+    );
+    out.extend(hits(
+        &gestures.rows,
+        &[Action::Toggle(Switch::SingleTapWake), Action::Toggle(Switch::DoubleTapWake)],
+    ));
+    y = widgets::section(&mut c, t, f, gestures.bottom, l.pick(texts::settings::DEBUGGING));
+    let debug = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)],
+    );
+    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal)]));
+    y = widgets::section(&mut c, t, f, debug.bottom, l.pick(texts::settings::ABOUT));
+    let mut rows = vec![Row::new(l.pick(texts::page::ABOUT)).trail(Trail::Value(VERSION))];
+    let mut opens = vec![Action::Open(Screen::About)];
+    if s.offers(Screen::SkywardUpdate) {
+        let row = Row::new(l.pick(texts::page::SKYWARD_UPDATE));
+        rows.push(match skyward_value(cx) {
+            Some(value) => row.trail(Trail::Value(value)),
+            None => row,
+        });
+        opens.push(Action::Open(Screen::SkywardUpdate));
+    }
+    let about = widgets::list(&mut c, t, f, y, &rows);
+    out.extend(hits(&about.rows, &opens));
+    Frame::new(t, fit(c, t, about.bottom), out, l.pick(texts::page::SETTINGS), top)
+}
+
+fn wipe_row(w: Wipe, s: &State) -> (&'static str, String) {
+    use texts::wipe::{part, what};
+    let l = s.lang;
+    let (title, what): (Text, String) = match w {
+        Wipe::Modules => (part::MODULES, l.pick(what::MODULES).into()),
+        Wipe::AppData => (part::APP_DATA, l.pick(what::APP_DATA).into()),
+        Wipe::Media if s.keeps_backups() => (part::MEDIA, l.pick(what::MEDIA_KEEPING).into()),
+        Wipe::Media => (part::MEDIA, l.pick(what::MEDIA).into()),
+        Wipe::AppCaches => (part::APP_CACHES, l.pick(what::APP_CACHES).into()),
+        Wipe::SystemCaches => (part::SYSTEM_CACHES, l.pick(what::SYSTEM_CACHES).into()),
+        Wipe::Art => (part::ART, l.pick(what::ART).into()),
+        Wipe::Logs => match s.phone_logs {
+            0 => (part::LOGS, l.pick(what::LOGS).into()),
+            n => (part::LOGS, what::logs_and_own(l, n as u64)),
+        },
+        Wipe::Updates => (part::UPDATES, l.pick(what::UPDATES).into()),
+        Wipe::Cache => (part::CACHE, l.pick(what::CACHE).into()),
+    };
+    (l.pick(title), what)
+}
+
+pub fn wipe(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let chosen = |w: Wipe| s.wipe[WIPES.iter().position(|&x| x == w).expect("every choice is one of WIPES")];
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let reset = widgets::list(
+        &mut c,
+        t,
+        f,
+        top,
+        &[Row::new(l.pick(texts::wipe::RESET)).subtitle(l.pick(texts::wipe::RESET_SUB))],
+    );
+    out.extend(hits(&reset.rows, &[Action::Open(Screen::FactoryReset)]));
+
+    let fmt_list = widgets::list(
+        &mut c,
+        t,
+        f,
+        reset.bottom + t.m.card_gap,
+        &[Row::new(l.among("格式化 Data 分区", "格式化 Data 分區", "Format Data Partition"))
+            .icon(RED, Icon::Mount)
+            .subtitle(l.among(
+                "直接格式化 /data 分区并重建文件系统与加密密钥",
+                "直接格式化 /data 分區並重建檔案系統與加密金鑰",
+                "Format /data directly and recreate filesystem & encryption keys",
+            ))],
+    );
+    out.extend(hits(&fmt_list.rows, &[Action::OpenFormatData]));
+
+    let mut y = fmt_list.bottom;
+    let (backups, bytes) = s.storage_backups();
+    let kept = texts::wipe::backups_kept(l, backups as u64, fmt::bytes(bytes));
+    for (title, items) in WIPE_GROUPS {
+        let offered = |w: &Wipe| match w {
+            Wipe::Cache => s.cache_partition,
+            Wipe::Modules => s.sizes.modules,
+            _ => true,
+        };
+        let shown: Vec<Wipe> = items.iter().copied().filter(offered).collect();
+        let below = widgets::section(&mut c, t, f, y, l.pick(title));
+        let lines: Vec<(&str, String, String)> = shown
+            .iter()
+            .map(|&w| {
+                let (name, sub) = wipe_row(w, s);
+                (name, sub, s.wipe_size(w).map(fmt::bytes).unwrap_or_default())
+            })
+            .collect();
+        let mut rows = Vec::new();
+        let mut acts = Vec::new();
+        for (&w, (name, sub, size)) in shown.iter().zip(&lines) {
+            rows.push(Row::new(name).subtitle(sub).trail(Trail::CheckValue(size, Some(chosen(w)))));
+            acts.push(Action::WipeItem(w));
+            if w == Wipe::Media && backups > 0 {
+                rows.push(Row::new(l.pick(texts::wipe::KEEP_BACKUPS)).subtitle(&kept).trail(Trail::Switch(s.keep_backups)));
+                acts.push(Action::Toggle(Switch::KeepBackups));
+            }
+        }
+        let list = widgets::list(&mut c, t, f, below, &rows);
+        out.extend(hits(&list.rows, &acts));
+        y = list.bottom;
+    }
+    let mut y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wipe::FREES_NOTE));
+    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wipe::NOTE));
+    if let (n @ 1.., bytes @ 1..) = s.wipe_chosen() {
+        y = widgets::footnote(&mut c, t, f, y, &texts::wipe::chosen(l, n as u64, fmt::bytes(bytes)));
+    }
+    let (label, danger) = confirm_label(Confirm::Wipe, cx.state);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::Wipe) });
+    Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::WIPE), top)
+}
+
+fn place_name(l: Lang, place: Place) -> &'static str {
+    l.pick(match place {
+        Place::Storage => texts::place::STORAGE,
+        Place::UsbDrive => texts::place::USB_DRIVE,
+    })
+}
+
+fn name_rows(c: &mut Canvas, cx: &Ctx, y: f32, name: Option<&str>, note: Option<&str>, out: &mut Vec<Hit>) -> f32 {
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    use texts::backup::naming as said;
+    let y = widgets::section(c, t, f, y, l.pick(said::TITLE));
+    let unset = l.pick(said::UNSET);
+    let rows = [
+        Row::new(l.pick(said::NAME)).subtitle(name.unwrap_or(unset)),
+        Row::new(l.pick(said::NOTE)).subtitle(note.unwrap_or(unset)),
+    ];
+    let list = widgets::list(c, t, f, y, &rows);
+    out.extend(hits(
+        &list.rows,
+        &[Action::NameBackup(BackupField::Name), Action::NameBackup(BackupField::Note)],
+    ));
+    list.bottom
+}
+
+pub fn backup(cx: &Ctx) -> Frame {
+    let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+
+    if s.fstab_partitions.len() > 8 {
+        let extra_h = (s.fstab_partitions.len() as u32) * t.m.dp(72.0).ceil() as u32;
+        c = sheet(cx, cx.t.m.h * 3 + extra_h, cx.t.pal.bg);
+    }
+
+    let mut y = top;
+    if !s.fstab_partitions.is_empty() {
+        let header = l.among(
+            "fstab 可备份分区（自由多选）",
+            "fstab 可備份分區（自由多選）",
+            "fstab Partitions (Free Multi-select)",
+        );
+        let sy = widgets::section_first(&mut c, t, f, y, header);
+        let all_on = s.fstab_partitions.iter().all(|p| p.selected);
+        let toggle_label = if all_on {
+            l.among("取消全选 fstab 分区", "取消全選 fstab 分區", "Clear All fstab Partitions")
+        } else {
+            l.among("全选 fstab 分区", "全選 fstab 分區", "Select All fstab Partitions")
+        };
+        let subs: Vec<String> = s
+            .fstab_partitions
+            .iter()
+            .map(|p| {
+                if p.size > 0 {
+                    format!("{} · {} · {}", p.mount_point, p.filesystem, fmt::bytes(p.size))
+                } else {
+                    format!("{} · {}", p.mount_point, p.filesystem)
+                }
+            })
+            .collect();
+        let mut fstab_rows = Vec::with_capacity(s.fstab_partitions.len() + 1);
+        let mut fstab_acts = Vec::with_capacity(s.fstab_partitions.len() + 1);
+        fstab_rows.push(Row::new(toggle_label).trail(Trail::Check(all_on)));
+        fstab_acts.push(Action::SelectAllFstabParts(!all_on));
+        for (idx, (p, sub)) in s.fstab_partitions.iter().zip(&subs).enumerate() {
+            fstab_rows.push(Row::new(&p.name).subtitle(sub).trail(Trail::Check(p.selected)));
+            fstab_acts.push(Action::ToggleFstabPart(idx));
+        }
+        let dyn_list = widgets::list(&mut c, t, f, sy, &fstab_rows);
+        out.extend(hits(&dyn_list.rows, &fstab_acts));
+        y = widgets::section(&mut c, t, f, dyn_list.bottom, l.pick(texts::backup::CONTENTS));
+    } else {
+        y = widgets::section_first(&mut c, t, f, y, l.pick(texts::backup::CONTENTS));
+    }
+
+    let system = fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS));
+    let (data, media) = match s.data == Data::Open {
+        true => (texts::backup::DATA_HOLDS, texts::backup::MEDIA_HOLDS),
+        false => (texts::backup::DATA_HOLDS_LOCKED, texts::backup::MEDIA_HOLDS_LOCKED),
+    };
+    let boot = l.pick(texts::backup::BOOT_HOLDS);
+    let modem = l.pick(texts::backup::MODEM_HOLDS);
+    let subs = [boot, system, l.pick(data), l.pick(media), modem];
+    let rows: Vec<Row> = BACKUP_PARTS
+        .iter()
+        .zip(subs)
+        .enumerate()
+        .map(|(k, (name, sub))| Row::new(l.pick(*name)).subtitle(sub).trail(Trail::Check(s.backup[k])))
+        .collect();
+    let parts = widgets::list(&mut c, t, f, y, &rows);
+    out.extend(hits(&parts.rows, &[0, 1, 2, 3, 4].map(Action::BackupPart)));
+    let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::backup::SAVE_TO));
+    let storage = match (s.data.storage_open(), i.storage.and_then(|storage| storage.free).map(fmt::gb)) {
+        (true, Some(free)) => texts::backup::free(l, free),
+        (true, None) => l.pick(texts::backup::FREE_UNKNOWN).to_string(),
+        (false, _) if s.data == Data::Erased => l.pick(texts::data::ERASED).to_string(),
+        (false, _) => l.pick(texts::decrypt::NEEDED).to_string(),
+    };
+    let usb = l.pick(match &s.usb_drive {
+        Some(UsbDrive::Shown) => texts::backup::CONNECTED,
+        Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
+        None => texts::usb_drive::WANTED,
+    });
+    let places = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(place_name(l, Place::Storage)).subtitle(&storage).trail(Trail::Check(s.backup_to == Place::Storage)),
+            Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.backup_to == Place::UsbDrive)),
+        ],
+    );
+    out.extend(hits(&places.rows, &[Action::BackupTo(Place::Storage), Action::BackupTo(Place::UsbDrive)]));
+    let named = name_rows(&mut c, cx, places.bottom, s.backup_name.as_deref(), s.backup_note.as_deref(), &mut out);
+    let y = widgets::section(&mut c, t, f, named, l.pick(texts::common::OPTIONS));
+    let options = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::backup::COMPRESS)).subtitle(l.pick(texts::backup::COMPRESS_NOTE)).trail(Trail::Switch(s.compress)),
+            Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE)).trail(Trail::Switch(s.verify)),
+        ],
+    );
+    out.extend(hits(&options.rows, &[Action::Toggle(Switch::Compress), Action::Toggle(Switch::Verify)]));
+    let y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
+    let (label, danger) = confirm_label(Confirm::Backup, cx.state);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::Backup) });
+    Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::BACKUP), top)
+}
+
+fn install_title(l: Lang, source: Source) -> &'static str {
+    use texts::install::title;
+    l.pick(match source {
+        Source::Computer => title::FROM_COMPUTER,
+        Source::File(Place::Storage) => title::FROM_STORAGE,
+        Source::File(Place::UsbDrive) => title::FROM_USB_DRIVE,
+        Source::Opened { .. } => title::FROM_FILES,
+        Source::Asked { security: false } => title::SYSTEM_UPDATE,
+        Source::Asked { security: true } => title::SECURITY_UPDATE,
+        Source::Rescue => title::RESCUE,
+    })
+}
+
+pub fn install(cx: &Ctx) -> Frame {
+    let (t, f, i, l) = (cx.t, cx.f, cx.info, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let mut facts = Vec::new();
+    if let Some(v) = &i.os_version {
+        facts.push((l.pick(texts::install::CURRENT_SYSTEM), v.clone()));
+    }
+    if let Some(p) = &i.security_patch {
+        facts.push((l.pick(texts::install::SECURITY_PATCH), fmt::patch(l, p)));
+    }
+    if let Some(s) = i.slot {
+        facts.push((l.pick(texts::slot::CURRENT), texts::install::slot_detail(l, s.letter(), s.other().letter())));
+    }
+    let ways = l.pick(texts::install::WAYS);
+    let y = if facts.is_empty() {
+        widgets::section_first(&mut c, t, f, top, ways)
+    } else {
+        let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::common::THIS_PHONE));
+        let y = widgets::info_card(&mut c, t, f, y, &facts);
+        widgets::section(&mut c, t, f, y, ways)
+    };
+    let mut rows = Vec::new();
+    if let Some(note) = fmt::snapshot_note(l, &i.snapshot) {
+        rows.push(Row::new(fmt::snapshot(l, &i.snapshot)).icon(ORANGE, Icon::Layers).subtitle(note).trail(Trail::None));
+    }
+    let data = &cx.state.data;
+    let (storage, from_storage) = if data.storage_open() {
+        (texts::install::CHOOSE_IN_STORAGE, Action::Open(Screen::Choose(Place::Storage)))
+    } else if *data == Data::Erased {
+        (texts::data::ERASED, Action::Open(Screen::Decrypt))
+    } else {
+        (texts::decrypt::NEEDED, Action::Open(Screen::Decrypt))
+    };
+    let usb = match &cx.state.usb_drive {
+        Some(UsbDrive::Shown) => texts::install::CHOOSE_ON_USB_DRIVE,
+        Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
+        None => texts::usb_drive::WANTED,
+    };
+    rows.push(Row::new(install_title(l, Source::File(Place::Storage))).icon(BLUE, Icon::Phone).subtitle(l.pick(storage)));
+    rows.push(Row::new(install_title(l, Source::File(Place::UsbDrive))).icon(PURPLE, Icon::UsbDrive).subtitle(l.pick(usb)));
+    let sideload = l.pick(texts::install::SIDELOAD);
+    rows.push(Row::new(install_title(l, Source::Computer)).icon(GREEN, Icon::Usb).subtitle(sideload));
+    let methods = widgets::list(&mut c, t, f, y, &rows);
+    let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
+    let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
+    let what = l.pick(match cx.state.dual_boot {
+        true => texts::install::WHAT_WITH_SECOND_SYSTEM,
+        false => texts::install::WHAT,
+    });
+    let y = widgets::footnote(&mut c, t, f, methods.bottom, what);
+    let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
+    let check = Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(cx.state.check_signature));
+    let signature = widgets::list(&mut c, t, f, y, &[check]);
+    out.extend(hits(&signature.rows, &[Action::Toggle(Switch::Signature)]));
+    let mut y = widgets::footnote(&mut c, t, f, signature.bottom, l.pick(texts::install::VERIFY_SIGNATURES_NOTE));
+    if cx.state.recovery_partitions {
+        let row = Row::new(l.pick(texts::install::FLASH_SKYWARD_AGAIN)).trail(Trail::Switch(cx.state.keep_recovery));
+        let options = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
+        out.extend(hits(&options.rows, &[Action::Toggle(Switch::KeepRecovery)]));
+        y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::install::FLASH_SKYWARD_AGAIN_NOTE));
+    }
+
+    let ksu_row = Row::new(l.among(
+        "自动安装 KernelSU / BakaSU",
+        "自動安裝 KernelSU / BakaSU",
+        "Auto-install KernelSU / BakaSU",
+    ))
+    .trail(Trail::Switch(cx.state.auto_install_ksu));
+    let ksu_list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[ksu_row]);
+    out.extend(hits(&ksu_list.rows, &[Action::Toggle(Switch::AutoInstallKsu)]));
+    y = widgets::footnote(
+        &mut c,
+        t,
+        f,
+        ksu_list.bottom,
+        l.among(
+            "刷入 ROM 或引导镜像完成后自动修补目标槽位 init_boot / boot LKM",
+            "刷入 ROM 或引導映像完成後自動修補目標槽位 init_boot / boot LKM",
+            "Automatically patch target slot init_boot / boot with KernelSU / BakaSU LKM after flashing",
+        ),
+    );
+
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
+}
+
+pub fn advanced(cx: &Ctx) -> Frame {
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let tools = widgets::list(
+        &mut c,
+        t,
+        f,
+        top,
+        &[
+            Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
+            Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
+            Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
+            Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
+            Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
+            Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
+            Row::new(l.among(
+                "安装 KernelSU / BakaSU LKM",
+                "安裝 KernelSU / BakaSU LKM",
+                "Install KernelSU / BakaSU LKM",
+            ))
+            .icon(GREEN, Icon::Shield)
+            .subtitle(l.among(
+                "修补当前或指定槽位 init_boot / boot Ramdisk 注入 LKM",
+                "修補目前或指定槽位 init_boot / boot Ramdisk 注入 LKM",
+                "Patch target slot init_boot / boot ramdisk with LKM",
+            )),
+        ],
+    );
+    let out = hits(
+        &tools.rows,
+        &[
+            Action::Open(Screen::Files),
+            Action::Open(Screen::Terminal),
+            Action::Open(Screen::Relabel),
+            Action::Open(Screen::Filesystems),
+            Action::Open(Screen::Logs),
+            Action::Open(Screen::Update),
+            Action::OpenKsuLkm,
+        ],
+    );
+    Frame::new(t, fit(c, t, tools.bottom), out, l.pick(texts::page::ADVANCED), top)
+}
+
+#[allow(dead_code)]
+fn _keep_page_helper(cx: &Ctx) -> Canvas { page(cx) }

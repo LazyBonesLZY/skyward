@@ -3,14 +3,11 @@
 use super::*;
 
 impl App {
-    /// Carry out a tapped control.
     pub(super) fn act(&mut self, action: Action, now: u64) -> Vec<Effect> {
         let l = self.state.lang;
         match action {
             Action::Open(s) => {
                 if s == Screen::Search && self.screen() == Screen::Home && !self.split_active() {
-                    // The bar moves up from where it stands unfolded: a
-                    // page easing there for the keys gets there at once.
                     if let Some((rest, _)) = self.seek.take() {
                         self.top_mut().1 = rest;
                     }
@@ -40,16 +37,58 @@ impl App {
                     self.go_home();
                 }
             }
-            Action::Back | Action::CloseSearch => return self.back(now),
+            Action::Back | Action::CloseSearch => {
+                if self.state.custom_screen.take().is_some() {
+                    self.state.confirm = 0.0;
+                    self.settle_page();
+                    self.refresh();
+                    return Vec::new();
+                }
+                return self.back(now);
+            }
+            Action::CloseCustomScreen => {
+                self.state.custom_screen = None;
+                self.state.confirm = 0.0;
+                self.settle_page();
+                self.refresh();
+            }
+            Action::OpenFormatData => {
+                self.state.custom_screen = Some(CustomScreen::FormatData);
+                self.state.confirm = 0.0;
+                self.settle_page();
+                self.refresh();
+            }
+            Action::OpenKsuLkm => {
+                if let Some(slot) = self.state.next_slot {
+                    self.state.ksu_slot_b = slot == skyward_vab::Slot::B;
+                }
+                self.state.custom_screen = Some(CustomScreen::KsuLkm);
+                self.state.confirm = 0.0;
+                self.settle_page();
+                self.refresh();
+            }
+            Action::SelectKsuSlot(slot_b) => {
+                self.state.ksu_slot_b = slot_b;
+                self.refresh();
+            }
+            Action::ToggleFstabPart(idx) => {
+                if let Some(part) = self.state.fstab_partitions.get_mut(idx) {
+                    part.selected = !part.selected;
+                    self.refresh();
+                }
+            }
+            Action::SelectAllFstabParts(select_all) => {
+                for part in &mut self.state.fstab_partitions {
+                    part.selected = select_all;
+                }
+                self.refresh();
+            }
             Action::Theme { dark } => {
                 if self.state.dark != dark {
                     self.state.dark = dark;
                     self.refresh();
                 }
             }
-            // The switch moves at once; the runtime then tells how the WLAN
-            // came up, or went off. How it was turned is kept between
-            // starts.
             Action::Toggle(Switch::Wlan) => {
                 let w = self.state.wlan.as_mut().expect("the WLAN switch shows on a phone whose WLAN is brought up");
                 let on = matches!(w.power, Power::Off | Power::Failed(_));
@@ -59,8 +98,6 @@ impl App {
                 self.refresh();
                 return vec![Effect::Wlan(on)];
             }
-            // The zone the system's gave the clock stays as the one chosen,
-            // where it is one the pages list.
             Action::Toggle(Switch::SystemTimeZone) => {
                 if self.state.follow_system_zone
                     && let Some(at) = self.state.zone_listed()
@@ -82,6 +119,9 @@ impl App {
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::KeepBackups => &mut self.state.keep_backups,
                     Switch::KeepSystems => &mut self.state.keep_systems,
+                    Switch::SingleTapWake => &mut self.state.single_tap_wake,
+                    Switch::DoubleTapWake => &mut self.state.double_tap_wake,
+                    Switch::AutoInstallKsu => &mut self.state.auto_install_ksu,
                     Switch::Wlan | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
@@ -90,6 +130,12 @@ impl App {
                 match switch {
                     Switch::FileTransfer => return vec![Effect::FileTransfer(now_on)],
                     Switch::Adb => return vec![Effect::Adb(now_on)],
+                    Switch::SingleTapWake | Switch::DoubleTapWake => {
+                        self.state.pending_requests.push(RuntimeRequest::WakeGestures {
+                            single_tap: self.state.single_tap_wake,
+                            double_tap: self.state.double_tap_wake,
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -103,9 +149,6 @@ impl App {
             }
             Action::RebootTarget(i) => {
                 self.state.reboot = i;
-                // What emergency download does stands above its control,
-                // which the page eases on to where the screen cannot hold
-                // both under the choices.
                 let which = reboot_confirm(TARGETS[i]);
                 if which == Confirm::Edl {
                     self.bring = Some((Action::Confirm(which), Some(now)));
@@ -117,13 +160,10 @@ impl App {
                 self.state.wipe[k] = !self.state.wipe[k];
                 self.refresh();
             }
-            // What the reset chosen wipes and keeps shows under the
-            // choices, to be read on the way down to its control.
             Action::ResetKeep(keep) => {
                 self.state.reset_keep = Some(keep);
                 self.refresh();
             }
-            // A reset that cannot start yet says what it waits for.
             Action::Confirm(Confirm::FactoryReset) if self.reset_waits(now) => {}
             Action::Confirm(_) => self.say(l.pick(texts::toast::SLIDE_RIGHT), now),
             Action::Slider(_) | Action::Pattern => {}
@@ -227,9 +267,6 @@ impl App {
                     self.open(Screen::DeleteEntries);
                 }
             }
-            // A folder cannot go inside itself, and entries moved to the
-            // folder they are in stay put: they stay picked for another
-            // folder.
             Action::Paste => {
                 let clip = self.state.clip.clone().expect("only picked entries are pasted");
                 let folder = std::path::Path::new(&self.state.files.path);
@@ -281,7 +318,6 @@ impl App {
                 self.stack.pop();
                 self.settle_page();
                 self.refresh();
-                // Skipping every entry picked leaves nothing to do.
                 if choice == ClashChoice::Skip && taken.len() == clip.paths.len() {
                     self.state.clip = None;
                     return Vec::new();
@@ -340,7 +376,6 @@ impl App {
                 self.state.backup_to = place;
                 self.refresh();
             }
-            // All a backup holds is ticked to restore at first.
             Action::OpenBackup(i) => {
                 let entry = self.state.backups[i].clone();
                 let parts = entry.held.as_ref().map_or([false; 5], |h| h.parts);
@@ -391,7 +426,6 @@ impl App {
                 self.state.next_slot = Some(slot);
                 self.refresh();
             }
-            // A key let go once the screen lock takes nothing types nothing.
             Action::Type(_) if self.screen() == Screen::Decrypt && !self.lock_takes() => {}
             Action::Type(cap) if self.screen() == Screen::Terminal => return self.term_typed(cap),
             Action::Type(cap) if self.screen() == Screen::Editor => self.edit_typed(cap),
@@ -432,8 +466,6 @@ impl App {
                     }
                 }
             }
-            // A shell already running goes to the folder; otherwise one starts
-            // there.
             Action::TerminalHere => {
                 let folder = self.state.files.path.clone();
                 let running = self.term.as_ref().is_some_and(|term| term.running);
@@ -472,13 +504,10 @@ impl App {
             }
             Action::JoinNetwork(i) => {
                 let w = self.state.wlan.as_ref().expect("networks show on a phone whose WLAN is brought up");
-                // A scan may have changed the list since the page was drawn.
                 let Some(network) = w.networks.get(i).cloned() else { return Vec::new() };
                 if w.joined.as_ref().is_some_and(|j| j.ssid == network.ssid) {
                     return self.act(Action::OpenJoined, now);
                 }
-                // One joined before is joined with the password kept for
-                // it, and no password is asked for.
                 let kept = self.state.saved.of(&network).map(|n| n.password.clone());
                 match (network.security, kept) {
                     (Security::Wep, _) => self.say(l.pick(texts::toast::WEP_UNSUPPORTED), now),
@@ -494,7 +523,6 @@ impl App {
                 self.state.details = Some(network);
                 self.open(Screen::WlanNetwork);
             }
-            // A network out of range is shown as it was joined.
             Action::SavedDetails(i) => {
                 let Some(kept) = self.state.saved.all().get(i) else { return Vec::new() };
                 self.state.details =
@@ -504,7 +532,6 @@ impl App {
             Action::OpenJoined | Action::JoinedDetails => {
                 let w = self.state.wlan.as_ref().expect("a network is chosen on a phone whose WLAN is brought up");
                 let Some(j) = w.joined.clone() else { return Vec::new() };
-                // As found, where it still is; as it was chosen otherwise.
                 let found = w.networks.iter().find(|n| n.ssid == j.ssid).cloned();
                 let network = found.unwrap_or(Network {
                     ssid: j.ssid,
@@ -562,7 +589,6 @@ impl App {
             }
             Action::ChooseSecurity => {
                 self.state.adding.as_mut().expect("the protection is on the page that adds a network").choosing = true;
-                // The page draws the row held down while its list is open.
                 self.row_press = None;
                 self.row_art = None;
                 self.refresh();
@@ -571,20 +597,16 @@ impl App {
                 let a = self.state.adding.as_mut().expect("the protections open on the page that adds a network");
                 a.security = security;
                 a.choosing = false;
-                // With no password to type, the keyboard types the name.
                 if !security.password() {
                     a.field = Field::Name;
                 }
                 self.refresh();
             }
-            // The keyboard types into the page's one field already; where
-            // on it the finger is puts its cursor, as the touch is read.
             Action::Caret => {}
             Action::CloseChoices => {
                 self.state.adding.as_mut().expect("the protections open on the page that adds a network").choosing = false;
                 self.refresh();
             }
-            // Asking takes a network, which the WLAN page joins.
             Action::CheckUpdate => {
                 if !self.state.online() {
                     self.open(Screen::Wlan);
@@ -596,8 +618,6 @@ impl App {
                     return vec![Effect::CheckUpdate];
                 }
             }
-            // The package goes to internal storage, which the decrypt page
-            // opens, over a network the WLAN page joins.
             Action::Download => {
                 let release = self.state.newest().expect("the download is offered for the newest system").clone();
                 if !self.state.data.storage_open() {
@@ -627,7 +647,6 @@ impl App {
                 let Have::Whole(size) = self.state.have else { unreachable!("only a whole package is offered to install") };
                 return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
             }
-            // Asking takes a network, which the WLAN page joins.
             Action::CheckSkyward => {
                 if !self.state.online() {
                     self.open(Screen::Wlan);
@@ -639,8 +658,6 @@ impl App {
                     return vec![Effect::CheckSkyward];
                 }
             }
-            // The build goes into the recovery partitions an install may
-            // write too, so one waits for the other.
             Action::UpdateSkyward => {
                 let build = self.state.skyward_newest().and_then(|n| n.build.clone()).expect("the update is offered for the newest release's build");
                 if !self.state.online() {
@@ -657,8 +674,6 @@ impl App {
                     return vec![Effect::UpdateSkyward(build)];
                 }
             }
-            // Only the download stops: writing, once begun, goes on to its
-            // end.
             Action::StopSkywardUpdate => {
                 let job = self.state.skyward_job.as_mut().expect("only an update under way is stopped");
                 if job.outcome.is_none() && !job.stopping && !matches!(job.stage, Some(SkywardStage::Write { .. })) {
@@ -672,8 +687,6 @@ impl App {
         Vec::new()
     }
 
-    /// The field the keyboard types into on this page, where the page has
-    /// fields: the lock's code is typed with no field to show it.
     pub(super) fn typing(&mut self) -> Option<&mut Line> {
         Some(match self.screen() {
             Screen::Search => &mut self.state.search,
@@ -698,9 +711,6 @@ impl App {
         })
     }
 
-    /// A character typed on this page's keyboard, or with none the key
-    /// that takes one away: into the field where its cursor stands, or
-    /// onto the end of the lock's code.
     fn typed(&mut self, ch: Option<char>) {
         if self.screen() == Screen::Decrypt {
             match ch {
@@ -721,8 +731,6 @@ impl App {
         self.edits += 1;
     }
 
-    /// A key of the on-screen keyboard. A capital lasts one letter; return
-    /// opens the first result of a search, and runs a terminal's command.
     fn type_key(&mut self, cap: Cap, now: u64) -> Vec<Effect> {
         let (l, layer) = (self.state.lang, self.state.layer);
         if self.screen() == Screen::Decrypt {
@@ -753,8 +761,6 @@ impl App {
                     let code = std::mem::take(&mut self.state.code);
                     return self.unlock(code);
                 }
-                // A name the folder cannot take is turned down here, in
-                // the user's words; an unchanged one leaves the page.
                 Screen::Rename => {
                     let name = self.state.new_name.to_string();
                     let current = &self.state.file.as_ref().expect("the file page shows an entry").name;
@@ -768,8 +774,6 @@ impl App {
                         _ => return vec![Effect::Rename { path: self.entry_path(), name }],
                     }
                 }
-                // So is the name of a folder or a file to make, which the
-                // folder shown must not list already.
                 screen @ (Screen::NewFolder | Screen::NewFile) => {
                     let name = self.state.new_name.to_string();
                     let taken = self.state.files.entries.as_ref().is_ok_and(|entries| entries.iter().any(|e| e.name == name));
@@ -784,9 +788,6 @@ impl App {
                     }
                 }
                 Screen::BackupName => return self.backup_name_typed(now),
-                // A password the network's protection cannot take is turned
-                // down here; one it can goes, and the WLAN page shows how
-                // joining goes.
                 Screen::WlanPassword => {
                     let network = self.state.joining.clone().expect("the password page is for a network");
                     match refused(l, network.security, &self.state.password) {
@@ -799,8 +800,6 @@ impl App {
                         }
                     }
                 }
-                // So is a name no network can have; the keyboard then types
-                // into the field turned down.
                 Screen::WlanAdd => {
                     let a = self.state.adding.as_mut().expect("the page adds a network");
                     let (field, why) = match a.name.len() {
@@ -832,8 +831,6 @@ impl App {
                 other => unreachable!("{other:?} shows no keyboard"),
             },
         }
-        // What is typed shows above the keyboard, which stays as it was
-        // while its keys do.
         if matches!(cap, Cap::Char(_) | Cap::Space | Cap::Backspace) && self.state.layer == layer {
             let t = self.theme();
             self.refresh_rows(0, (t.m.h as f32 - widgets::keyboard_height(&t)).floor() as u32);
@@ -843,18 +840,19 @@ impl App {
         Vec::new()
     }
 
-    /// What a swipe-to-confirm control slid to its end does.
     pub(super) fn confirmed(&mut self, which: Confirm, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
-            // Each of the reboot page's two controls restarts only to what
-            // the page showed with it: a knob slid while the choice moved
-            // between emergency download and the rest restarts nothing.
             Confirm::Reboot | Confirm::Edl => {
                 let target = TARGETS[self.state.reboot];
                 if reboot_confirm(target) == which {
                     fx.push(Effect::Reboot(target));
                 }
+            }
+            Confirm::Wipe if self.state.custom_screen == Some(CustomScreen::FormatData) => {
+                self.state.custom_screen = None;
+                self.state.pending_requests.push(RuntimeRequest::FormatData);
+                self.refresh();
             }
             Confirm::Wipe => {
                 let chosen: Vec<Wipe> = WIPES.iter().zip(self.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
@@ -870,6 +868,12 @@ impl App {
                     self.refresh();
                 }
             }
+            Confirm::RunScript if self.state.custom_screen == Some(CustomScreen::KsuLkm) => {
+                let slot_b = self.state.ksu_slot_b;
+                self.state.custom_screen = None;
+                self.state.pending_requests.push(RuntimeRequest::InstallKsuLkm { slot_b });
+                self.refresh();
+            }
             Confirm::RunScript => {
                 if self.state.install == Install::ConfirmingScript {
                     self.state.install = Install::Scripting { stage: None, running: false };
@@ -879,9 +883,11 @@ impl App {
             }
             Confirm::Backup => {
                 let s = &self.state;
-                let refused = if !s.backup.contains(&true) {
+                let any_fstab = s.fstab_partitions.iter().any(|p| p.selected);
+                let fstab_needs_data = s.fstab_partitions.iter().any(|p| p.selected && p.is_userdata);
+                let refused = if !s.backup.contains(&true) && !any_fstab {
                     Some(texts::toast::CHOOSE_BACKUP)
-                } else if (s.backup[DATA_PART] || s.backup[MEDIA_PART]) && s.data != Data::Open {
+                } else if (s.backup[DATA_PART] || s.backup[MEDIA_PART] || fstab_needs_data) && s.data != Data::Open {
                     Some(texts::toast::DECRYPT_TO_BACK_UP)
                 } else if s.place_open(s.backup_to) {
                     None
@@ -903,9 +909,6 @@ impl App {
             Confirm::Restore => {
                 let (entry, parts) = self.state.restore.as_ref().expect("the restore page shows a backup");
                 let restore = Effect::Restore { place: entry.place, name: entry.name.clone(), parts: *parts };
-                // The files of the data partition and of internal storage go
-                // back into a data partition that is open: one erased is
-                // made again by the system, as it next starts.
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
                 if !parts.contains(&true) {
                     self.say(l.pick(texts::toast::CHOOSE_RESTORE), now);
@@ -947,16 +950,12 @@ impl App {
             }
             Confirm::DeleteEntry => fx.push(Effect::Delete(vec![self.entry_path()])),
             Confirm::DeleteEntries => fx.push(Effect::Delete(self.ticked_paths())),
-            // The partition has to be open; whether its users have unlocked
-            // their own files makes no difference.
             Confirm::Relabel => match self.state.data {
                 Data::Open | Data::Locked { .. } => fx.push(Effect::Relabel),
                 Data::Opening => self.say(l.pick(DATA_OPENING), now),
                 Data::Erased => self.say(l.pick(DATA_ERASED), now),
                 Data::Closed | Data::Failed(_) => self.say(l.pick(texts::toast::OPEN_DATA_FIRST), now),
             },
-            // The data partition is reached through its own key whether or
-            // not it is open, but not while it is being opened or erased.
             Confirm::Filesystem => {
                 let row = self.fs_row().expect("the page of a partition shows one that was read");
                 let data = row.name == DATA_PARTITION;

@@ -1,90 +1,61 @@
-//! The settings page and the pages under it: its sliders and switches,
-//! the language, the time zone, and how long the screen stays on.
 
 use super::*;
 use anyhow::{Context, Result};
 use jiff::tz::TimeZone;
 
-/// The settings' sliders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slider {
     Brightness,
-    /// How strongly the motor taps.
     Vibration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
     Vibrate,
-    /// Offer internal storage to a computer over USB.
     FileTransfer,
-    /// Give a computer a root shell over adb.
     Adb,
-    /// Compress a backup.
     Compress,
-    /// Read a backup back once it is written.
     Verify,
-    /// Run a zip's install script only if the zip was signed with one of
-    /// the phone's update keys.
     Signature,
-    /// Write Skyward back into the recovery partitions an install writes
-    /// over.
     KeepRecovery,
     Wlan,
-    /// Show the password typed rather than a dot for each character.
     ShowPassword,
-    /// Keep the time zone the installed system is set to.
     SystemTimeZone,
-    /// Leave the backups in internal storage when it is wiped.
     KeepBackups,
-    /// Leave the second system when a factory reset keeps files.
     KeepSystems,
+    SingleTapWake,
+    DoubleTapWake,
+    AutoInstallKsu,
 }
 
-/// A log the logs page exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Log {
-    /// The recovery's own, with what update_engine wrote while it last
-    /// installed an update and what the last install script wrote.
     Recovery,
-    /// The kernel's messages since this start.
     Kernel,
-    /// What the phone's own programs logged since this start, as logcat
-    /// reads it.
     System,
-    /// What the kernel kept in memory across the last restart.
     LastStart,
 }
 
-/// The logs the page lists, in its order.
 pub const LOGS: [Log; 4] = [Log::Recovery, Log::Kernel, Log::System, Log::LastStart];
 
-/// Which of the logs that are not always there the phone has now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LogSources {
-    /// logd runs, so logcat has the programs' log to read.
     pub system: bool,
-    /// How many records the kernel kept across the last restart.
     pub kept: usize,
 }
 
-/// How long the screen stays on with nothing touched, in milliseconds, in
-/// the order the page lists them; `None` keeps it on.
 pub const SCREEN_OFF: [Option<u64>; 7] = [Some(15_000), Some(30_000), Some(60_000), Some(120_000), Some(300_000), Some(600_000), None];
 
-/// A part of the world the time zone page lists its zones under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
     Americas,
     EuropeAfrica,
-    /// Eleven zones of one country, which its people look for under it.
     Russia,
     Asia,
     Oceania,
 }
 
 impl Region {
-    /// The regions, in the order the time zone page lists them.
     pub const ALL: [Region; 5] = [Region::Americas, Region::EuropeAfrica, Region::Russia, Region::Asia, Region::Oceania];
 
     pub fn name(self) -> Text {
@@ -98,20 +69,12 @@ impl Region {
     }
 }
 
-/// A time zone the clock and the times on the pages can keep.
 #[derive(Clone, Copy, Debug)]
 pub struct Zone {
     pub name: Text,
-    /// The cities it is known by.
     pub cities: Text,
-    /// Its name in the tz database, whose rules it keeps.
     pub tz: &'static str,
-    /// The other names in the tz database whose places keep the same time
-    /// under the zone's name: a system set to one of them shows as the
-    /// zone, and keeps the rules of the name it is set to.
     pub also: &'static [&'static str],
-    /// The part of the world its page lists it under; none for the one
-    /// zone that is no place's own.
     pub region: Option<Region>,
 }
 
@@ -119,8 +82,6 @@ const fn zone(region: Region, name: Text, cities: Text, tz: &'static str, also: 
     Zone { name, cities, tz, also, region: Some(region) }
 }
 
-/// The time zones the clock and the times on the pages can keep, each
-/// region's from west to east.
 pub static TIME_ZONES: [Zone; 62] = {
     use texts::time_zone::{cities as c, name as n};
     use Region::{Americas, Asia, EuropeAfrica, Oceania, Russia};
@@ -300,30 +261,21 @@ pub static TIME_ZONES: [Zone; 62] = {
     ]
 };
 
-/// The name of Coordinated Universal Time in the tz database.
 pub const UTC: &str = "UTC";
 
-/// The zone the clock keeps until the installed system's is known or
-/// another is chosen, by its name in the tz database.
 pub const FIRST_ZONE: &str = "Asia/Shanghai";
 
-/// Where the zone the tz database names `tz` is in [`TIME_ZONES`], by its
-/// own name or one of those that keep its time under its name.
 pub fn listed(tz: &str) -> Option<usize> {
     TIME_ZONES.iter().position(|zone| zone.tz == tz || zone.also.contains(&tz))
 }
 
-/// The time zone the installed system is set to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemZone {
-    /// Its name in the tz database.
     pub name: String,
     pub rules: TimeZone,
 }
 
 impl SystemZone {
-    /// The zone the tz database names `name`, with the rules the recovery
-    /// carries for it.
     pub fn named(name: &str) -> Result<SystemZone> {
         let rules = TimeZone::get(name).with_context(|| format!("the recovery carries no rules for the time zone {name:?}"))?;
         Ok(SystemZone { name: name.to_string(), rules })
@@ -331,14 +283,10 @@ impl SystemZone {
 }
 
 impl State {
-    /// The installed system's time zone, while the clock keeps it.
     pub fn followed(&self) -> Option<&SystemZone> {
         self.system_zone.as_ref().filter(|_| self.follow_system_zone)
     }
 
-    /// The rules of the zone the clock and the times on the pages keep:
-    /// the installed system's while it is followed and known, and the one
-    /// chosen otherwise.
     pub fn zone(&self) -> &TimeZone {
         match self.followed() {
             Some(system) => &system.rules,
@@ -346,8 +294,6 @@ impl State {
         }
     }
 
-    /// Where the zone the clock keeps is in [`TIME_ZONES`]; none for a
-    /// zone of the installed system's that is not listed.
     pub fn zone_listed(&self) -> Option<usize> {
         match self.followed() {
             Some(system) => listed(&system.name),
@@ -355,8 +301,6 @@ impl State {
         }
     }
 
-    /// What the zone the clock keeps is called: its name where it is
-    /// listed, and otherwise the name the tz database gives it.
     pub fn zone_name(&self) -> &str {
         match (self.zone_listed(), self.followed()) {
             (Some(at), _) => self.lang.pick(TIME_ZONES[at].name),
@@ -367,8 +311,6 @@ impl State {
 }
 
 impl App {
-    /// Which of the logs that are not always there the phone has now, as
-    /// [`Effect::ReadLogSources`] found.
     pub fn set_log_sources(&mut self, sources: LogSources) {
         if self.state.log_sources != sources {
             self.state.log_sources = sources;
@@ -376,8 +318,6 @@ impl App {
         }
     }
 
-    /// The installed system is set to the time zone the tz database names
-    /// `name`: the clock keeps it while the system's zone is followed.
     pub fn set_system_zone(&mut self, name: &str) -> Result<()> {
         let zone = SystemZone::named(name)?;
         if self.state.system_zone.as_ref() != Some(&zone) {
@@ -387,9 +327,6 @@ impl App {
         Ok(())
     }
 
-    /// The time is `unix`, in Unix seconds. The time zone pages tell how
-    /// far each zone is from UTC now, to the minute, and are drawn again
-    /// when a zone's clocks go forward or back.
     pub fn set_now(&mut self, unix: i64) {
         let minute = unix - unix.rem_euclid(60);
         if minute == self.state.now {
@@ -402,7 +339,6 @@ impl App {
         }
     }
 
-    /// How far from UTC each zone the time zone pages tell of is now.
     fn offsets(&self) -> Vec<i32> {
         let now = self.state.now;
         let listed = (0..TIME_ZONES.len()).map(|at| fmt::utc_offset_seconds(now, fmt::rules(at)));
@@ -414,7 +350,6 @@ impl App {
         self.set_level(t, which, track, (x - track.x - track.h / 2.0) / travel);
     }
 
-    /// Where a slider stands, as a share of its span.
     pub(super) fn level(&self, which: Slider) -> f32 {
         match which {
             Slider::Brightness => slider_place(self.state.brightness),
@@ -422,9 +357,6 @@ impl App {
         }
     }
 
-    /// Set a slider to `level` of its span, the brightness to the light
-    /// its scale has there, and draw the slider at `track` on the page
-    /// again.
     pub(super) fn set_level(&mut self, t: &Theme, which: Slider, track: Rect, level: f32) {
         let level = level.clamp(0.0, 1.0);
         match which {
@@ -449,18 +381,18 @@ mod tests {
     fn the_file_transfer_switch_has_the_runtime_follow_it() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
-        assert!(app.state.file_transfer, "on until turned off");
+        assert!(app.state.file_transfer);
         let (_, y) = spot(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer));
         if y > H as f32 * 0.9 {
-            scroll_to(&mut app, &f, y - H as f32 * 0.8, 0);
+            scroll_to(&mut app, &f, y - H as f32 * 0.5, 0);
         }
-        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer), 2000), [Effect::FileTransfer(false)]);
+        assert_eq!(tap(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer)), [Effect::FileTransfer(false)]);
         assert!(!app.state.file_transfer);
-        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer), 3000), [Effect::FileTransfer(true)]);
-        app.file_transfer_failed(false, "无法开启文件传输", 4000);
-        assert!(!app.state.file_transfer, "the switch shows how it stands");
+        assert_eq!(tap(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer)), [Effect::FileTransfer(true)]);
+        assert!(app.state.file_transfer);
+        app.file_transfer_failed(false, "no gadget", 1000);
+        assert!(!app.state.file_transfer);
     }
-
     #[test]
     fn the_adb_switch_has_the_runtime_follow_it_and_leaves_file_transfer_alone() {
         let (f, i) = (fonts(), info());
@@ -482,7 +414,6 @@ mod tests {
     #[test]
     fn the_pages_of_an_install_from_a_computer_say_where_the_port_goes_back_to() {
         let (f, i) = (fonts(), info());
-        // Whether the installing page says `text`, however its lines break.
         let said = |app: &App, text: Text| {
             let t = app.theme();
             crate::canvas::watch_texts();
@@ -510,6 +441,91 @@ mod tests {
         assert!(said(&app, texts::installing::TO_RESCUE_ADB_OFF));
         app.install(Event::Waiting, 0);
         assert!(said(&app, texts::installing::RESCUE_NOTE_ADB_OFF) && !said(&app, texts::installing::RESCUE_NOTE));
+    }
+
+
+    #[test]
+    fn default_state_and_settings_enable_dark_mode_and_mtp_adb() {
+        let state = State::default();
+        assert!(state.dark, "dark mode is enabled by default");
+        assert!(state.file_transfer && state.adb, "mtp,adb is enabled by default");
+        let settings = Settings::default();
+        assert!(settings.dark && settings.file_transfer && settings.adb);
+    }
+
+    #[test]
+    fn wake_gestures_and_auto_ksu_switches_persist() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        assert!(!app.state.single_tap_wake && app.state.double_tap_wake);
+        let (_, wy) = spot(&mut app, &f, &i, Action::Toggle(Switch::DoubleTapWake));
+        if wy > H as f32 * 0.8 {
+            scroll_to(&mut app, &f, (wy - H as f32 * 0.6).min(1800.0), 0);
+        }
+        tap_at(&mut app, &f, &i, Action::Toggle(Switch::SingleTapWake), 2000);
+        assert_eq!(
+            app.take_requests(),
+            vec![RuntimeRequest::WakeGestures { single_tap: true, double_tap: true }]
+        );
+        tap_at(&mut app, &f, &i, Action::Toggle(Switch::DoubleTapWake), 3000);
+        assert_eq!(
+            app.take_requests(),
+            vec![RuntimeRequest::WakeGestures { single_tap: true, double_tap: false }]
+        );
+        app.open(Screen::Install);
+        tap_at(&mut app, &f, &i, Action::Toggle(Switch::AutoInstallKsu), 4000);
+        assert!(app.state.auto_install_ksu);
+        let kept = Settings::read(&app.settings().text()).unwrap();
+        let mut next = State::default();
+        kept.apply(&mut next);
+        assert!(next.single_tap_wake && !next.double_tap_wake && next.auto_install_ksu);
+    }
+
+
+    #[test]
+    fn format_data_fstab_backup_and_ksu_lkm_controls_work() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Wipe, W, H, PPD);
+        tap_at(&mut app, &f, &i, Action::OpenFormatData, 1000);
+        assert_eq!(app.state.custom_screen, Some(CustomScreen::FormatData));
+        tap_at(&mut app, &f, &i, Action::CloseCustomScreen, 1100);
+        assert_eq!(app.state.custom_screen, None);
+
+        let mut app = App::new(Screen::Backup, W, H, PPD);
+        app.state.backup = [false; 5];
+        app.state.fstab_partitions = vec![
+            FstabBackupPart {
+                name: "persist".into(),
+                mount_point: "/mnt/vendor/persist".into(),
+                filesystem: "ext4".into(),
+                device: "/dev/block/by-name/persist".into(),
+                logical: false,
+                is_userdata: false,
+                size: 33554432,
+                selected: false,
+            },
+            FstabBackupPart {
+                name: "metadata".into(),
+                mount_point: "/metadata".into(),
+                filesystem: "ext4".into(),
+                device: "/dev/block/by-name/metadata".into(),
+                logical: false,
+                is_userdata: false,
+                size: 16777216,
+                selected: false,
+            },
+        ];
+        app.refresh();
+        tap_at(&mut app, &f, &i, Action::ToggleFstabPart(0), 2000);
+        assert!(app.state.fstab_partitions[0].selected && !app.state.fstab_partitions[1].selected);
+        tap_at(&mut app, &f, &i, Action::SelectAllFstabParts(true), 2100);
+        assert!(app.state.fstab_partitions.iter().all(|p| p.selected));
+
+        let mut app = App::new(Screen::Advanced, W, H, PPD);
+        tap_at(&mut app, &f, &i, Action::OpenKsuLkm, 3000);
+        assert_eq!(app.state.custom_screen, Some(CustomScreen::KsuLkm));
+        tap_at(&mut app, &f, &i, Action::SelectKsuSlot(true), 3100);
+        assert!(app.state.ksu_slot_b);
     }
 
     #[test]
@@ -675,16 +691,13 @@ mod tests {
         assert!(tap(&mut app, &f, &i, Action::ExportLogs).is_empty(), "nothing ticked of what there is, nothing saved");
     }
 
-    /// Where a zone is in [`TIME_ZONES`], by its name in the tz database.
     fn zone(tz: &str) -> usize {
         listed(tz).expect("a zone listed")
     }
 
-    /// 2026-01-15 12:00 UTC, and 2026-07-01 12:00 UTC.
     const WINTER: i64 = 1_768_478_400;
     const SUMMER: i64 = 1_782_907_200;
 
-    /// Whether the page shown has a control that does `action`.
     fn offers(app: &mut App, f: &Fonts, i: &DeviceInfo, action: Action) -> bool {
         app.frame(f, i).hits.iter().any(|h| h.action == action)
     }
@@ -715,7 +728,6 @@ mod tests {
         assert_eq!(app.state.zone_listed(), Some(zone("Europe/Berlin")), "Rome keeps Central European Time");
         assert_eq!(app.state.zone_name(), "中欧时间");
         assert_eq!(fmt::clock(SUMMER, app.state.zone()), "14:00");
-        // Turned off, the switch leaves the clock in the zone it kept.
         tap(&mut app, &f, &i, Action::Toggle(Switch::SystemTimeZone));
         assert!(!app.state.follow_system_zone);
         assert_eq!(app.state.time_zone, zone("Europe/Berlin"));
@@ -764,7 +776,6 @@ mod tests {
     fn the_time_zone_pages_are_drawn_again_when_a_zone_s_clocks_change() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::TimeZones(Region::EuropeAfrica), W, H, PPD);
-        // 2026-03-29 00:59 UTC, a minute before Europe's clocks go forward.
         let before = 1_774_745_940;
         app.set_now(before);
         app.frame(&f, &i);
@@ -786,14 +797,11 @@ mod tests {
         let frame = app.frame(&f, &i);
         assert_eq!(frame.title, "息屏时间");
         assert!(frame.back);
-        // The choices sit in order, top to bottom.
         let actions: Vec<Action> = frame.hits.iter().map(|h| h.action).collect();
         assert_eq!(actions, (0..SCREEN_OFF.len()).map(Action::ScreenOff).collect::<Vec<_>>());
         tap(&mut app, &f, &i, Action::ScreenOff(0));
         assert_eq!(app.state.screen_off, 0);
         assert_eq!(app.screen(), Screen::ScreenOff, "the page stays");
-        // Fifteen seconds, dim for the last three, once the row tapped has
-        // faded back.
         app.tick(1000);
         assert_eq!(app.deadline(1000), Some(12_000));
         app.tick(15_000);

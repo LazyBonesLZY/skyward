@@ -14,6 +14,9 @@ pub mod icons;
 pub mod lang;
 pub mod line;
 pub mod motion;
+#[path = "pages.rs"]
+pub(crate) mod orig_pages;
+#[path = "custom_pages.rs"]
 pub mod pages;
 pub mod search;
 pub mod settings;
