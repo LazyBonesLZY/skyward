@@ -3,8 +3,8 @@ name: Build
 # Pushes and manual runs automatically compile Marble 6.6 signed kernel modules
 # from LazyBonesLZY/Marble-6.6-Porting (cached by kernel commit SHA) and pack +
 # AVB-sign a directly flashable 100 MiB Marble 6.6 recovery.img with built-in
-# 6.6 KernelSU LKM (kernelsu.ko + ksuinit) and no WLAN bloat. Stock-device
-# images remain opt-in on manual runs or version tags.
+# official tiann/KernelSU v3.3.2 6.6 LKM (kernelsu.ko + ksuinit) and no WLAN
+# bloat. Stock-device images remain opt-in on manual runs or version tags.
 on:
   push:
     branches: ["**"]
@@ -310,28 +310,28 @@ jobs:
           BASE_SHA256: ${{ vars.MARBLE_BASE_SHA256 || 'c53651ed3cc228437a9c7ec51e35cc7c000e557259ad28feaa164e8980090b98' }}
         run: echo "$BASE_SHA256  base/marble-base.img" | sha256sum --check
 
-      - name: Restore cached built-in 6.6 KernelSU LKM bundle
+      - name: Restore cached built-in official 6.6 KernelSU LKM bundle
         id: ksu-cache
         uses: actions/cache@v6
         with:
           path: ksu
-          key: marble-ksu66-${{ vars.MARBLE_KSU_LKM_SHA256 || 'e95d40f51d5a6aa59f5321a39e704240569c6bd167131a052678a4871984ec3e' }}-${{ vars.MARBLE_KSU_INIT_SHA256 || '8ccf81d30ba553aae9c66e17e0440fbad3d1ad48c5f046c636566a448ea1763' }}
+          key: marble-ksu66-${{ vars.MARBLE_KSU_LKM_SHA256 || '37f33047c4574ecf376757897a1abc043bc1525344c259b5b865d37c7e2accb3' }}-${{ vars.MARBLE_KSU_INIT_SHA256 || '3136bb33b578d4629fa7473052479935d245f8b0117ae2a98afbb3708eba07eb' }}
 
-      - name: Fetch built-in 6.6 KernelSU LKM bundle (SukiSU-Nova v3.0.0)
+      - name: Fetch built-in official 6.6 KernelSU LKM bundle (tiann/KernelSU v3.3.2)
         if: steps.ksu-cache.outputs.cache-hit != 'true'
         env:
-          KSU_LKM_URL: ${{ vars.MARBLE_KSU_LKM_URL || 'https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/lkm-aarch64-android15-6.6_kernelsu.ko' }}
-          KSU_INIT_URL: ${{ vars.MARBLE_KSU_INIT_URL || 'https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/ksuinit-aarch64' }}
+          KSU_LKM_URL: ${{ vars.MARBLE_KSU_LKM_URL || 'https://github.com/tiann/KernelSU/releases/download/v3.3.2/lkm-aarch64-android15-6.6_kernelsu.ko' }}
+          KSU_INIT_URL: ${{ vars.MARBLE_KSU_INIT_URL || 'https://github.com/tiann/KernelSU/releases/download/v3.3.2/ksuinit-aarch64' }}
         run: |
           mkdir -p ksu
           curl -fLsS --retry 3 "$KSU_LKM_URL" -o ksu/kernelsu.ko
           curl -fLsS --retry 3 "$KSU_INIT_URL" -o ksu/ksuinit
           chmod 0755 ksu/ksuinit
 
-      - name: Verify built-in 6.6 KernelSU LKM SHA-256
+      - name: Verify built-in official 6.6 KernelSU LKM SHA-256
         env:
-          KSU_LKM_SHA256: ${{ vars.MARBLE_KSU_LKM_SHA256 || 'e95d40f51d5a6aa59f5321a39e704240569c6bd167131a052678a4871984ec3e' }}
-          KSU_INIT_SHA256: ${{ vars.MARBLE_KSU_INIT_SHA256 || '8ccf81d30ba553aae9c66e17e0440fbad3d1ad48c5f046c636566a448ea1763' }}
+          KSU_LKM_SHA256: ${{ vars.MARBLE_KSU_LKM_SHA256 || '37f33047c4574ecf376757897a1abc043bc1525344c259b5b865d37c7e2accb3' }}
+          KSU_INIT_SHA256: ${{ vars.MARBLE_KSU_INIT_SHA256 || '3136bb33b578d4629fa7473052479935d245f8b0117ae2a98afbb3708eba07eb' }}
         run: |
           echo "$KSU_LKM_SHA256  ksu/kernelsu.ko" | sha256sum --check
           echo "$KSU_INIT_SHA256  ksu/ksuinit" | sha256sum --check
