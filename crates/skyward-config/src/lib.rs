@@ -24,6 +24,10 @@ pub mod ramdisk {
     /// which Skyward puts in that system's init_boot image: linked
     /// statically, since it runs before any system's libraries are there.
     pub const SYSTEM_INIT: &str = "skyward/system-init";
+    /// Built-in Linux 6.6 KernelSU LKM kernel module bundled inside the recovery ramdisk.
+    pub const KSU_LKM: &str = "skyward/lkm/kernelsu.ko";
+    /// Built-in Linux 6.6 KernelSU PID-1 loader (`ksuinit`) bundled inside the recovery ramdisk.
+    pub const KSU_INIT: &str = "skyward/lkm/ksuinit";
     /// The commands install scripts written for other recoveries run that
     /// Skyward answers itself: 7za, avbctl, resetprop and zstd, which a
     /// stock recovery does not carry, and unzip, whose stock version holds
@@ -640,10 +644,6 @@ impl DeviceConfig {
             }
         }
         if let Some(stock) = &cfg.stock {
-            // The package is optional: a build whose package address is not
-            // known still names the recovery partition it was made on, and
-            // only the two subcommands that download say the address is
-            // missing.
             if let Some(package) = &stock.package {
                 let name = package.rsplit('/').next().unwrap_or_default();
                 ensure!(
@@ -704,6 +704,14 @@ mod tests {
         assert!(cfg.modules.load.is_empty());
         assert_eq!((cfg.firmware, cfg.wlan, cfg.update), (None, None, None), "a phone may have none of them");
         assert_eq!(cfg.logd, None, "a recovery's own logd usually has all it needs");
+    }
+
+    #[test]
+    fn marble_omits_wlan_and_online_update_and_targets_6_6() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/marble.toml")).unwrap();
+        assert_eq!(cfg.device.codename, "marble");
+        assert_eq!(cfg.modules.kernel_series.as_deref(), Some("6.6"));
+        assert_eq!((cfg.wlan, cfg.update), (None, None));
     }
 
     #[test]
@@ -791,7 +799,7 @@ mod tests {
         assert_eq!(ok.owners, [Owners { user: "system".into(), group: "system".into(), mode: 0o664, paths: vec!["/dev/xiaomi-touch".into()] }]);
         assert!(with("user = \"system\"\ngroup = \"system\"\nmode = 0o664\npaths = []").is_err(), "no file");
         assert!(with("user = \"sys tem\"\ngroup = \"system\"\nmode = 0o664\npaths = [\"/dev/a\"]").is_err());
-        assert!(with("user = \"system\"\ngroup = \"system\"\nmode = 0o17777\npaths = [\"/dev/a\"]").is_err(), "not a file's mode");
+        assert!(with("user = \"system\"\ngroup = \"system\"\nmode = 0o16644\npaths = [\"/dev/a\"]").is_err(), "not a file's mode");
         for bad in ["dev/a", "/", "/sys/../dev/a"] {
             assert!(with(&format!("user = \"system\"\ngroup = \"system\"\nmode = 0o664\npaths = [\"{bad}\"]")).is_err(), "{bad} is refused");
         }

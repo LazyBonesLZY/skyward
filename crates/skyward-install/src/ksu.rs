@@ -1,39 +1,68 @@
-//! Pure-Rust KernelSU / BakaSU LKM `init_boot` / `boot` ramdisk patcher and
-//! 4 MiB page-aligned partition flasher.
+//! Pure-Rust Linux 6.6 KernelSU (`kernelsu.ko` + `ksuinit`) `boot` / `init_boot`
+//! ramdisk detector, in-process LZ4-legacy patcher, AVB v1.0 hash-footer
+//! builder, and 4 MiB page-aligned partition flasher.
 
+use abootimg_oxide::{binrw::io::Cursor as BinCursor, Header};
 use anyhow::{bail, ensure, Context, Result};
+use flate2::read::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 use skyward_block::{AlignedBuf, IO_BUF_LEN};
-use skyward_bootimg::{BootImage, Ramdisk};
+use skyward_bootimg::{lz4_legacy, BootImage, Entry, Ramdisk};
 use skyward_vab::Slot;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+const AVB_BLOCK: usize = 4096;
 const AVB_FOOTER_MAGIC: &[u8] = b"AVBf";
 const AVB_FOOTER_LEN: usize = 64;
+const AVB_HEADER_LEN: usize = 256;
+const AVB_TAG_HASH: u64 = 2;
+const AVB_RELEASE: &[u8] = b"skyward-pack";
 
-const KSU_RC_NAME: &str = "init.ksu.rc";
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+
 const KSU_KO_NAME: &str = "kernelsu.ko";
-const KSU_RC_BODY: &[u8] = b"on post-fs-data\n    insmod /kernelsu.ko\n    exec u:r:su:s0 root root -- /ksud post-fs-data\n\non property:sys.boot_completed=1\n    exec u:r:su:s0 root root -- /ksud boot-completed\n";
+const LEGACY_KSU_RC_NAME: &str = "init.ksu.rc";
 
-/// Standard locations searched for a KernelSU or BakaSU LKM `.ko` module when
-/// no explicit path is chosen.
-pub const SEARCH_DIRS: [&str; 5] = [
+/// Built-in Linux 6.6 KernelSU LKM `.ko` bundled inside the recovery ramdisk.
+pub const BUILTIN_LKM_PATH: &str = "/skyward/lkm/kernelsu.ko";
+/// Built-in Linux 6.6 KernelSU PID-1 wrapper (`ksuinit`) bundled inside the recovery ramdisk.
+pub const BUILTIN_KSUINIT_PATH: &str = "/skyward/lkm/ksuinit";
+
+/// Standard locations searched when looking for a KernelSU LKM `.ko`.
+pub const SEARCH_DIRS: [&str; 4] = [
     "/skyward/lkm",
-    "/data/adb/ksu/modules",
     "/data/adb/ksu",
     "/sdcard/Download",
     "/tmp",
 ];
 
-/// Locate a KernelSU or BakaSU `.ko` module on the device.
+/// Live KernelSU installation status of a slot's boot partition (`boot_a` / `boot_b`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotKsuStatus {
+    pub partition: String,
+    pub installed: bool,
+}
+
+/// Outcome of [`ensure_builtin_ksu_on_slot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnsureKsuOutcome {
+    AlreadyInstalled { partition: String },
+    Patched { partition: String, lkm: String },
+}
+
+/// Whether both built-in 6.6 `kernelsu.ko` and `ksuinit` are present in the recovery ramdisk.
+pub fn builtin_lkm_ready() -> bool {
+    Path::new(BUILTIN_LKM_PATH).is_file() && Path::new(BUILTIN_KSUINIT_PATH).is_file()
+}
+
+/// Locate the built-in 6.6 `kernelsu.ko` first, or fall back to standard device locations.
 pub fn find_default_lkm() -> Option<PathBuf> {
     for candidate in [
-        "/skyward/lkm/bakasu.ko",
-        "/skyward/lkm/kernelsu.ko",
+        BUILTIN_LKM_PATH,
         "/data/adb/ksu/kernelsu.ko",
-        "/tmp/bakasu.ko",
         "/tmp/kernelsu.ko",
     ] {
         let p = Path::new(candidate);
@@ -50,7 +79,7 @@ pub fn find_default_lkm() -> Option<PathBuf> {
                     && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
                         let lower = name.to_ascii_lowercase();
                         lower.ends_with(".ko")
-                            && (lower.contains("bakasu") || lower.contains("kernelsu") || lower.contains("ksu"))
+                            && (lower.contains("kernelsu") || lower.contains("ksu"))
                     })
             })
             .collect();
@@ -62,66 +91,259 @@ pub fn find_default_lkm() -> Option<PathBuf> {
     None
 }
 
-/// Patch an `init_boot` or `boot` image byte buffer in memory by injecting
-/// `lkm_ko` (`/kernelsu.ko`) and `/init.ksu.rc` (plus optional `ksud` binary)
-/// into its ramdisk while preserving any trailing AVB footer layout.
-pub fn patch_boot_bytes(raw_partition: &[u8], lkm_ko: &[u8], ksud: Option<&[u8]>) -> Result<Vec<u8>> {
-    ensure!(lkm_ko.starts_with(b"\x7fELF"), "LKM file is not a valid ELF .ko kernel module");
-    let part_len = raw_partition.len();
-    let footer = if part_len >= AVB_FOOTER_LEN && &raw_partition[part_len - AVB_FOOTER_LEN..part_len - AVB_FOOTER_LEN + 4] == AVB_FOOTER_MAGIC {
-        Some(raw_partition[part_len - AVB_FOOTER_LEN..].to_vec())
-    } else {
-        None
-    };
-
-    let tmp = tempfile::NamedTempFile::new().context("create temporary boot image")?;
-    fs::write(tmp.path(), raw_partition).context("stage boot image")?;
-    let mut img = BootImage::read(tmp.path()).context("parse boot/init_boot header")?;
-    let mut rd = if img.ramdisk.is_empty() {
-        Ramdisk { entries: Vec::new() }
-    } else {
-        Ramdisk::decode(&img.ramdisk).context("decode boot/init_boot ramdisk")?
-    };
-
-    upsert_entry(&mut rd, KSU_KO_NAME, 0o644, lkm_ko.to_vec())?;
-    upsert_entry(&mut rd, KSU_RC_NAME, 0o644, KSU_RC_BODY.to_vec())?;
-    if let Some(ksud_bin) = ksud {
-        upsert_entry(&mut rd, "ksud", 0o755, ksud_bin.to_vec())?;
-    }
-
-    let import_line = b"import /init.ksu.rc\n";
-    if let Some(init_rc) = rd.find("init.rc").map(|e| e.data.clone()) {
-        if !String::from_utf8_lossy(&init_rc).contains("init.ksu.rc") {
-            let mut next = import_line.to_vec();
-            next.extend_from_slice(&init_rc);
-            rd.replace("init.rc", next)?;
+/// Locate the built-in `ksuinit` PID-1 loader first, or fall back to `/data/adb/ksu/bin/ksuinit`.
+pub fn find_default_ksuinit() -> Option<PathBuf> {
+    for candidate in [
+        BUILTIN_KSUINIT_PATH,
+        "/data/adb/ksu/bin/ksuinit",
+        "/tmp/ksuinit",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
         }
+    }
+    None
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_ksuinit_entry(entry: &Entry) -> bool {
+    (entry.mode & S_IFMT) == S_IFREG
+        && entry.data.starts_with(b"\x7fELF")
+        && (bytes_contain(&entry.data, b"kernelsu.ko") || bytes_contain(&entry.data, b"KernelSU"))
+}
+
+/// Whether `rd` already has KernelSU (`ksuinit` at `/init` + `/kernelsu.ko`) installed.
+pub fn is_ramdisk_ksu_installed(rd: &Ramdisk) -> bool {
+    rd.find(KSU_KO_NAME).is_some()
+        && (rd.find("init.real").is_some() || rd.find("init").is_some_and(is_ksuinit_entry))
+}
+
+fn decode_boot_ramdisk(compressed: &[u8]) -> Result<Ramdisk> {
+    if compressed.is_empty() {
+        return Ok(Ramdisk { entries: Vec::new() });
+    }
+    if compressed.starts_with(b"\x1f\x8b") {
+        let mut cpio = Vec::new();
+        MultiGzDecoder::new(compressed).read_to_end(&mut cpio).context("gzip decode boot ramdisk")?;
+        return Ramdisk::decode(&lz4_legacy(&cpio));
+    }
+    if compressed.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let cpio = zstd::stream::decode_all(compressed).context("zstd decode boot ramdisk")?;
+        return Ramdisk::decode(&lz4_legacy(&cpio));
+    }
+    if compressed.starts_with(b"070701") {
+        return Ramdisk::decode(&lz4_legacy(compressed));
+    }
+    Ramdisk::decode(compressed)
+}
+
+/// Strip slot suffix (`_a` / `_b`) to yield the AVB hash-descriptor partition name (`"boot"`).
+pub fn partition_base_name(part_name: &str) -> &str {
+    part_name
+        .strip_suffix("_a")
+        .or_else(|| part_name.strip_suffix("_b"))
+        .unwrap_or(part_name)
+}
+
+/// Inspect a `boot` (or `init_boot`) image file/block device without reading the
+/// entire 64–100 MiB partition into memory: reads only the 4 KiB header and the
+/// ramdisk section to check whether KernelSU is already installed.
+pub fn inspect_partition_file_ksu(part_path: &Path) -> Result<bool> {
+    let mut f = File::open(part_path).with_context(|| format!("open {}", part_path.display()))?;
+    let mut hdr_buf = [0u8; 4096];
+    let n = f.read(&mut hdr_buf).with_context(|| format!("read header of {}", part_path.display()))?;
+    ensure!(n >= 64, "{} is too small for an Android boot header", part_path.display());
+    let header = match Header::parse(&mut BinCursor::new(&hdr_buf[..n])).context("parse boot header")? {
+        Header::V3(h) => h,
+        Header::V0(h) => bail!("unsupported legacy boot header v{}", h.header_version()),
+    };
+    if header.ramdisk_size == 0 {
+        return Ok(false);
+    }
+    let pos = header.ramdisk_position() as u64;
+    f.seek(SeekFrom::Start(pos)).with_context(|| format!("seek ramdisk in {}", part_path.display()))?;
+    let mut rd_bytes = vec![0u8; header.ramdisk_size as usize];
+    f.read_exact(&mut rd_bytes).with_context(|| format!("read ramdisk of {}", part_path.display()))?;
+    let rd = decode_boot_ramdisk(&rd_bytes).context("decode boot ramdisk")?;
+    Ok(is_ramdisk_ksu_installed(&rd))
+}
+
+/// Inspect whether `slot`'s target boot partition (`boot_a` / `boot_b` on Marble)
+/// currently has KernelSU installed.
+pub fn inspect_slot_ksu(by_name: &Path, slot: Slot) -> Result<SlotKsuStatus> {
+    let (partition, part_path) = select_target_partition(by_name, slot)?;
+    let installed = inspect_partition_file_ksu(&part_path)?;
+    Ok(SlotKsuStatus { partition, installed })
+}
+
+/// Patch a `boot` (or `init_boot`) partition byte buffer in memory using the
+/// GKI 6.6 `ksuinit` + `kernelsu.ko` method:
+/// 1. Preserves stock `init` (whether symlink `init -> /system/bin/init` or
+///    regular ELF) at `init.real` (idempotent when `init.real` already exists),
+/// 2. Installs `ksuinit` at `init` (`0o755`) and `lkm_ko` at `kernelsu.ko` (`0o644`),
+/// 3. Re-encodes the ramdisk in-process in legacy LZ4 framing (`0x184C_2102`)
+///    without calling external CLI tools,
+/// 4. Rebuilds a valid unsigned AVB v1.0 `AVB0` hash-descriptor vbmeta block and
+///    64-byte `AVBf` footer (carrying forward `rollback_index`) whenever the
+///    partition ends with `AVBf`.
+pub fn patch_boot_bytes(
+    raw_partition: &[u8],
+    partition_base: &str,
+    lkm_ko: &[u8],
+    ksuinit: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(lkm_ko.starts_with(b"\x7fELF"), "kernelsu.ko is not a valid ELF .ko kernel module");
+    ensure!(ksuinit.starts_with(b"\x7fELF"), "ksuinit is not a valid aarch64 ELF binary");
+
+    let part_len = raw_partition.len();
+    let has_avb_footer = part_len >= AVB_FOOTER_LEN
+        && &raw_partition[part_len - AVB_FOOTER_LEN..part_len - AVB_FOOTER_LEN + 4] == AVB_FOOTER_MAGIC;
+    let rollback_index = if has_avb_footer {
+        avb_rollback_index(raw_partition).unwrap_or(0)
     } else {
-        upsert_entry(&mut rd, "init.rc", 0o644, import_line.to_vec())?;
+        0
+    };
+
+    let mut img = BootImage::parse(raw_partition).context("parse boot/init_boot header")?;
+    let mut rd = decode_boot_ramdisk(&img.ramdisk).context("decode boot/init_boot ramdisk")?;
+
+    // Clean up any stale init.ksu.rc from legacy recoveries.
+    rd.entries.retain(|e| e.name != LEGACY_KSU_RC_NAME);
+
+    // Move stock `init` (regular file OR symlink) -> `init.real` on first patch,
+    // or preserve existing `init.real` on re-patch.
+    if rd.find("init.real").is_some() {
+        rd.entries.retain(|e| e.name != "init");
+    } else if let Some(idx) = rd.entries.iter().position(|e| e.name == "init") {
+        if is_ksuinit_entry(&rd.entries[idx]) {
+            rd.entries.remove(idx);
+        } else {
+            rd.entries[idx].name = "init.real".to_string();
+        }
     }
 
-    img.ramdisk = rd.encode().context("encode patched ramdisk")?;
-    let mut out = img.to_bytes().context("serialize patched boot image")?;
-    if let Some(avb_footer) = footer {
-        ensure!(out.len() + AVB_FOOTER_LEN <= part_len, "patched ramdisk ({} bytes) exceeds partition capacity ({part_len} bytes)", out.len());
-        out.resize(part_len - AVB_FOOTER_LEN, 0);
-        out.extend_from_slice(&avb_footer);
+    rd.add("init", 0o755, ksuinit.to_vec()).context("insert ksuinit as /init")?;
+    rd.entries.retain(|e| e.name != KSU_KO_NAME);
+    rd.add(KSU_KO_NAME, 0o644, lkm_ko.to_vec()).context("insert /kernelsu.ko")?;
+
+    let cpio_archive = rd.archive().context("build patched cpio archive")?;
+    img.ramdisk = lz4_legacy(&cpio_archive);
+    let out = img.to_bytes().context("serialize patched boot image")?;
+
+    if has_avb_footer {
+        let salt = Sha256::digest(&out);
+        avb_footed(&out, partition_base, part_len, &salt, rollback_index)
+    } else {
+        ensure!(
+            out.len() <= part_len,
+            "patched boot image ({} bytes) exceeds partition capacity ({part_len} bytes)",
+            out.len()
+        );
+        Ok(out)
     }
+}
+
+fn avb_rollback_index(raw: &[u8]) -> Option<u64> {
+    let footer = raw.len().checked_sub(AVB_FOOTER_LEN)?;
+    if raw.get(footer..footer + 4)? != AVB_FOOTER_MAGIC {
+        return None;
+    }
+    let offset = u64::from_be_bytes(raw[footer + 20..footer + 28].try_into().ok()?) as usize;
+    let header = raw.get(offset..offset + AVB_HEADER_LEN)?;
+    if header.get(..4)? != b"AVB0" {
+        return None;
+    }
+    Some(u64::from_be_bytes(header[112..120].try_into().ok()?))
+}
+
+fn avb_footed(
+    image: &[u8],
+    partition: &str,
+    partition_size: usize,
+    salt: &[u8],
+    rollback_index: u64,
+) -> Result<Vec<u8>> {
+    let digest = Sha256::new().chain_update(salt).chain_update(image).finalize();
+    let desc = avb_hash_descriptor(image.len() as u64, partition, salt, &digest);
+    let vbmeta = avb_vbmeta(&desc, rollback_index);
+    let offset = image.len().next_multiple_of(AVB_BLOCK);
+    let end = offset + vbmeta.len().next_multiple_of(AVB_BLOCK);
+    ensure!(
+        end + AVB_BLOCK <= partition_size,
+        "patched {}-byte {partition} image and AVB vbmeta block exceed {partition_size}-byte partition",
+        image.len()
+    );
+    let mut out = Vec::with_capacity(partition_size);
+    out.extend_from_slice(image);
+    out.resize(offset, 0);
+    out.extend_from_slice(&vbmeta);
+    out.resize(partition_size - AVB_FOOTER_LEN, 0);
+    out.extend_from_slice(AVB_FOOTER_MAGIC);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for n in [image.len(), offset, vbmeta.len()] {
+        out.extend_from_slice(&(n as u64).to_be_bytes());
+    }
+    out.resize(partition_size, 0);
     Ok(out)
 }
 
-fn upsert_entry(rd: &mut Ramdisk, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
-    if rd.find(name).is_some() {
-        rd.replace(name, data)
-    } else {
-        rd.add(name, mode, data)
+fn avb_hash_descriptor(image_size: u64, partition: &str, salt: &[u8], digest: &[u8]) -> Vec<u8> {
+    let mut algorithm = [0u8; 32];
+    algorithm[..6].copy_from_slice(b"sha256");
+    let mut d = Vec::new();
+    d.extend_from_slice(&AVB_TAG_HASH.to_be_bytes());
+    d.extend_from_slice(&0u64.to_be_bytes());
+    d.extend_from_slice(&image_size.to_be_bytes());
+    d.extend_from_slice(&algorithm);
+    for n in [partition.len(), salt.len(), digest.len(), 0] {
+        d.extend_from_slice(&(n as u32).to_be_bytes());
     }
+    d.extend_from_slice(&[0; 60]);
+    d.extend_from_slice(partition.as_bytes());
+    d.extend_from_slice(salt);
+    d.extend_from_slice(digest);
+    d.resize(d.len().next_multiple_of(8), 0);
+    let following = (d.len() - 16) as u64;
+    d[8..16].copy_from_slice(&following.to_be_bytes());
+    d
+}
+
+fn avb_vbmeta(descriptors: &[u8], rollback_index: u64) -> Vec<u8> {
+    let aux = descriptors.len().next_multiple_of(64);
+    let mut v = Vec::with_capacity(AVB_HEADER_LEN + aux);
+    v.extend_from_slice(b"AVB0");
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(&0u32.to_be_bytes());
+    v.extend_from_slice(&0u64.to_be_bytes());
+    v.extend_from_slice(&(aux as u64).to_be_bytes());
+    v.extend_from_slice(&0u32.to_be_bytes());
+    let n = descriptors.len() as u64;
+    let fields: [u64; 11] = [0, 0, 0, 0, n, 0, n, 0, 0, n, rollback_index];
+    for field in fields {
+        v.extend_from_slice(&field.to_be_bytes());
+    }
+    v.extend_from_slice(&0u32.to_be_bytes());
+    v.extend_from_slice(&0u32.to_be_bytes());
+    v.extend_from_slice(AVB_RELEASE);
+    v.resize(AVB_HEADER_LEN, 0);
+    v.extend_from_slice(descriptors);
+    v.resize(AVB_HEADER_LEN + aux, 0);
+    v
 }
 
 /// Write `data` to `device` using a 4 MiB 4096-byte page-aligned buffer,
 /// a single final `sync_all()`, and read-back SHA-256 verification.
 pub fn write_partition_aligned(device: &Path, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new().read(true).write(true).open(device).with_context(|| format!("open {}", device.display()))?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device)
+        .with_context(|| format!("open {}", device.display()))?;
     let mut buf = AlignedBuf::new(IO_BUF_LEN);
     f.seek(SeekFrom::Start(0))?;
     let mut at = 0usize;
@@ -146,8 +368,9 @@ pub fn write_partition_aligned(device: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Choose `init_boot_<slot>` when present and carrying a ramdisk (or when
-/// `boot_<slot>` has no ramdisk), otherwise fall back to `boot_<slot>`.
+/// Choose `init_boot_<slot>` ONLY on devices that actually have an `init_boot`
+/// partition; on devices without `init_boot` (such as REDMI Note 12 Turbo `marble`),
+/// directly selects `boot_<slot>` (`boot_a` / `boot_b`).
 pub fn select_target_partition(by_name: &Path, slot: Slot) -> Result<(String, PathBuf)> {
     let init_name = format!("init_boot{}", slot.suffix());
     let init_path = by_name.join(&init_name);
@@ -159,20 +382,30 @@ pub fn select_target_partition(by_name: &Path, slot: Slot) -> Result<(String, Pa
     if boot_path.exists() {
         return Ok((boot_name, boot_path));
     }
-    bail!("neither {init_name} nor {boot_name} exists under {}", by_name.display())
+    bail!("neither {boot_name} nor {init_name} exists under {}", by_name.display())
 }
 
-/// Install a KernelSU / BakaSU LKM `.ko` into `slot`'s `init_boot` (or `boot`)
-/// partition under `by_name`, returning `(partition_name, lkm_filename)`.
-pub fn install_lkm_to_slot(by_name: &Path, slot: Slot, lkm_path: Option<&Path>) -> Result<(String, String)> {
+/// Patch `slot`'s `boot` (or `init_boot`) partition using the built-in 6.6
+/// `kernelsu.ko` + `ksuinit` (or explicit override paths when provided),
+/// returning `(partition_name, lkm_filename)`.
+pub fn install_lkm_with_init_to_slot(
+    by_name: &Path,
+    slot: Slot,
+    lkm_path: Option<&Path>,
+    ksuinit_path: Option<&Path>,
+) -> Result<(String, String)> {
     let ko_path = match lkm_path {
         Some(p) => p.to_path_buf(),
-        None => find_default_lkm().context("no KernelSU/BakaSU .ko module found in /skyward/lkm, /data/adb/ksu, /sdcard/Download, or /tmp")?,
+        None => find_default_lkm()
+            .with_context(|| format!("missing built-in 6.6 LKM at {BUILTIN_LKM_PATH}"))?,
+    };
+    let init_path = match ksuinit_path {
+        Some(p) => p.to_path_buf(),
+        None => find_default_ksuinit()
+            .with_context(|| format!("missing built-in ksuinit at {BUILTIN_KSUINIT_PATH}"))?,
     };
     let ko_bytes = fs::read(&ko_path).with_context(|| format!("read {}", ko_path.display()))?;
-    let ksud_bytes = ["/data/adb/ksu/bin/ksud", "/skyward/lkm/ksud"]
-        .into_iter()
-        .find_map(|p| fs::read(p).ok());
+    let init_bytes = fs::read(&init_path).with_context(|| format!("read {}", init_path.display()))?;
 
     let (part_name, part_path) = select_target_partition(by_name, slot)?;
     #[cfg(target_os = "android")]
@@ -185,43 +418,129 @@ pub fn install_lkm_to_slot(by_name: &Path, slot: Slot, lkm_path: Option<&Path>) 
         .read_to_end(&mut raw)
         .with_context(|| format!("read {}", part_path.display()))?;
 
-    let patched = patch_boot_bytes(&raw, &ko_bytes, ksud_bytes.as_deref())?;
+    let base_name = partition_base_name(&part_name);
+    let patched = patch_boot_bytes(&raw, base_name, &ko_bytes, &init_bytes)?;
     write_partition_aligned(&part_path, &patched)?;
-    let ko_name = ko_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "kernelsu.ko".into());
+    let ko_name = ko_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| KSU_KO_NAME.into());
     Ok((part_name, ko_name))
+}
+
+/// Patch `slot`'s `boot` (or `init_boot`) partition using built-in 6.6 `ksuinit`
+/// and either `lkm_path` or built-in `/skyward/lkm/kernelsu.ko`.
+pub fn install_lkm_to_slot(by_name: &Path, slot: Slot, lkm_path: Option<&Path>) -> Result<(String, String)> {
+    install_lkm_with_init_to_slot(by_name, slot, lkm_path, None)
+}
+
+/// Inspect `slot`'s `boot_<slot>` partition and, if KernelSU is NOT yet installed,
+/// directly patch it using the built-in 6.6 `kernelsu.ko` and `ksuinit`.
+pub fn ensure_builtin_ksu_on_slot(by_name: &Path, slot: Slot) -> Result<EnsureKsuOutcome> {
+    let status = inspect_slot_ksu(by_name, slot)?;
+    if status.installed {
+        return Ok(EnsureKsuOutcome::AlreadyInstalled { partition: status.partition });
+    }
+    let (partition, lkm) = install_lkm_to_slot(by_name, slot, None)?;
+    Ok(EnsureKsuOutcome::Patched { partition, lkm })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::samples::{archive, boot_image, lz4_legacy};
+    use crate::image::samples::boot_image;
+
+    const S_IFLNK: u32 = 0o120000;
+
+    fn sample_ksuinit() -> Vec<u8> {
+        b"\x7fELFksuinit-aarch64-Hello, KernelSU!-/kernelsu.ko".to_vec()
+    }
+
+    fn sample_ko() -> Vec<u8> {
+        b"\x7fELFlkm-aarch64-android15-6.6_kernelsu.ko".to_vec()
+    }
+
+    fn make_marble_stock_boot(symlink_init: bool, rollback: u64) -> Vec<u8> {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add("system/bin/init", 0o750, b"\x7fELFfirst-stage-init".to_vec()).unwrap();
+        if symlink_init {
+            rd.link("init", "/system/bin/init").unwrap();
+        } else {
+            rd.add("init", 0o750, b"\x7fELFstock-init".to_vec()).unwrap();
+        }
+        let rd_lz4 = lz4_legacy(&rd.archive().unwrap());
+        let raw_img = boot_image(4096, &rd_lz4);
+        let part_size = raw_img.len() + 65536;
+        let salt = Sha256::digest(&raw_img);
+        avb_footed(&raw_img, "boot", part_size, &salt, rollback).unwrap()
+    }
 
     #[test]
-    fn patches_init_boot_with_kernelsu_ko_and_preserves_avb_footer() {
-        let base_rd = lz4_legacy(&archive(&["init", "init.rc"]));
-        let mut raw = boot_image(0, &base_rd);
-        raw.resize(raw.len() + 4096, 0);
-        let len = raw.len();
-        raw[len - AVB_FOOTER_LEN..len - AVB_FOOTER_LEN + 4].copy_from_slice(AVB_FOOTER_MAGIC);
-
-        let fake_ko = b"\x7fELFbakasu-lkm-6.6-module";
-        let patched = patch_boot_bytes(&raw, fake_ko, Some(b"ksud-bin")).unwrap();
-        assert_eq!(patched.len(), raw.len(), "partition size & AVB footer offset preserved");
-        assert_eq!(&patched[len - AVB_FOOTER_LEN..len - AVB_FOOTER_LEN + 4], AVB_FOOTER_MAGIC);
-
+    fn patches_marble_boot_without_init_boot_preserving_symlink_init_and_rebuilding_avb() {
         let dir = tempfile::tempdir().unwrap();
-        let init_boot_a = dir.path().join("init_boot_a");
-        fs::write(&init_boot_a, &raw).unwrap();
-        let ko_file = dir.path().join("bakasu-marble.ko");
-        fs::write(&ko_file, fake_ko).unwrap();
+        let stock_boot_a = make_marble_stock_boot(true, 3);
+        let boot_a_path = dir.path().join("boot_a");
+        fs::write(&boot_a_path, &stock_boot_a).unwrap();
 
-        let (part, ko_name) = install_lkm_to_slot(dir.path(), Slot::A, Some(&ko_file)).unwrap();
-        assert_eq!((part.as_str(), ko_name.as_str()), ("init_boot_a", "bakasu-marble.ko"));
+        let before = inspect_slot_ksu(dir.path(), Slot::A).unwrap();
+        assert_eq!(before, SlotKsuStatus { partition: "boot_a".into(), installed: false });
 
-        let repacked = BootImage::read(&init_boot_a).unwrap();
-        let decoded = Ramdisk::decode(&repacked.ramdisk).unwrap();
-        assert_eq!(decoded.find("kernelsu.ko").unwrap().data, fake_ko);
-        assert!(String::from_utf8_lossy(&decoded.find("init.rc").unwrap().data).contains("import /init.ksu.rc"));
-        assert!(decoded.find("init.ksu.rc").is_some());
+        let ko_file = dir.path().join("kernelsu.ko");
+        let init_file = dir.path().join("ksuinit");
+        fs::write(&ko_file, sample_ko()).unwrap();
+        fs::write(&init_file, sample_ksuinit()).unwrap();
+
+        let (part, ko_name) = install_lkm_with_init_to_slot(
+            dir.path(),
+            Slot::A,
+            Some(&ko_file),
+            Some(&init_file),
+        )
+        .unwrap();
+        assert_eq!((part.as_str(), ko_name.as_str()), ("boot_a", "kernelsu.ko"));
+
+        let after = inspect_slot_ksu(dir.path(), Slot::A).unwrap();
+        assert_eq!(after, SlotKsuStatus { partition: "boot_a".into(), installed: true });
+
+        let flashed = fs::read(&boot_a_path).unwrap();
+        assert_eq!(flashed.len(), stock_boot_a.len(), "partition size preserved");
+        assert_eq!(avb_rollback_index(&flashed), Some(3), "valid AVB0 vbmeta + AVBf footer with rollback_index=3");
+
+        let parsed = BootImage::parse(&flashed).unwrap();
+        let decoded = Ramdisk::decode(&parsed.ramdisk).unwrap();
+        let init_real = decoded.find("init.real").expect("stock symlink moved to init.real");
+        assert_eq!(init_real.mode & S_IFMT, S_IFLNK);
+        assert_eq!(init_real.data, b"/system/bin/init");
+
+        let new_init = decoded.find("init").expect("ksuinit installed at /init");
+        assert_eq!(new_init.mode, S_IFREG | 0o755);
+        assert_eq!(new_init.data, sample_ksuinit());
+        assert_eq!(decoded.find("kernelsu.ko").unwrap().data, sample_ko());
+
+        // Idempotent second patch keeps original init.real untouched.
+        let updated_ko = b"\x7fELFupdated-6.6-kernelsu.ko";
+        let re_patched = patch_boot_bytes(&flashed, "boot", updated_ko, &sample_ksuinit()).unwrap();
+        let decoded2 = Ramdisk::decode(&BootImage::parse(&re_patched).unwrap().ramdisk).unwrap();
+        assert_eq!(decoded2.find("init.real").unwrap().data, b"/system/bin/init");
+        assert_eq!(decoded2.find("kernelsu.ko").unwrap().data, updated_ko);
+    }
+
+    #[test]
+    fn regular_init_binary_and_gzip_boot_ramdisk_patch_cleanly() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add("init", 0o750, b"\x7fELFstock-regular-init".to_vec()).unwrap();
+        let mut gz = Vec::new();
+        flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast())
+            .write_all(&rd.archive().unwrap())
+            .unwrap();
+        let raw = boot_image(4096, &gz);
+        let mut part = raw.clone();
+        part.resize(raw.len() + 32768, 0);
+
+        let patched = patch_boot_bytes(&part, "boot", &sample_ko(), &sample_ksuinit()).unwrap();
+        let decoded = Ramdisk::decode(&BootImage::parse(&patched).unwrap().ramdisk).unwrap();
+        assert!(is_ramdisk_ksu_installed(&decoded));
+        assert_eq!(decoded.find("init.real").unwrap().data, b"\x7fELFstock-regular-init");
+        assert_eq!(decoded.find("init").unwrap().data, sample_ksuinit());
     }
 }
