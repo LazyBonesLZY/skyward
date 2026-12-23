@@ -1,0 +1,502 @@
+name: Build
+
+# Pushes and manual runs automatically compile Marble 6.6 signed kernel modules
+# from LazyBonesLZY/Marble-6.6-Porting (cached by kernel commit SHA) and pack +
+# AVB-sign a directly flashable 100 MiB Marble 6.6 recovery.img. Stock-device
+# images remain opt-in on manual runs or version tags.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Device codename (blank for marble 6.6 + stock devices, marble for Marble 6.6 only)
+        required: false
+        default: ""
+      kernel_repo:
+        description: Marble 6.6 kernel repository (owner/repo)
+        required: false
+        default: "LazyBonesLZY/Marble-6.6-Porting"
+      kernel_ref:
+        description: Marble 6.6 kernel branch, tag, or commit SHA
+        required: false
+        default: "marble66-cos17"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A release goes by its tag to whoever downloads it, and a build by the
+  # version built into it, which is what it holds against the newest
+  # release's tag when it looks for an update: a tag naming another
+  # version than the one built would have every phone find an update in
+  # the very build it runs. Such a tag publishes nothing.
+  tag:
+    name: Check that the tag names the version built
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Hold the tag against the workspace's version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, and the workspace builds version $version"
+            exit 1
+          fi
+
+  check:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Ensure lz4 CLI is installed for ramdisk tests
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lz4
+      - name: Lint what runs on the computer
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Lint what runs on the phone
+        run: cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -- -D warnings
+
+  tools:
+    name: Build the recovery service and the packer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Build the recovery service for the phone
+        run: cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
+      # It runs as a second system's first program, before any library is
+      # there to load.
+      - name: Build system-init and the Marble early boot tools, static
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: >-
+          cargo ndk -t arm64-v8a --platform 30 build --locked --release
+          -p skyward-system-init -p skyward-install --bin system-init --bin skyward-tools
+          --target-dir target/system-init
+      - name: Build the packer
+        run: cargo build --locked --release -p skyward-pack
+      - name: Gather them
+        run: |
+          mkdir tools
+          cp target/aarch64-linux-android/release/skyward target/release/skyward-pack tools/
+          cp target/system-init/aarch64-linux-android/release/{system-init,skyward-tools} tools/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tools
+          path: tools/
+          if-no-files-found: error
+          retention-days: 1
+
+  marble-kernel-modules:
+    name: Build Marble 6.6 kernel modules
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.device == '' || inputs.device == 'marble'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    outputs:
+      kernel_sha: ${{ steps.kref.outputs.sha }}
+      kernel_short: ${{ steps.kref.outputs.short }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve Marble 6.6 kernel commit
+        id: kref
+        env:
+          KERNEL_REPO: ${{ inputs.kernel_repo || 'LazyBonesLZY/Marble-6.6-Porting' }}
+          KERNEL_REF: ${{ inputs.kernel_ref || 'marble66-cos17' }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/${KERNEL_REPO}.git"
+          sha=$(git ls-remote "$url" "refs/heads/${KERNEL_REF}" "refs/tags/${KERNEL_REF}^{}" "refs/tags/${KERNEL_REF}" | tail -n 1 | awk '{print $1}')
+          if [ -z "$sha" ] && [[ "$KERNEL_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            sha="$KERNEL_REF"
+          fi
+          if [ -z "$sha" ]; then
+            echo "::error::Could not resolve ${KERNEL_REF} in ${KERNEL_REPO}"
+            exit 1
+          fi
+          slug=$(echo "$KERNEL_REPO" | tr '/:' '--')
+          {
+            echo "repo=$KERNEL_REPO"
+            echo "repo_slug=$slug"
+            echo "sha=$sha"
+            echo "short=${sha::8}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved ${KERNEL_REPO}@${KERNEL_REF} -> ${sha}"
+
+      - name: Restore cached Marble 6.6 signed modules
+        id: ko-cache
+        uses: actions/cache@v6
+        with:
+          path: marble66-bundle
+          key: marble66-ko-v1-${{ steps.kref.outputs.repo_slug }}-${{ steps.kref.outputs.sha }}-${{ hashFiles('profiles/run6/modules.dep', 'profiles/run6/modules.load', 'scripts/stage_marble66_modules.py') }}
+
+      - name: Prepare disposable runner for Marble 6.6 kernel compile
+        if: steps.ko-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          free_kib() { df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}'; }
+          before=$(free_kib)
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          if (( $(free_kib) - before < 25*1024*1024 )); then
+            sudo rm -rf -- /opt/hostedtoolcache /usr/local/share/boost /opt/google/chrome /usr/share/swift
+          fi
+          if (( $(awk '/^MemAvailable:/{print $2}' /proc/meminfo) < 12*1024*1024 )); then
+            swap="$RUNNER_TEMP/marble.swap"
+            sudo install -m 600 /dev/null "$swap"
+            sudo fallocate -l 12G "$swap"
+            sudo mkswap "$swap"
+            sudo swapon "$swap"
+          fi
+          free -h
+          df -h "$RUNNER_TEMP"
+          (( $(free_kib) >= 25*1024*1024 ))
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison build-essential ccache cmake flex \
+            gcc-aarch64-linux-gnu kmod libelf-dev libssl-dev libdw-dev liblz4-tool libzstd-dev pahole \
+            zlib1g-dev zstd rsync libncurses-dev jq python3 python3-cryptography openssl cpio perl tar xz-utils
+
+      - name: Checkout Marble 6.6 kernel repository
+        id: ksrc
+        if: steps.ko-cache.outputs.cache-hit != 'true'
+        env:
+          KERNEL_REPO: ${{ steps.kref.outputs.repo }}
+          KERNEL_SHA: ${{ steps.kref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git init -q kernel-src
+          git -C kernel-src fetch --depth=1 --no-tags "https://github.com/${KERNEL_REPO}.git" "$KERNEL_SHA"
+          git -C kernel-src checkout -q --detach "$KERNEL_SHA"
+          test "$(git -C kernel-src rev-parse HEAD)" = "$KERNEL_SHA"
+          cfg_hash=$(sha256sum kernel-src/config/upstream-lock.json kernel-src/config/kernels/* | sha256sum | cut -c1-16)
+          echo "cfg_hash=$cfg_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore kernel ccache
+        if: steps.ko-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: marble66-ccache-${{ runner.os }}-${{ steps.ksrc.outputs.cfg_hash }}-${{ steps.kref.outputs.sha }}
+          restore-keys: |
+            marble66-ccache-${{ runner.os }}-${{ steps.ksrc.outputs.cfg_hash }}-
+            marble66-ccache-${{ runner.os }}-
+
+      - name: Fetch pinned kernel sources and AOSP Clang
+        if: steps.ko-cache.outputs.cache-hit != 'true'
+        working-directory: kernel-src
+        env:
+          VARIANT: rootless
+          GITHUB_WORKSPACE: ${{ github.workspace }}/kernel-src
+          LC_ALL: C
+          TZ: UTC
+        run: bash ci/marble-sources.sh
+
+      - name: Build and CMS-sign Marble 6.6 Image & external driver groups
+        if: steps.ko-cache.outputs.cache-hit != 'true'
+        working-directory: kernel-src
+        env:
+          VARIANT: rootless
+          MARBLE_ALLOW_SKIP_DTBO: "1"
+          GITHUB_WORKSPACE: ${{ github.workspace }}/kernel-src
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_BASEDIR: ${{ runner.temp }}/marble
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 2G
+          KBUILD_BUILD_USER: build-user
+          KBUILD_BUILD_HOST: build-host
+          KBUILD_BUILD_VERSION: "1"
+          LC_ALL: C
+          TZ: UTC
+        run: |
+          set -euo pipefail
+          clang --version
+          ccache -z
+          python3 -u ci/marble-build.py --kernel
+          python3 -u ci/marble-verify.py --cert-only
+          python3 -u ci/marble-build.py --external
+          python3 -u ci/marble-verify.py
+
+      - name: Stage recovery 6.6 modules and matching kernel bundle
+        if: steps.ko-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p marble66-bundle/kernel
+          python3 scripts/stage_marble66_modules.py \
+            --kernel-modules "$RUNNER_TEMP/marble/artifacts/modules" \
+            --profile-run6 profiles/run6 \
+            --out marble66-bundle/modules
+          for f in Image early.tar.zst modules.tar.zst kernel.release kernel-build-identity.json verified-modules.tsv; do
+            if [ -f "$RUNNER_TEMP/marble/artifacts/$f" ]; then
+              cp "$RUNNER_TEMP/marble/artifacts/$f" marble66-bundle/kernel/
+            fi
+          done
+          if [ -f "$RUNNER_TEMP/marble/artifacts/certs/signing_key.x509" ]; then
+            cp "$RUNNER_TEMP/marble/artifacts/certs/signing_key.x509" marble66-bundle/kernel/
+          fi
+
+      - name: Clean up kernel build swap
+        if: always() && steps.ko-cache.outputs.cache-hit != 'true'
+        run: |
+          ccache -s || true
+          if [[ -f "$RUNNER_TEMP/marble.swap" ]]; then
+            sudo swapoff "$RUNNER_TEMP/marble.swap" || true
+            sudo rm -f "$RUNNER_TEMP/marble.swap"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: marble66-bundle
+          path: marble66-bundle/
+          if-no-files-found: error
+          retention-days: 1
+
+  marble-recovery:
+    name: Recovery for marble (6.6)
+    needs: [tools, marble-kernel-modules]
+    if: success()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install lz4, zip and AVB signing runtime
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lz4 liblz4-tool zip python3-cryptography
+      - uses: actions/download-artifact@v8
+        with:
+          name: tools
+          path: tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: marble66-bundle
+          path: marble66-bundle
+      - name: Make the tools runnable
+        run: chmod +x tools/skyward tools/skyward-pack tools/system-init tools/skyward-tools
+
+      - name: Restore Marble recovery base container
+        id: base-cache
+        uses: actions/cache@v6
+        with:
+          path: base/marble-base.img
+          key: marble-base-${{ vars.MARBLE_BASE_SHA256 || 'c53651ed3cc228437a9c7ec51e35cc7c000e557259ad28feaa164e8980090b98' }}
+
+      - name: Fetch Marble recovery base container
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        env:
+          BASE_URL: ${{ vars.MARBLE_BASE_URL || 'https://github.com/AMD178B/skyward/releases/download/marble-v0.6.1-ota3/skyward-v0.6.1-marble.img' }}
+        run: |
+          mkdir -p base
+          curl -fLsS --retry 3 "$BASE_URL" -o base/marble-base.img
+
+      - name: Verify Marble recovery base SHA-256
+        env:
+          BASE_SHA256: ${{ vars.MARBLE_BASE_SHA256 || 'c53651ed3cc228437a9c7ec51e35cc7c000e557259ad28feaa164e8980090b98' }}
+        run: echo "$BASE_SHA256  base/marble-base.img" | sha256sum --check
+
+      - name: Pack and AVB-sign Marble 6.6 recovery.img
+        id: pack
+        env:
+          KSHORT: ${{ needs.marble-kernel-modules.outputs.kernel_short }}
+          MARBLE_AVB_KEY_PEM: ${{ secrets.MARBLE_AVB_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
+          krel=$(tr -d '[:space:]' < marble66-bundle/kernel/kernel.release 2>/dev/null || echo "6.6")
+          name="skyward-${version}-marble-${krel}-${KSHORT}"
+          raw_img="recovery-marble-6.6-${version}.img"
+          mkdir -p out
+          tools/skyward-pack marble-66 \
+            --base base/marble-base.img \
+            --binary tools/skyward \
+            --system-init tools/system-init \
+            --tools tools/skyward-tools \
+            --config devices/marble.toml \
+            --profiles profiles \
+            --modules-66 marble66-bundle/modules \
+            --partition-size 104857600 \
+            --rollback-index 1 \
+            --out "out/$name.img"
+          python3 scripts/avb_sign_recovery.py \
+            --image "out/$name.img" \
+            --partition recovery \
+            --partition-size 104857600 \
+            --rollback-index 1
+          tools/skyward-pack list "out/$name.img" > out/manifest.txt
+          for entry in \
+            "lib/modules/6.6/msm_drm.ko" \
+            "lib/modules/6.6/goodix_ts.ko" \
+            "lib/modules/6.6/qca_cld3_qca6490.ko" \
+            "lib/modules/6.6/qti_battery_charger_main.ko" \
+            "lib/modules/6.6/qcom-hv-haptics.ko" \
+            "skyward/device.toml"; do
+            grep -Fq "  $entry" out/manifest.txt || { echo "::error::Missing $entry in packed ramdisk"; exit 1; }
+          done
+          if grep -Fq "  lib/modules/5.10" out/manifest.txt; then
+            echo "::error::5.10 modules were not stripped from 6.6 recovery image"
+            exit 1
+          fi
+          cp "out/$name.img" "out/$raw_img"
+          (cd out && zip -9 "$name.zip" "$name.img")
+          {
+            echo "version=$version"
+            echo "krel=$krel"
+            echo "name=$name"
+            echo "raw_img=$raw_img"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload directly flashable recovery.img
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/${{ steps.pack.outputs.raw_img }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Marble 6.6 recovery zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/${{ steps.pack.outputs.name }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload matching Marble 6.6 kernel & module bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: marble66-kernel-${{ steps.pack.outputs.krel }}-${{ needs.marble-kernel-modules.outputs.kernel_short }}
+          path: marble66-bundle/kernel/
+          if-no-files-found: warn
+          retention-days: 14
+
+  devices:
+    name: List the stock devices
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.device != 'marble')
+    runs-on: ubuntu-24.04
+    outputs:
+      devices: ${{ steps.list.outputs.devices }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        env:
+          DEVICE: ${{ inputs.device }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          stock = sorted(p.stem for p in Path("devices").glob("*.toml") if p.stem != "marble")
+          selected = os.environ.get("DEVICE")
+          if selected and selected not in stock:
+              raise SystemExit("Unknown stock device")
+          print("devices=" + json.dumps([selected] if selected else stock))
+          PY
+
+  recovery:
+    name: Recovery for ${{ matrix.device }}
+    needs: [tools, devices]
+    if: success() && needs.devices.result == 'success'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.devices.outputs.devices) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install lz4 and zip
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lz4 zip
+      - uses: actions/download-artifact@v8
+        with:
+          name: tools
+          path: tools
+      - name: Make the tools runnable
+        run: chmod +x tools/skyward tools/skyward-pack
+      - name: Read the stock build the recovery is made on
+        id: stock
+        run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" >> "$GITHUB_OUTPUT"
+      - name: Restore the stock recovery
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: stock/recovery.img
+          key: stock-recovery-${{ steps.stock.outputs.recovery }}
+      # Only what the recovery partition takes is read of the package,
+      # which is several gigabytes in all.
+      - name: Take the recovery partition out of the stock package
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" --out stock/recovery.img
+      - name: Check the stock recovery
+        env:
+          RECOVERY: ${{ steps.stock.outputs.recovery }}
+        run: echo "$RECOVERY  stock/recovery.img" | sha256sum --check
+      - name: Pack the recovery
+        id: pack
+        env:
+          DEVICE: ${{ matrix.device }}
+          STOCK: ${{ steps.stock.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
+          name="skyward-$version-$DEVICE-$STOCK"
+          mkdir out
+          tools/skyward-pack recovery --stock stock/recovery.img --binary tools/skyward --system-init tools/system-init \
+            --config "devices/$DEVICE.toml" --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf \
+            --mono-license resources/fonts/KirkMono-OFL.txt --out "out/$name.img"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      # The image is the whole partition, flashed as it is, and most of it
+      # is the room the recovery leaves empty; it is handed out zipped.
+      - name: Zip the image
+        working-directory: out
+        env:
+          NAME: ${{ steps.pack.outputs.name }}
+        run: zip -9 "$NAME.zip" "$NAME.img"
+      # The artifact takes the zip's name.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: out/${{ steps.pack.outputs.name }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [tag, check, recovery, marble-recovery]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # The devices' configurations say which phone each zip is for.
+      - uses: actions/checkout@v7
+      # Each artifact is a zip, which the download keeps whole under its
+      # name, as it is handed out.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: skyward-*
+          path: images
+          merge-multiple: true
+          skip-decompress: true
+      - name: Sum the zips
+        working-directory: images
+        run: sha256sum -- *.zip > SHA256SUMS
+      # Each zip shows on the release as the phone it is for, its model and
+      # then its codename, which is how people look for theirs; a device
+      # whose zip is missing stops the release.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          zips=()
+          for config in devices/*.toml; do
+            device=$(basename "$config" .toml)
+            model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
+            zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
+            zips+=("$zip#$model ($device)")
+          done
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "${zips[@]}" images/SHA256SUMS
