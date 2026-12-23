@@ -153,7 +153,11 @@ fn main() -> Result<()> {
             rd.link("system/bin/unpackbootimg","skyward-tools")?;
             rd.link("system/bin/depmod","skyward-tools")?;
             rd.add("skyward/load-marble.sh",0o750,std::fs::read(profiles.join("load-marble.sh"))?)?;
+            rd.add("init.recovery.qcom.rc",0o644,std::fs::read(profiles.join("init.recovery.qcom.rc"))?)?;
             rd.add("init.recovery.marble.rc",0o644,std::fs::read(profiles.join("init.recovery.marble.rc"))?)?;
+            if rd.find(paths::MTP_RC).is_none() {
+                rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            }
             ensure!(rd.find("init.recovery.hardware.rc").is_some_and(|e|e.data.is_empty()),"unexpected hardware init");
             rd.replace("init.recovery.hardware.rc",b"import /init.recovery.marble.rc\n".to_vec())?;
             for (name,series) in [("stock","5.10"),("run6","6.6")] {
@@ -213,18 +217,23 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            if rd.find("init.recovery.qcom.rc").is_none() {
+                rd.add("init.recovery.qcom.rc", 0o644, QCOM_RC.to_vec())?;
+            }
+            if let Some(hw) = rd.find("init.recovery.hardware.rc").map(|e| e.data.clone()) {
+                let hw_text = String::from_utf8_lossy(&hw);
+                if !hw_text.contains("init.recovery.qcom.rc") {
+                    let mut next = b"import /init.recovery.qcom.rc\n".to_vec();
+                    next.extend_from_slice(&hw);
+                    rd.replace("init.recovery.hardware.rc", next)?;
+                }
+            }
             // A diagnostic build says so with a file in the ramdisk, which
             // the recovery service looks for before it keeps a second copy
             // of its log on the metadata partition.
             if diag {
                 rd.add("skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
             }
-            // On an unlocked device adbd keeps root when ro.secure is 0 and
-            // lets any computer in without authorization when ro.adb.secure is
-            // 0; init lets a later line of a property file override an earlier
-            // one. update_engine refuses a package built before the recovery
-            // itself unless both of the last two are set; the recovery checks
-            // packages against the installed system instead.
             let stock_props = &rd
                 .find(paths::PROP_DEFAULT)
                 .with_context(|| format!("{} is not in the ramdisk", paths::PROP_DEFAULT))?
@@ -234,10 +243,6 @@ fn main() -> Result<()> {
             rd.replace(paths::PROP_DEFAULT, props)?;
             img.ramdisk = rd.encode()?;
             let bytes = img.to_bytes()?;
-            // The bootloader holds the rollback index of each partition
-            // against the one stored on the phone: the stock recovery set
-            // the bar the built recovery has to keep up with, as an index
-            // below it is refused as a rollback even unlocked.
             let rollback_index = avb::stock_rollback_index(&std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?)
                 .with_context(|| format!("{} has no vbmeta image the rollback index is read of", stock.display()))?;
             write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), rollback_index)?)
@@ -261,9 +266,6 @@ fn main() -> Result<()> {
 /// The partition a recovery is made on, as a full update package names it.
 const RECOVERY: &str = "recovery";
 
-/// Take the recovery partition out of the stock build's full update package
-/// on its server, reading only what that partition takes of it, and write it
-/// to `out` once its SHA-256 is the one the configuration names.
 fn add_marble_fastboot_modules(rd: &mut Ramdisk, directory: &Path) -> Result<()> {
     add_driver_set(rd, directory, paths::MARBLE_FASTBOOT_MODULES)
 }
@@ -289,8 +291,6 @@ fn add_marble_runtime(rd: &mut Ramdisk) -> Result<()> {
     const INIT: &str = "system/etc/init/hw/init.rc";
     rd.mkdir("apex/com.android.runtime")?;
     rd.link("system/bin/bootstrap/linker64", "/apex/com.android.runtime/bin/linker64")?;
-    // Fastbootd starts before vendor is mounted. Keep the stock read-only
-    // firmware entry with the recovery so this path can resolve the active slot.
     const FSTAB: &str = "system/etc/recovery.fstab";
     let mut fstab = rd.find(FSTAB).context("stock Marble Recovery has no fstab")?.data.clone();
     fstab.extend_from_slice(b"\n/dev/block/bootdevice/by-name/modem /vendor/firmware_mnt vfat ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:firmware_file:s0 wait,slotselect\n");
@@ -307,16 +307,12 @@ fn add_marble_runtime(rd: &mut Ramdisk) -> Result<()> {
     let usb_default = "    setprop sys.usb.configfs 0\n";
     anyhow::ensure!(init.matches(usb_default).count() == 1, "unexpected stock USB setup");
     let mut init = init.replacen(usb_default, "    setprop sys.usb.configfs 1\n    setprop sys.usb.controller a600000.dwc3\n", 1);
-    // The daemon's linker and FunctionFS errors should remain visible in
-    // the kernel ring even when the Android log service is unavailable.
     let fastboot = "    seclabel u:r:fastbootd:s0\n";
     ensure!(init.matches(fastboot).count() == 1, "unexpected stock Fastbootd service");
     init = init.replacen(fastboot, &format!("{fastboot}    stdio_to_kmsg\n"), 1);
     init.push_str(include_str!("marble-runtime.rc"));
     rd.replace(INIT, init.into_bytes())?;
 
-    // Init domain transitions can ignore LD_LIBRARY_PATH. Describe the
-    // installed service binaries' directories to bionic explicitly.
     const LINKER_CONFIG: &str = "system/etc/ld.config.txt";
     let entry = rd.find(LINKER_CONFIG).context("stock Recovery has no linker configuration")?;
     let defaults = std::str::from_utf8(&entry.data).context("read stock Recovery linker configuration")?;
@@ -334,7 +330,6 @@ fn add_marble_runtime(rd: &mut Ramdisk) -> Result<()> {
 fn take_stock_recovery(stock: &skyward_config::Stock, out: &Path) -> Result<()> {
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
-    // Taken out beside where it goes, so it is moved there whole.
     let work = tempfile::Builder::new().prefix(".stock").tempdir_in(parent).with_context(|| format!("make a folder in {}", parent.display()))?;
     let package = stock.package.as_deref().with_context(|| "the configuration names no package for its stock build, so its recovery partition cannot be taken out of it")?;
     let payload = unpayload::Payload::open_url(package).with_context(|| format!("open {package}"))?;
@@ -357,8 +352,6 @@ fn take_stock_recovery(stock: &skyward_config::Stock, out: &Path) -> Result<()> 
     Ok(())
 }
 
-/// The size of the partition `stock` fills: all of it, as the phone and a
-/// full update package hold it, which its AVB footer ends.
 fn partition_size(stock: &Path) -> Result<usize> {
     let mut file = File::open(stock).with_context(|| format!("open {}", stock.display()))?;
     let size = file.metadata().with_context(|| format!("stat {}", stock.display()))?.len();
@@ -375,25 +368,11 @@ fn partition_size(stock: &Path) -> Result<usize> {
     Ok(usize::try_from(size)?)
 }
 
-/// What a recovery image says about the build it is: the version and patch
-/// levels of its own ramdisk's system and vendor partition, which are older
-/// than those installed beside it whenever the phone has taken an update.
-/// The phone's secure services read these to tell the secure world which
-/// build is running, and keys the installed system made are refused when
-/// they say the wrong one, so they are left out here for the recovery to
-/// fill in from the installed system once it has that mounted.
 const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
-
-/// The scheduling profiles a recovery's programs look up by name. A
-/// recovery's cgroup setup mounts no controllers, so of all a system's
-/// profiles do, only the timer slack applies here.
 const TASK_PROFILES: &[u8] = include_bytes!("task_profiles.json");
-
-/// The init rules that give the USB port file transfer, beside adb or
-/// alone, which a stock recovery does not offer.
 const MTP_RC: &[u8] = include_bytes!("mtp.rc");
+const QCOM_RC: &[u8] = include_bytes!("../../../profiles/init.recovery.qcom.rc");
 
-/// A property file without the lines that set any of `names`.
 fn without(props: &[u8], names: &[&str]) -> Vec<u8> {
     let mut out = Vec::with_capacity(props.len());
     for line in props.split_inclusive(|b| *b == b'\n') {
@@ -405,7 +384,6 @@ fn without(props: &[u8], names: &[&str]) -> Vec<u8> {
     out
 }
 
-/// Write `bytes`, the image `img` makes, to `out`.
 fn write(out: &Path, img: &BootImage, bytes: &[u8]) -> Result<()> {
     std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
     println!(
@@ -463,8 +441,6 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
             profiles[key].as_array().expect("a list").iter().map(|p| p["Name"].as_str().expect("a name").to_string()).collect()
         };
         let (plain, aggregate) = (names("Profiles"), names("AggregateProfiles"));
-        // What libprocessgroup asks for when a program sets its scheduling
-        // policy, and what the recovery's own init scripts give logd.
         let asked = [
             "SCHED_SP_DEFAULT",
             "SCHED_SP_BACKGROUND",
@@ -505,6 +481,24 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
         assert!(partition_size(&path).is_err(), "an image cut short of its partition's end");
         std::fs::write(&path, b"AVBf").unwrap();
         assert!(partition_size(&path).is_err(), "too short to end in a footer");
+    }
+
+    #[test]
+    fn qcom_recovery_rc_sets_performance_governors_ufs_pm_and_block_queues() {
+        let rc = std::str::from_utf8(QCOM_RC).expect("qcom rc is utf-8");
+        for expected in [
+            "policy0/scaling_governor performance",
+            "policy4/scaling_governor performance",
+            "policy7/scaling_governor performance",
+            "1d84000.ufshc/governor performance",
+            "1d84000.ufshc/power/control on",
+            "/sys/block/sda/queue/read_ahead_kb 2048",
+            "/sys/block/sdf/queue/nr_requests 256",
+            "/sys/block/dm-0/queue/read_ahead_kb 2048",
+            "/sys/block/dm-0/queue/nr_requests 256",
+        ] {
+            assert!(rc.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]

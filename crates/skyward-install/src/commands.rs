@@ -21,7 +21,7 @@ mod zstandard;
 
 /// How much is read and written at a time: a whole partition image may go
 /// through a command.
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = skyward_block::IO_BUF_LEN;
 
 /// What a command reads and writes besides the files it names.
 struct Io<'a> {
@@ -66,7 +66,7 @@ enum Failed {
 
 /// Copy what is left of `from` to `to`, giving how much there was.
 fn copy(from: &mut dyn Read, to: &mut dyn Write) -> Result<u64, Failed> {
-    let mut chunk = vec![0; CHUNK];
+    let mut chunk = skyward_block::AlignedBuf::new(CHUNK);
     let mut copied = 0;
     loop {
         let read = match from.read(&mut chunk) {

@@ -16,6 +16,73 @@ pub mod usb;
 
 pub const BY_NAME: &str = "/dev/block/by-name";
 
+/// Page alignment and standard 4 MiB chunk size for high-throughput block I/O.
+pub const IO_ALIGN: usize = 4096;
+pub const IO_BUF_LEN: usize = 4 << 20;
+
+/// A heap buffer aligned to [`IO_ALIGN`] (4096-byte page boundary) so block
+/// and UFS scatter-gather transfers avoid unaligned bounce copies.
+pub struct AlignedBuf {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+unsafe impl Send for AlignedBuf {}
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    pub fn new(len: usize) -> Self {
+        let alloc_len = len.max(1);
+        let layout = std::alloc::Layout::from_size_align(alloc_len, IO_ALIGN)
+            .expect("valid page-aligned buffer layout");
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        Self { ptr, len, layout }
+    }
+}
+
+impl Default for AlignedBuf {
+    fn default() -> Self {
+        Self::new(IO_BUF_LEN)
+    }
+}
+
+impl std::ops::Deref for AlignedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Apply recovery block-queue tuning (`read_ahead_kb = 2048`, `nr_requests = 256`)
+/// to `<sys_block>/<dev_name>/queue` on a best-effort basis.
+pub fn tune_queue_in(sys_block: &Path, dev_name: &str) {
+    let queue = sys_block.join(dev_name).join("queue");
+    let _ = fs::write(queue.join("read_ahead_kb"), "2048");
+    let _ = fs::write(queue.join("nr_requests"), "256");
+}
+
 /// A bootloader parameter such as `androidboot.slot_suffix`, from bootconfig
 /// or, on kernels without it, the command line. Root tools can rewrite the
 /// matching `ro.boot.*` properties; these files come from the kernel.
@@ -186,6 +253,28 @@ pub fn drop_cache(_: &fs::File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_buf_is_4k_page_aligned_and_4mb_by_default() {
+        let mut buf = AlignedBuf::default();
+        assert_eq!(buf.len(), 4 << 20);
+        assert_eq!((buf.as_ptr() as usize) % IO_ALIGN, 0);
+        buf[0] = 0x5a;
+        buf[(4 << 20) - 1] = 0xa5;
+        assert_eq!(buf[0], 0x5a);
+        assert_eq!(buf[(4 << 20) - 1], 0xa5);
+    }
+
+    #[test]
+    fn tune_queue_writes_read_ahead_and_nr_requests() {
+        let dir = std::env::temp_dir().join(format!("skyward-block-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dm-7/queue")).unwrap();
+        tune_queue_in(&dir, "dm-7");
+        assert_eq!(fs::read_to_string(dir.join("dm-7/queue/read_ahead_kb")).unwrap(), "2048");
+        assert_eq!(fs::read_to_string(dir.join("dm-7/queue/nr_requests")).unwrap(), "256");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_slot_from_cmdline() {

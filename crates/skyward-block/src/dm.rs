@@ -262,7 +262,10 @@ mod sys {
         let (_, minor) = activate(name, targets, readonly)?;
         let node = PathBuf::from(format!("/dev/block/dm-{minor}"));
         match wait_for(&node) {
-            Ok(()) => Ok(node),
+            Ok(()) => {
+                crate::tune_queue_in(Path::new("/sys/block"), &format!("dm-{minor}"));
+                Ok(node)
+            }
             Err(e) => match remove(name) {
                 Ok(()) => Err(e),
                 Err(r) => Err(e.context(format!("removing {name} afterwards failed too: {r:#}"))),

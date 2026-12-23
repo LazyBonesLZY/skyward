@@ -6,11 +6,13 @@
 use crate::{prop, set_prop, wait_prop};
 use anyhow::{ensure, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 static ADB: AtomicBool = AtomicBool::new(true);
 static MTP: AtomicBool = AtomicBool::new(false);
+static USB_LOCK: Mutex<()> = Mutex::new(());
 
 /// What the port offers while nothing else has it.
 pub fn resting() -> &'static str {
@@ -43,9 +45,7 @@ pub fn set_mtp(on: bool) {
     MTP.store(on, Ordering::Relaxed);
 }
 
-/// Ask init for `config` and wait until it is in place. Going to "none"
-/// also waits for adbd to be gone, so its function is free.
-pub fn set(config: &str, timeout: Duration) -> Result<()> {
+fn set_locked(config: &str, timeout: Duration) -> Result<()> {
     set_prop("sys.usb.config", config)?;
     wait_prop("sys.usb.state", config, timeout)?;
     if config == "none" {
@@ -58,6 +58,13 @@ pub fn set(config: &str, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Ask init for `config` and wait until it is in place. Going to "none"
+/// also waits for adbd to be gone, so its function is free.
+pub fn set(config: &str, timeout: Duration) -> Result<()> {
+    let _guard = USB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_locked(config, timeout)
+}
+
 /// Hand the port to `config` through "none", which stops the programs
 /// serving it and takes every function off; init then sets the port up
 /// once the programs behind the new configuration are ready. A port that
@@ -66,14 +73,15 @@ pub fn set(config: &str, timeout: Duration) -> Result<()> {
 /// last line writes whatever is asked for then as the port's state, before
 /// the port is set up.
 pub fn switch(config: &str, timeout: Duration) -> Result<()> {
+    let _guard = USB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let holds_nothing = [prop("sys.usb.config"), prop("sys.usb.state")].iter().all(|held| held.as_deref() == Some("none"));
     if !holds_nothing {
-        set("none", timeout)?;
+        set_locked("none", timeout)?;
     }
     if config == "none" {
         return Ok(());
     }
-    set(config, timeout)
+    set_locked(config, timeout)
 }
 
 #[cfg(test)]
