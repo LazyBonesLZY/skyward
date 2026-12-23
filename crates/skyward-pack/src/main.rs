@@ -44,6 +44,7 @@ enum Cmd {
     /// Package a 100 MiB 6.6-only Marble recovery partition image from a
     /// kernel-less Marble recovery base and signed 6.6 modules compiled from
     /// LazyBonesLZY/Marble-6.6-Porting.
+    #[command(name = "marble-66", visible_alias = "marble66")]
     Marble66 {
         /// Kernel-less Marble recovery base image (r2, ota3, or stock Marble recovery).
         #[arg(long)]
@@ -618,6 +619,39 @@ fn list(image: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_parses_marble_66_subcommand_and_flags() {
+        let cli = Cli::try_parse_from([
+            "skyward-pack",
+            "marble-66",
+            "--base",
+            "base.img",
+            "--binary",
+            "skyward",
+            "--system-init",
+            "system-init",
+            "--tools",
+            "skyward-tools",
+            "--config",
+            "devices/marble.toml",
+            "--profiles",
+            "profiles",
+            "--modules-66",
+            "modules",
+            "--partition-size",
+            "104857600",
+            "--rollback-index",
+            "1",
+            "--out",
+            "out/recovery.img",
+        ])
+        .expect("marble-66 CLI flags parse");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Marble66 { partition_size: 104_857_600, rollback_index: Some(1), diag: false, .. }
+        ));
+    }
 
     #[test]
     fn the_lines_that_set_a_name_are_the_only_ones_left_out() {
