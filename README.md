@@ -4,7 +4,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Redmi Note 12 Turbo / POCO F5** · Maintained by **AMD178B** · Based on [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
+**Redmi Note 12 Turbo / POCO F5** · Maintained by **LazyBones** · Based on [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
 
 This port selects drivers for the running 5.10 or 6.6 kernel. **Source and tools are available. The dual-kernel build has passed offline checks and still needs device testing.** See the [Marble build guide and validation notes](docs/marble-recovery.md).
 
@@ -13,7 +13,7 @@ This port selects drivers for the running 5.10 or 6.6 kernel. **Source and tools
 | Area | Marble support |
 |---|---|
 | Drivers | Read the active slot’s `vendor_boot`, resolve dependencies from mounted module partitions and use bundled files for missing modules. Kernel signature and ABI checks stay enabled. |
-| Hardware and UI | Goodix touch, backlight, haptics, battery, USB and QCA6490 Wi-Fi paths. About shows REDMI Turbo 2 or POCO F5 by model code, reads memory and storage at runtime and leaves room below the last row. |
+| Hardware and UI | Goodix touch, backlight, haptics, battery, USB and QCA6490 Wi-Fi paths. About shows REDMI Note 12 Turbo or POCO F5 by model code, reads memory and storage at runtime and leaves room below the last row. |
 | Data and installation | Multi-user file-based encryption, mount parking during installs, dynamic partitions, A/B slots, fastbootd, MTP, sideload, rescue and optional Recovery reinstallation. |
 | Backup and dual boot | Enumerate available backup targets and protect modem and persist. Include static `system-init` and the partition mapper for devices without a separate `init_boot`. |
 

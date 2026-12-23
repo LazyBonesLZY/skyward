@@ -62,7 +62,7 @@ pub struct DeviceInfo {
 /// Marble hardware identifier may override the device profile.
 pub fn marble_identity<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<(&'static str, &'static str)> {
     ids.into_iter().find_map(|id| match id.trim() {
-        "23049RAD8C" => Some(("REDMI Turbo 2", "23049RAD8C")),
+        "23049RAD8C" | "REDMI Note 12 Turbo" | "Redmi Note 12 Turbo" => Some(("REDMI Note 12 Turbo", "23049RAD8C")),
         "23049PCD8G" => Some(("POCO F5", "23049PCD8G")),
         "23049PCD8I" => Some(("POCO F5", "23049PCD8I")),
         _ => None,
@@ -956,7 +956,7 @@ mod tests {
 
 #[test]
 fn marble_variant_priority() {
-    assert_eq!(marble_identity(["23049RAD8C", "23049PCD8I"]), Some(("REDMI Turbo 2", "23049RAD8C")));
+    assert_eq!(marble_identity(["23049RAD8C", "23049PCD8I"]), Some(("REDMI Note 12 Turbo", "23049RAD8C")));
     for id in ["23049PCD8G", "23049PCD8I"] {
         assert_eq!(marble_identity(["other", id]), Some(("POCO F5", id)));
     }

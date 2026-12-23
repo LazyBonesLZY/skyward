@@ -4,7 +4,7 @@
 codename = "marble"
 brand = "Redmi"
 model = "23049RAD8C"
-maintainer = "AMD178B"
+maintainer = "LazyBones"
 ab = true
 soc = { hans = "第二代骁龙® 7+ 移动平台", hant = "第二代驍龍® 7+ 行動平台", en = "Snapdragon 7+ Gen 2" }
 os_version_prop = "ro.mi.os.version.incremental"
@@ -14,6 +14,7 @@ width = 1080
 height = 2400
 density = 440
 diagonal = 6.67
+corner_radius = 96
 
 [modules]
 kernel_series = "5.10"

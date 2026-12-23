@@ -4,7 +4,7 @@
 
 [English](README.md) | 简体中文
 
-**Redmi Note 12 Turbo / POCO F5** · 设备维护者 **AMD178B** · 基于 [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
+**Redmi Note 12 Turbo / POCO F5** · 设备维护者 **LazyBones** · 基于 [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
 
 这份 Recovery 按手机实际启动的 5.10 或 6.6 内核选择驱动。**当前交付源码和构建工具，已完成离线验证，双内核版本仍待真机验收。** [构建步骤、驱动来源和验证记录](docs/marble-recovery.md)
 
@@ -13,7 +13,7 @@
 | 功能 | Marble 适配 |
 |---|---|
 | 驱动加载 | 从当前槽位的 `vendor_boot` 提取驱动，按依赖从已挂载的模块分区补齐，缺件时才查静态目录。保留内核签名与 ABI 检查。 |
-| 屏幕和外设 | 接入 Goodix 触控、屏幕背光、振动、电池、USB 和 QCA6490 无线网络。关于本机按认证型号显示 REDMI Turbo 2 或 POCO F5，动态读取容量，修正底部裁切。 |
+| 屏幕和外设 | 接入 Goodix 触控、屏幕背光、振动、电池、USB 和 QCA6490 无线网络。关于本机按认证型号显示 REDMI Note 12 Turbo 或 POCO F5，动态读取容量，修正底部裁切。 |
 | 数据与安装 | 多用户文件级加密解锁、安装时暂存挂载、动态分区、A/B 槽位、fastbootd、MTP、sideload、rescue 和可选重刷 Recovery。 |
 | 备份与双系统 | 按现有分区列出备份项，保护 modem 和 persist。适配没有独立 `init_boot` 的启动布局，集成静态 `system-init` 和分区映射器。 |
 

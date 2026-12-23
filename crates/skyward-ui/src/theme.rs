@@ -256,10 +256,13 @@ fn metrics(w: u32, h: u32, px_per_dp: f32) -> Metrics {
         knob: dp(19.3),
         slider_h: dp(27.5),
         slider_knob: dp(18.7),
-        status_x: dp(37.0),
-        status_right: dp(40.0),
-        status_bolt_right: dp(36.0),
-        status_cy: dp(25.7),
+        // Marble (1080x2400 centered punch-hole cutout + 96px rounded corners,
+        // matching marble TWRP status bar): symmetric 96px left/right padding
+        // and 62px vertical center aligned with the punch-hole center.
+        status_x: if (w, h) == (1080, 2400) { 94.5 } else { dp(37.0) },
+        status_right: if (w, h) == (1080, 2400) { 96.0 } else { dp(40.0) },
+        status_bolt_right: if (w, h) == (1080, 2400) { 91.0 } else { dp(36.0) },
+        status_cy: if (w, h) == (1080, 2400) { 62.0 } else { dp(25.7) },
         status_px: dp(14.1),
     }
 }
@@ -414,5 +417,44 @@ mod tests {
         // Sidebar itself is 384 dp <= 600 dp, so it uses normal 12 dp phone card margins.
         let side = Theme::light(864, 1980, 2.25).m;
         assert!((side.margin - side.dp(12.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn marble_1080x2400_status_bar_aligns_symmetric_padding_and_vertical_center() {
+        use crate::canvas::Canvas;
+        use crate::widgets::{status_bar, Bar, Bolt};
+        let t = Theme::dark(1080, 2400, 2.75);
+        let f = crate::font::bundled();
+        let box_of = |c: &Canvas, x0: u32, x1: u32| {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for y in 20..104 {
+                for x in x0..x1 {
+                    let p = &c.data[((y * 1080 + x) * 4) as usize..][..3];
+                    if p[0] > 32 || p[1] > 32 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x + 1);
+                        max_y = max_y.max(y + 1);
+                    }
+                }
+            }
+            (min_x as f32, min_y as f32, max_x as f32, max_y as f32)
+        };
+        for charging in [None, Some(Bolt::Charging)] {
+            let mut c = Canvas::filled(1080, 124, Rgba::rgb(0, 0, 0));
+            let bar = Bar { clock: "12:34", battery: Some((85, charging)), wlan: None, data: Some(false), slot: Some("A"), temp: None };
+            status_bar(&mut c, &t, &f, &bar, t.pal.status);
+            let left_clock = box_of(&c, 40, 260);
+            let right_cluster = box_of(&c, 720, 1040);
+            let left_pad = left_clock.0;
+            let right_pad = 1080.0 - right_cluster.2;
+            assert!((left_pad - 96.0).abs() <= 1.5, "left padding at 96px: {left_pad}");
+            assert!((right_pad - 96.0).abs() <= 2.5, "right padding at 96px (charging={charging:?}): {right_pad}");
+            assert!((left_pad - right_pad).abs() <= 2.5, "symmetric left/right padding: {left_pad} vs {right_pad}");
+            let clock_cy = (left_clock.1 + left_clock.3) / 2.0;
+            let right_cy = (right_cluster.1 + right_cluster.3) / 2.0;
+            assert!((clock_cy - 62.0).abs() <= 1.5, "clock vertically centered on 62px punch-hole: {clock_cy}");
+            assert!((right_cy - 62.0).abs() <= 1.5, "icons vertically centered on 62px punch-hole: {right_cy}");
+        }
     }
 }

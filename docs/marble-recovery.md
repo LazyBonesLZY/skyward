@@ -2,7 +2,7 @@
 
 [简体中文首页](../README.zh-CN.md) · [English overview](../README.md) · [Upstream v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
 
-**Maintainer · AMD178B**
+**Maintainer · LazyBones**
 
 Device family · Redmi Note 12 Turbo / POCO F5 (`marble`, SM7475)
 
@@ -12,7 +12,7 @@ The same kernel-less Recovery uses the active slot's kernel. The commands below 
 
 | 认证型号 | 关于本机标题 |
 |---|---|
-| 23049RAD8C | REDMI Turbo 2 |
+| 23049RAD8C | REDMI Note 12 Turbo |
 | 23049PCD8G / 23049PCD8I | POCO F5 |
 
 处理器显示为第二代骁龙® 7+ 移动平台（Snapdragon 7+ Gen 2）。屏幕为 6.67 英寸、2400 × 1080。内存和存储容量按运行时信息计算。参数卡片底部预留 48 dp，方便滚动查看分辨率标签。
