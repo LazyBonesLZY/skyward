@@ -54,7 +54,7 @@ const RECOVERY_PROGRAMS: [&str; 2] = ["system/bin/recovery", "sbin/recovery"];
 const FOOTER_MAGIC: &[u8] = b"AVBf";
 const FOOTER_LEN: u64 = 64;
 
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = skyward_block::IO_BUF_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
@@ -626,7 +626,7 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
     }
     let total = runs.iter().map(|run| run.len).sum::<u64>() * outs.len() as u64 * 2;
 
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = skyward_block::AlignedBuf::new(CHUNK);
     let mut written = Sha256::new();
     let mut done = 0;
     for run in &runs {

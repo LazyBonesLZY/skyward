@@ -33,7 +33,7 @@ const EOCD: usize = 22;
 const EOCD_MAGIC: &[u8; 4] = b"PK\x05\x06";
 
 /// How much of a package is read at a time.
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = skyward_block::IO_BUF_LEN;
 
 const SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const RSA_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
@@ -165,7 +165,7 @@ pub fn verify<R: Read + Seek>(mut file: R, size: u64, keys: &[Key], mut read: im
     let wanted = |hash: Hash| keys.iter().any(|k| k.hash == hash);
     let (mut sha1, mut sha256) = (wanted(Hash::Sha1).then(Sha1::new), wanted(Hash::Sha256).then(Sha256::new));
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
-    let mut chunk = vec![0u8; CHUNK];
+    let mut chunk = skyward_block::AlignedBuf::new(CHUNK);
     let mut done = 0;
     while done < signed {
         let n = CHUNK.min((signed - done) as usize);

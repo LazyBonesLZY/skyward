@@ -9,6 +9,7 @@ pub mod blockmap;
 pub mod commands;
 pub mod fuse;
 pub mod image;
+pub mod ksu;
 pub mod keep;
 #[cfg(any(target_os = "android", test))]
 mod logs;

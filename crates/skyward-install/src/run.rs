@@ -532,7 +532,7 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
     }
     let program = Path::new("/").join(skyward_config::ramdisk::SYSTEM_INIT);
     let program = fs::read(&program).with_context(|| format!("read {}", program.display()))?;
-    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?)).context("read the package")?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(skyward_block::IO_BUF_LEN, File::open(fuse::PACKAGE).context("open the package")?)).context("read the package")?;
     let mut told: Option<Instant> = None;
     skyward_systems::install::install(&mut zip, contents, size, &program, slot, &mut |step| {
         let stage = match step {
@@ -866,7 +866,7 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     if matches!(image.kind, ImageKind::Boot { .. }) {
-        let mut package = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?);
+        let mut package = BufReader::with_capacity(skyward_block::IO_BUF_LEN, File::open(fuse::PACKAGE).context("open the package")?);
         let own = own_codename()?;
         if let Some(named) = crate::upgrade::made_for(&mut image::Expanded::new(&mut package, &image.layout))?
             && named != own
@@ -894,7 +894,7 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     let layout = &image.layout;
-    let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?);
+    let mut file = BufReader::with_capacity(skyward_block::IO_BUF_LEN, File::open(fuse::PACKAGE).context("open the package")?);
     let needs = image::needs(&mut image::Expanded::new(&mut file, layout), image.kind, layout)?;
     let partitions = image::candidates(offered, needs, dir, |device| skyward_block::size_bytes(device), &rooms)?;
     ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: partitions.clone() });
@@ -906,7 +906,7 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     let target = &partitions.iter().find(|c| c.target.name == partition).with_context(|| format!("{partition} is not among {partitions:?}"))?.target;
     match target.place {
         Place::Slotted => {
-            ensure!(!slots.is_empty(), "no slot chosen for {partition}");
+            ensure!(slots.is_empty() == false, "no slot chosen for {partition}");
             if [skyward_systems::store::BOOT, skyward_systems::store::INIT_BOOT].contains(&partition.as_str()) {
                 installed_boot_set()?;
             }

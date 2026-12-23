@@ -126,6 +126,146 @@ pub fn mount(name: &str) -> Result<PathBuf> {
     Ok(at)
 }
 
+
+/// A backupable partition dynamically discovered from the device `fstab`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupablePartition {
+    pub name: String,
+    pub mount_point: String,
+    pub filesystem: String,
+    pub device: String,
+    pub logical: bool,
+    pub is_userdata: bool,
+    pub size: u64,
+}
+
+/// Every entry of the phone's own filesystem table.
+pub fn all_entries() -> Result<Vec<Entry>> {
+    table()
+}
+
+/// Resolve backupable partitions from parsed `fstab` `entries`, resolving
+/// block devices under `by_name` and optional A/B `slot_suffix` (e.g. `"_a"`).
+pub fn backupable_partitions_from(
+    entries: &[Entry],
+    by_name: &Path,
+    slot_suffix: Option<&str>,
+) -> Vec<BackupablePartition> {
+    const SKIP_FS: &[&str] = &[
+        "swap", "ramdisk", "tmpfs", "proc", "sysfs", "devpts", "selinuxfs",
+        "pstore", "bpf", "cgroup", "cgroup2", "configfs", "debugfs",
+        "tracefs", "functionfs", "overlay", "none",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        let fs_lower = entry.filesystem.to_ascii_lowercase();
+        if SKIP_FS.contains(&fs_lower.as_str()) {
+            continue;
+        }
+        if matches!(entry.mount_point.as_str(), "none" | "swap") {
+            continue;
+        }
+        if entry.device.starts_with("/devices/")
+            || entry.extras.iter().any(|e| e.starts_with("voldmanaged="))
+        {
+            continue;
+        }
+        let logical = entry.extras.iter().any(|e| e == "logical");
+        let slotselect = entry.extras.iter().any(|e| e == "slotselect");
+        let raw_base = Path::new(&entry.device)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.device.clone());
+        if raw_base.is_empty() {
+            continue;
+        }
+        let base_name = if let Some(suf) = slot_suffix {
+            raw_base.strip_suffix(suf).unwrap_or(&raw_base).to_string()
+        } else {
+            raw_base.clone()
+        };
+        if !seen.insert(base_name.clone()) {
+            continue;
+        }
+        let actual_name = match (slotselect, slot_suffix) {
+            (true, Some(suf)) if !raw_base.ends_with(suf) => format!("{base_name}{suf}"),
+            _ => raw_base,
+        };
+        let candidate_direct = if slotselect {
+            slot_suffix
+                .map(|suf| format!("{}{suf}", entry.device))
+                .unwrap_or_else(|| entry.device.clone())
+        } else {
+            entry.device.clone()
+        };
+        let by_name_path = by_name.join(&actual_name);
+        let resolved = if Path::new(&candidate_direct).exists() {
+            candidate_direct
+        } else if by_name_path.exists() {
+            by_name_path.to_string_lossy().into_owned()
+        } else {
+            candidate_direct
+        };
+        let size = if !logical && Path::new(&resolved).exists() {
+            crate::size_bytes(Path::new(&resolved)).unwrap_or(0)
+        } else {
+            0
+        };
+        let is_userdata = entry.mount_point == "/data" || base_name == "userdata";
+        out.push(BackupablePartition {
+            name: base_name,
+            mount_point: entry.mount_point.clone(),
+            filesystem: entry.filesystem.clone(),
+            device: resolved,
+            logical,
+            is_userdata,
+            size,
+        });
+    }
+    // Also include boot-chain / calibration raw partitions present in `by_name`
+    // that recovery.fstab may omit when only filesystem mounts are listed.
+    for extra_base in [
+        "boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system",
+        "vbmeta_vendor", "recovery", "persist", "metadata", "cust",
+        "modemst1", "modemst2", "fsg", "fsc",
+    ] {
+        if seen.contains(extra_base) {
+            continue;
+        }
+        let candidates = match slot_suffix {
+            Some(suf) => vec![format!("{extra_base}{suf}"), extra_base.to_string()],
+            None => vec![extra_base.to_string()],
+        };
+        for cand in candidates {
+            let p = by_name.join(&cand);
+            if p.exists() {
+                seen.insert(extra_base.to_string());
+                let size = crate::size_bytes(&p).unwrap_or(0);
+                out.push(BackupablePartition {
+                    name: extra_base.to_string(),
+                    mount_point: format!("/{extra_base}"),
+                    filesystem: "emmc".into(),
+                    device: p.to_string_lossy().into_owned(),
+                    logical: false,
+                    is_userdata: false,
+                    size,
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Dynamically read all backupable partitions from the phone's `fstab` and
+/// `/dev/block/by-name`.
+pub fn backupable_partitions() -> Result<Vec<BackupablePartition>> {
+    let entries = table()?;
+    let suffix = crate::slot_suffix().ok().flatten();
+    Ok(backupable_partitions_from(&entries, Path::new(crate::BY_NAME), suffix.as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +332,26 @@ mod tests {
     fn comments_and_short_lines_are_passed_over() {
         assert!(entries("# nothing\n\n/dev/x /y f2fs rw\n").is_empty());
         assert_eq!(entries(TABLE).len(), 3);
+    }
+
+    #[test]
+    fn dynamic_backupable_partitions_deduplicate_and_filter_pseudo_entries() {
+        let sample = "system /system erofs ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+system /system ext4 ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+vendor /vendor erofs ro wait,slotselect,avb,logical,first_stage_mount
+/dev/block/bootdevice/by-name/metadata /metadata ext4 noatime,nosuid,nodev wait,check,formattable
+/dev/block/bootdevice/by-name/persist /mnt/vendor/persist ext4 noatime,nosuid,nodev wait
+/dev/block/bootdevice/by-name/modem /vendor/firmware_mnt vfat ro wait,slotselect
+/dev/block/bootdevice/by-name/userdata /data f2fs noatime,discard latemount,wait,fileencryption=aes-256-xts:aes-256-cts:v2
+/devices/platform/soc/8804000.sdhci/mmc_host* auto auto defaults voldmanaged=sdcard1:auto
+/dev/block/zram0 none swap defaults zramsize=50%
+";
+        let parsed = entries(sample);
+        let parts = backupable_partitions_from(&parsed, Path::new("/nonexistent-by-name"), Some("_a"));
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["system", "vendor", "metadata", "persist", "modem", "userdata"]);
+        assert!(parts[0].logical && parts[0].filesystem == "erofs");
+        assert!(parts[4].device.ends_with("modem_a"));
+        assert!(parts[5].is_userdata);
     }
 }
