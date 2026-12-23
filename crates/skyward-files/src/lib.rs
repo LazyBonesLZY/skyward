@@ -12,8 +12,75 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How much of a file is copied between two reports of how far it is.
-const CHUNK: usize = 1 << 20;
+/// How much of a file is copied between two reports of how far it is (4 MiB, 4 KiB page-aligned).
+pub const CHUNK: usize = 4 << 20;
+pub const IO_ALIGN: usize = 4096;
+
+/// A heap buffer aligned to [`IO_ALIGN`] (4096-byte page boundary) for file and archive I/O.
+pub struct AlignedBuf {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+unsafe impl Send for AlignedBuf {}
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    pub fn new(len: usize) -> Self {
+        let alloc_len = len.max(1);
+        let layout = std::alloc::Layout::from_size_align(alloc_len, IO_ALIGN)
+            .expect("valid page-aligned buffer layout");
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        Self { ptr, len, layout }
+    }
+}
+
+impl Default for AlignedBuf {
+    fn default() -> Self {
+        Self::new(CHUNK)
+    }
+}
+
+impl std::ops::Deref for AlignedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Flush the filesystem containing `path` once at the end of a multi-file copy
+/// or archive unpack, avoiding per-file / per-chunk `fsync` stalls on UFS.
+pub fn sync_fs(path: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let rc = unsafe { libc::syncfs(dir.as_raw_fd()) };
+    if rc != 0 {
+        dir.sync_all().with_context(|| format!("sync {}", path.display()))?;
+    }
+    Ok(())
+}
 
 /// What to do when an entry of the same name is already where one goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,10 +415,16 @@ pub fn copy(
     let mut p = Progress { total_bytes, total_entries, ..Progress::default() };
     progress(p);
     let give = give(into, ownership)?;
+    let mut buf = AlignedBuf::new(CHUNK);
+    let any = !plan.is_empty();
+    let mut run = CopyRun { give: &give, buf: &mut buf, copied_across: false, cancel, p: &mut p, progress };
     for (from, to) in plan {
-        copy_to(&from, &to, clash == Clash::Merge, &give, cancel, &mut p, progress)?;
-        p.finished += 1;
-        progress(p);
+        copy_to(&from, &to, clash == Clash::Merge, &mut run)?;
+        run.p.finished += 1;
+        (run.progress)(*run.p);
+    }
+    if any {
+        sync_fs(into)?;
     }
     Ok(())
 }
@@ -424,22 +497,29 @@ fn crosses(e: &anyhow::Error) -> bool {
 /// that folder stays and each entry of the new one goes into it in turn,
 /// the same way. Any other entry is made whole beside the old one and then
 /// takes its place, so that a copy cut short leaves the old one as it was.
-fn copy_to(from: &Path, to: &Path, merge: bool, give: &Give, cancel: &AtomicBool, p: &mut Progress, progress: &mut dyn FnMut(Progress)) -> Result<()> {
-    let Some(there) = looked_at(to)? else { return copy_entry(from, to, give, cancel, p, progress) };
+struct CopyRun<'a> {
+    give: &'a Give,
+    buf: &'a mut AlignedBuf,
+    copied_across: bool,
+    cancel: &'a AtomicBool,
+    p: &'a mut Progress,
+    progress: &'a mut dyn FnMut(Progress),
+}
+
+fn copy_to(from: &Path, to: &Path, merge: bool, run: &mut CopyRun<'_>) -> Result<()> {
+    let Some(there) = looked_at(to)? else { return copy_entry(from, to, run) };
     let meta = fs::symlink_metadata(from).with_context(|| format!("look at {}", from.display()))?;
     if merge && meta.is_dir() && there.is_dir() {
-        going(cancel)?;
+        going(run.cancel)?;
         for entry in held(from)? {
-            copy_to(&entry, &to.join(name(&entry)?), merge, give, cancel, p, progress)?;
+            copy_to(&entry, &to.join(name(&entry)?), merge, run)?;
         }
-        p.entries += 1;
-        progress(*p);
+        run.p.entries += 1;
+        (run.progress)(*run.p);
         return Ok(());
     }
     let temp = aside(to)?;
-    if let Err(e) = copy_entry(from, &temp, give, cancel, p, progress) {
-        // A file cut short is gone already; a folder is there with what
-        // was copied into it.
+    if let Err(e) = copy_entry(from, &temp, run) {
         if exists(&temp)? {
             clear(&temp).with_context(|| format!("take away the part of {} written", to.display()))?;
         }
@@ -448,21 +528,17 @@ fn copy_to(from: &Path, to: &Path, merge: bool, give: &Give, cancel: &AtomicBool
     put_in_place(&temp, to)
 }
 
-/// Move the entry at `from` to `to`, as [`copy_to`] copies it: into a
-/// folder there with `merge`, in place of what is there otherwise. Within
-/// one filesystem it is moved at once, keeping all it has; to another, it
-/// is copied and then deleted.
-fn move_to(from: &Path, to: &Path, merge: bool, give: &Give, cancel: &AtomicBool, p: &mut Progress, progress: &mut dyn FnMut(Progress)) -> Result<()> {
-    going(cancel)?;
+fn move_to(from: &Path, to: &Path, merge: bool, run: &mut CopyRun<'_>) -> Result<()> {
+    going(run.cancel)?;
     let meta = fs::symlink_metadata(from).with_context(|| format!("look at {}", from.display()))?;
     let there = looked_at(to)?;
     if merge && meta.is_dir() && there.as_ref().is_some_and(fs::Metadata::is_dir) {
         for entry in held(from)? {
-            move_to(&entry, &to.join(name(&entry)?), merge, give, cancel, p, progress)?;
+            move_to(&entry, &to.join(name(&entry)?), merge, run)?;
         }
         fs::remove_dir(from).with_context(|| format!("delete {}", from.display()))?;
-        p.entries += 1;
-        progress(*p);
+        run.p.entries += 1;
+        (run.progress)(*run.p);
         return Ok(());
     }
     let (bytes, entries) = measure(&[from.to_path_buf()], true)?;
@@ -472,22 +548,20 @@ fn move_to(from: &Path, to: &Path, merge: bool, give: &Give, cancel: &AtomicBool
     };
     match moved {
         Ok(()) => {
-            p.bytes += bytes;
-            p.entries += entries;
-            progress(*p);
+            run.p.bytes += bytes;
+            run.p.entries += entries;
+            (run.progress)(*run.p);
             Ok(())
         }
         Err(e) if crosses(&e) => {
-            copy_to(from, to, false, give, cancel, p, progress)?;
+            run.copied_across = true;
+            copy_to(from, to, false, run)?;
             clear(from)
         }
         Err(e) => Err(e),
     }
 }
 
-/// Move each of `sources` into the folder `into`. Within one filesystem an
-/// entry is moved at once, keeping all it has; to another, it is copied,
-/// each new entry given what `ownership` says, and then deleted.
 pub fn move_into(
     sources: &[PathBuf],
     into: &Path,
@@ -502,10 +576,15 @@ pub fn move_into(
     let mut p = Progress { total_bytes, total_entries, ..Progress::default() };
     progress(p);
     let give = give(into, ownership)?;
+    let mut buf = AlignedBuf::new(CHUNK);
+    let mut run = CopyRun { give: &give, buf: &mut buf, copied_across: false, cancel, p: &mut p, progress };
     for (from, to) in plan {
-        move_to(&from, &to, clash == Clash::Merge, &give, cancel, &mut p, progress)?;
-        p.finished += 1;
-        progress(p);
+        move_to(&from, &to, clash == Clash::Merge, &mut run)?;
+        run.p.finished += 1;
+        (run.progress)(*run.p);
+    }
+    if run.copied_across {
+        sync_fs(into)?;
     }
     Ok(())
 }
@@ -908,8 +987,8 @@ fn remove(path: &Path, cancel: &AtomicBool, p: &mut Progress, progress: &mut dyn
     Ok(())
 }
 
-fn copy_entry(from: &Path, to: &Path, give: &Give, cancel: &AtomicBool, p: &mut Progress, progress: &mut dyn FnMut(Progress)) -> Result<()> {
-    going(cancel)?;
+fn copy_entry(from: &Path, to: &Path, run: &mut CopyRun<'_>) -> Result<()> {
+    going(run.cancel)?;
     let meta = fs::symlink_metadata(from).with_context(|| format!("look at {}", from.display()))?;
     let kind = meta.file_type();
     if kind.is_symlink() {
@@ -918,24 +997,24 @@ fn copy_entry(from: &Path, to: &Path, give: &Give, cancel: &AtomicBool, p: &mut 
     } else if kind.is_dir() {
         fs::create_dir(to).with_context(|| format!("make {}", to.display()))?;
         for entry in held(from)? {
-            copy_entry(&entry, &to.join(name(&entry)?), give, cancel, p, progress)?;
+            copy_entry(&entry, &to.join(name(&entry)?), run)?;
         }
     } else if kind.is_file() {
-        copy_file(from, to, cancel, p, progress)?;
+        copy_file(from, to, run)?;
     } else if kind.is_block_device() || kind.is_char_device() || kind.is_fifo() {
         make_node(to, meta.mode(), meta.rdev())?;
     } else {
         bail!("{} is a socket, which only the program that made it can answer", from.display());
     }
-    keep(from, to, &meta, give)?;
-    p.entries += 1;
-    progress(*p);
+    keep(from, to, &meta, run.give)?;
+    run.p.entries += 1;
+    (run.progress)(*run.p);
     Ok(())
 }
 
 /// Copy a file's contents, telling how far each chunk takes the work. A
 /// file stopped halfway is not left behind.
-fn copy_file(from: &Path, to: &Path, cancel: &AtomicBool, p: &mut Progress, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+fn copy_file(from: &Path, to: &Path, run: &mut CopyRun<'_>) -> Result<()> {
     let mut source = File::open(from).with_context(|| format!("open {}", from.display()))?;
     let mut target = OpenOptions::new()
         .write(true)
@@ -943,17 +1022,16 @@ fn copy_file(from: &Path, to: &Path, cancel: &AtomicBool, p: &mut Progress, prog
         .mode(0o600)
         .open(to)
         .with_context(|| format!("make {}", to.display()))?;
-    let mut buf = vec![0u8; CHUNK];
     let copied = (|| -> Result<()> {
         loop {
-            going(cancel)?;
-            let n = source.read(&mut buf).with_context(|| format!("read {}", from.display()))?;
+            going(run.cancel)?;
+            let n = source.read(&mut run.buf[..]).with_context(|| format!("read {}", from.display()))?;
             if n == 0 {
-                return target.sync_all().with_context(|| format!("write {}", to.display()));
+                return target.flush().with_context(|| format!("write {}", to.display()));
             }
-            target.write_all(&buf[..n]).with_context(|| format!("write {}", to.display()))?;
-            p.bytes += n as u64;
-            progress(*p);
+            target.write_all(&run.buf[..n]).with_context(|| format!("write {}", to.display()))?;
+            run.p.bytes += n as u64;
+            (run.progress)(*run.p);
         }
     })();
     if copied.is_err() {

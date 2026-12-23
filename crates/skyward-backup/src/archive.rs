@@ -531,6 +531,7 @@ pub fn unpack(
     let mut folders: Vec<(PathBuf, (i64, u32))> = Vec::new();
     let mut unpacked = Unpacked::default();
     let mut done = 0u64;
+    let mut buf = skyward_files::AlignedBuf::new(skyward_files::CHUNK);
     for entry in archive.entries().context("read the archive")? {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
@@ -569,14 +570,13 @@ pub fn unpack(
                     // One a restore that stopped left behind goes first.
                     remove_any(&temp)?;
                     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).context("make it")?;
-                    let mut buf = vec![0u8; 1 << 20];
                     loop {
                         if cancel.load(Ordering::Relaxed) {
                             drop(file);
                             fs::remove_file(&temp).context("take away the part written")?;
                             return Err(Cancelled.into());
                         }
-                        let n = entry.read(&mut buf).context("read it from the archive")?;
+                        let n = entry.read(&mut buf[..]).context("read it from the archive")?;
                         if n == 0 {
                             break;
                         }
@@ -584,7 +584,7 @@ pub fn unpack(
                         done += n as u64;
                         progress(done);
                     }
-                    file.sync_all().context("write it")?;
+                    file.flush().context("write it")?;
                     drop(file);
                     give(&temp, &header, &records, false)?;
                     times(&temp, mtime)?;
@@ -643,6 +643,7 @@ pub fn unpack(
     for (rel, mtime) in folders.iter().rev() {
         times(&root.join(rel), *mtime)?;
     }
+    skyward_files::sync_fs(root)?;
     Ok(unpacked)
 }
 
