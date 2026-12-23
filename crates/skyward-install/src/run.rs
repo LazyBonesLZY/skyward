@@ -133,8 +133,6 @@ impl Installer {
 
     /// Write the image the installer holds to `partition` in `slots`.
     pub fn flash(&self, partition: String, slots: Vec<Slot>) {
-        // Only a finished installer stops listening, and then there is
-        // nothing left to write.
         let _ = self.commands.send(Command::Flash { partition, slots });
     }
 
@@ -159,8 +157,6 @@ impl Installer {
     pub fn cancel(&self) -> Result<()> {
         let _ = self.commands.send(Command::Cancel);
         if self.shared.cancel() {
-            // A read the computer never answers ends when the function goes
-            // away.
             skyward_sys::set_prop("sys.usb.config", "none")?;
         }
         Ok(())
@@ -206,7 +202,6 @@ fn run(ctx: &mut Context) -> Outcome {
     let accepted = conn.accept();
     ctx.shared.accepting(false);
     let (outcome, conn) = match accepted {
-        // Cancelled as the computer started sending.
         Ok(_) if ctx.shared.cancelled() => {
             finish(&mut conn, adb::DONE);
             (Outcome::Cancelled, conn)
@@ -219,7 +214,6 @@ fn run(ctx: &mut Context) -> Outcome {
     if let Err(e) = usb.close(conn.into_link()) {
         let _ = kmsg(&format!("install: USB not handed back to adb: {e:#}"));
     }
-    // Cancelling while the transfer starts cuts it off.
     if ctx.shared.cancelled() && matches!(outcome, Outcome::Failed(_)) {
         return Outcome::Cancelled;
     }
@@ -346,7 +340,6 @@ fn rescue(ctx: &mut Context) -> Outcome {
                     conn = back;
                     ctx.send(Event::Done(outcome.clone()));
                     last = outcome;
-                    // The screen may have left the page meanwhile.
                     if ctx.shared.cancelled() {
                         break Ok(());
                     }
@@ -365,14 +358,12 @@ fn rescue(ctx: &mut Context) -> Outcome {
                 conn.take(remote).and_then(|()| conn.answer(&adb::rescue_wiped(erased, size)))
             }
             Service::Reboot(target) => {
-                // Taken and closed at once, as the phone leaves.
                 if let Err(e) = conn.take(remote).and_then(|()| conn.end()) {
                     let _ = kmsg(&format!("rescue: the computer's reboot was not answered: {e}"));
                 }
                 ctx.send(Event::Reboot(target));
                 break Ok(());
             }
-            // What rescue does not serve is refused, as minadbd refuses it.
             _ => conn.send(&adb::Packet::new(adb::CLSE, 0, remote, [])),
         };
         if let Err(e) = served {
@@ -407,8 +398,6 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
             }
             outcome
         }
-        // A script that ended well read what it needed, whatever it tried
-        // to read past.
         (Done::Script { code: 0, wipe_cache }, served) => {
             if !matches!(served, Ok(None)) {
                 let _ = kmsg(&format!("install: the package stopped being readable while the script ran: {served:?}"));
@@ -474,9 +463,6 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
     }
     match package {
         Package::Update(update) => update_system(ctx, mount, &update),
-        // The system asks for packages that install themselves, as Android's
-        // own recovery takes nothing else; an image needs someone to say
-        // where it goes.
         Package::Image(image) if matches!(ctx.origin, Origin::Asked { .. }) => Ok(Done::Decided(Outcome::Refused(match image.kind {
             ImageKind::Other => Refusal::Unknown,
             _ => Refusal::Image,
@@ -515,7 +501,6 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
     if sizes.is_empty() {
         return refused(Refusal::NoRoom { least: contents.least(), room });
     }
-    // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
     }
@@ -614,7 +599,6 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     if let Some(reason) = pending_update() {
         return Ok(Done::Decided(Outcome::Refused(reason)));
     }
-    // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
     }
@@ -635,9 +619,6 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
     detach_once(ctx)?;
-    // update_engine mounts /metadata itself, as in the stock recovery, keeps
-    // the update's state there, and unmounts it when done. The recovery
-    // reads the state from it read-only again afterwards.
     let disk_logs = skyward_sys::pause_disk_logs();
     let metadata = Path::new(METADATA);
     let code = (|| {
@@ -744,9 +725,6 @@ enum Line {
 /// Run update_engine on the package, telling the screen how far it is,
 /// and give its exit code.
 fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
-    // How far the program is in writing the system is how much of the
-    // payload it has read, followed from before it starts so that none of
-    // its reads is missed.
     mount.follow(update.payload_offset, update.payload_size);
     let (status_read, status_write) = pipe()?;
     let status_fd = status_write.as_raw_fd();
@@ -756,7 +734,6 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    // The program keeps its end of the status pipe across exec.
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(status_fd, libc::F_SETFD, 0) == -1 {
@@ -803,7 +780,6 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
             Ok(Line::Log(Log::Overwriting)) => ctx.send(Event::Overwriting),
             Ok(Line::Log(Log::Hashing { index, partition })) => verifying = Some((index, partition)),
             Err(RecvTimeoutError::Timeout) => {}
-            // Both outputs closed: the program has ended.
             Err(RecvTimeoutError::Disconnected) => break,
         }
         let now = if finishing {
@@ -876,7 +852,6 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     }
     let dir = Path::new(skyward_block::BY_NAME);
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-    // A super that does not read lists no partition to write into.
     let rooms = skyward_vab::slot_rooms(slot).unwrap_or_else(|e| {
         let _ = kmsg(&format!("install: super lists no logical partitions: {e:#}"));
         Vec::new()
@@ -906,7 +881,7 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     let target = &partitions.iter().find(|c| c.target.name == partition).with_context(|| format!("{partition} is not among {partitions:?}"))?.target;
     match target.place {
         Place::Slotted => {
-            ensure!(slots.is_empty() == false, "no slot chosen for {partition}");
+            ensure!(!slots.is_empty(), "no slot chosen for {partition}");
             if [skyward_systems::store::BOOT, skyward_systems::store::INIT_BOOT].contains(&partition.as_str()) {
                 installed_boot_set()?;
             }
@@ -1009,12 +984,9 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
             Verdict::Stopped => return Ok(Done::Decided(Outcome::Cancelled)),
         }
     }
-    // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
     }
-    // A script may write over any partition, so whoever is at the screen
-    // agrees to it first; the system agreed to what it asked for.
     if !matches!(ctx.origin, Origin::Asked { .. }) {
         ctx.send(Event::Script);
         match ctx.commands.recv() {
@@ -1031,14 +1003,12 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     shell_at_sbin()?;
     let (kept, mapped) = if ram_sideload() {
         require_unmapped_super()?;
-        // Keep the ZIP's paired recovery and leave the underlying mappings absent.
         let _ = kmsg("RAM sideload: raw super has no holders; starting ZIP without map_slot");
         (None, SlotMaps::default())
     } else {
         let kept = hold(ctx, slot)?;
         installed_boot_set()?;
         detach_once(ctx)?;
-        // map_slot also rechecks snapshot state before making writable maps.
         let mapped = skyward_vab::map_slot(slot)?;
         (kept, mapped)
     };
@@ -1058,9 +1028,6 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
-    // What the script wrote over goes back however it ended, and so does
-    // the recovery of the slot that starts next, which a package that
-    // installs to the other slot switches to.
     if let Some(kept) = &kept {
         reflash(ctx, kept, skyward_vab::boot::next_slot().context("ask which slot starts next"));
     }
@@ -1129,7 +1096,6 @@ struct Group(libc::pid_t);
 
 impl Drop for Group {
     fn drop(&mut self) {
-        // A group that has ended already is no one's to end.
         unsafe { libc::kill(-self.0, libc::SIGKILL) };
     }
 }
@@ -1139,7 +1105,6 @@ impl Drop for Group {
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
 fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
-    // Metadata is read-only while the installer owns the mount.
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut log = File::options().write(true).create(true).truncate(true)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
@@ -1148,8 +1113,6 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     let fd = requests_write.as_raw_fd();
     let mut command = std::process::Command::new(BINARY);
     command.args([API_VERSION, &fd.to_string(), fuse::PACKAGE]);
-    // A script started again after a restart cut it off is told so, as
-    // Android's own recovery tells it, to pick up where it was.
     if ctx.origin == (Origin::Asked { retry: true }) {
         command.arg(RETRY);
     }
@@ -1159,9 +1122,6 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(output_write.try_clone().context("share the script's output")?))
         .stderr(Stdio::from(output_write));
-    // The script keeps its end of the request pipe across exec, makes files
-    // as Android's recovery has it make them, and leads a process group of
-    // its own, for what it leaves running to be ended with it.
     unsafe {
         command.pre_exec(move || {
             libc::umask(0o022);
@@ -1174,14 +1134,11 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     let mut child = command.spawn().with_context(|| format!("start {BINARY}"))?;
     let group = Group(child.id() as libc::pid_t);
     ctx.send(Event::Running);
-    // The outputs close once only the script and what it runs hold them.
     drop(command);
     drop(requests_write);
 
     let (tx, rx) = mpsc::channel();
     let output_tx = tx.clone();
-    // Neither reader is waited for: what the script leaves running may
-    // hold its outputs open past its end.
     thread::spawn(move || {
         lines(File::from(requests_read), |line| {
             let said = script::parse(line).map_or_else(|| Said::Unknown(line.to_string()), Said::Request);
@@ -1205,8 +1162,6 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     let mut others_ended = false;
     loop {
         match rx.recv_timeout(PROGRESS_EVERY) {
-            // An empty line only ends the one before it, in the recoveries
-            // these scripts are written for.
             Ok(Said::Request(Request::Print(text))) if text.is_empty() => {}
             Ok(Said::Request(Request::Print(text))) => {
                 writeln!(log, "{text}").context("write the log")?;
@@ -1222,7 +1177,6 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
             Ok(Said::Unknown(line)) => writeln!(log, "[unknown request] {line}").context("write the log")?,
             Ok(Said::Output(line)) => writeln!(log, "{line}").context("write the log")?,
             Err(RecvTimeoutError::Timeout) => {}
-            // Every output has closed: the script, and all it ran, are done.
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if let Some(now) = thousandths(&bar).filter(|&now| shown != Some(now) && told.elapsed() >= PROGRESS_EVERY) {
@@ -1244,8 +1198,6 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
             }
         }
     }
-    // Where the script got last, which telling the screen at most so often
-    // may have held back.
     if let Some(last) = thousandths(&bar).filter(|&last| shown != Some(last)) {
         ctx.send(Event::Progress(Stage::Script { thousandths: last }));
     }

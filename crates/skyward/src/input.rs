@@ -1,3 +1,4 @@
+use crate::wake::{self, ScreenOffTouch, TapWakeMachine};
 use anyhow::{anyhow, Context, Result};
 use evdev::raw_stream::RawDevice;
 use evdev::{AbsoluteAxisCode, EventSummary, InputEvent, KeyCode, PropType, SynchronizationCode};
@@ -37,7 +38,15 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-const KEYS: [KeyCode; 5] = [KeyCode::KEY_WAKEUP, KeyCode::KEY_POWER, KeyCode::KEY_VOLUMEUP, KeyCode::KEY_VOLUMEDOWN, KeyCode::KEY_BACK];
+const KEYS: [KeyCode; 7] = [
+    KeyCode::KEY_WAKEUP,
+    KeyCode(wake::KEY_GOTO_CODE),
+    KeyCode(wake::KEY_FOD_SINGLE_TAP_CODE),
+    KeyCode::KEY_POWER,
+    KeyCode::KEY_VOLUMEUP,
+    KeyCode::KEY_VOLUMEDOWN,
+    KeyCode::KEY_BACK,
+];
 
 fn key_of(code: KeyCode) -> Option<Key> {
     match code {
@@ -126,7 +135,7 @@ impl Panel {
         Ok(())
     }
 
-    fn read(&mut self, w: f32, h: f32, out: &mut Vec<Event>) -> io::Result<()> {
+    fn read(&mut self, w: f32, h: f32, display_on: bool, wake_machine: &mut TapWakeMachine, out: &mut Vec<Event>) -> io::Result<()> {
         let events: Vec<InputEvent> = match self.dev.fetch_events() {
             Ok(events) => events.collect(),
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -145,10 +154,24 @@ impl Panel {
                     let span = |r: (i32, i32)| (r.1 - r.0).max(1) as f32;
                     let (x_range, y_range) = (self.x_range, self.y_range);
                     let place = |x: i32, y: i32| ((x - x_range.0) as f32 / span(x_range) * w, (y - y_range.0) as f32 / span(y_range) * h);
-                    out.extend(self.slots.report(place).into_iter().map(|touch| Event::Touch(touch, at)));
+                    for touch in self.slots.report(place) {
+                        if display_on {
+                            out.push(Event::Touch(touch, at));
+                        } else {
+                            let (finger, sample) = match touch {
+                                Touch::Down(f, x, y) => (f, ScreenOffTouch::Down(x, y)),
+                                Touch::Move(f, x, y) => (f, ScreenOffTouch::Move(x, y)),
+                                Touch::Up(f) => (f, ScreenOffTouch::Up),
+                            };
+                            if wake_machine.on_screen_off_touch(finger, sample, at) {
+                                out.push(Event::Wake);
+                            }
+                        }
+                    }
                 }
                 _ if self.dropped => {}
-                EventSummary::Key(_,KeyCode::KEY_WAKEUP,1) => out.push(Event::Wake),
+                EventSummary::Key(_, code, value) if !display_on && wake_machine.on_gesture_key(code.0, value) => out.push(Event::Wake),
+                EventSummary::Key(_, KeyCode::KEY_WAKEUP, 1) => out.push(Event::Wake),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => self.slots.select(v as usize),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v) => self.slots.contact(v),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v) => self.slots.x(v),
@@ -173,6 +196,7 @@ pub struct Inputs {
     seen: HashSet<PathBuf>,
     /// What the touchscreen is told each time its panel is taken in.
     touch_writes: Vec<Write>,
+    wake_machine: TapWakeMachine,
     w: f32,
     h: f32,
 }
@@ -209,6 +233,7 @@ impl Inputs {
             buttons: Vec::new(),
             seen: HashSet::new(),
             touch_writes,
+            wake_machine: TapWakeMachine::new(false, true),
             w: w as f32,
             h: h as f32,
         };
@@ -248,6 +273,7 @@ impl Inputs {
                         Err(e) => skyward_sys::kmsg(&format!("{} was not written to {}: {e}", w.value, w.path))?,
                     }
                 }
+                wake::configure_xiaomi_touch(self.wake_machine.single_tap, self.wake_machine.double_tap);
             } else if keys {
                 set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
                 self.wakeful.add(dev.as_raw_fd())?;
@@ -286,14 +312,29 @@ impl Inputs {
         self.wakeful.fd()
     }
 
+    /// Update single-tap (ST2W) and double-tap (DT2W) wake gesture settings
+    /// in both the `evdev` state machine and `/dev/xiaomi-touch`.
+    pub fn set_wake_gestures(&mut self, single_tap: bool, double_tap: bool) {
+        self.wake_machine.set_modes(single_tap, double_tap);
+        wake::configure_xiaomi_touch(single_tap, double_tap);
+    }
+
     /// Everything the devices have queued, as touches and key presses.
+    #[allow(dead_code)]
     pub fn read(&mut self) -> Result<Vec<Event>> {
+        self.read_with_display(true)
+    }
+
+    pub fn read_with_display(&mut self, display_on: bool) -> Result<Vec<Event>> {
+        if display_on {
+            self.wake_machine.reset();
+        }
         if self.changed()? {
             self.scan()?;
         }
         let mut out = Vec::new();
         if let Some(panel) = &mut self.panel {
-            match panel.read(self.w, self.h, &mut out) {
+            match panel.read(self.w, self.h, display_on, &mut self.wake_machine, &mut out) {
                 Ok(()) => {}
                 Err(e) if gone(&e) => {
                     eprintln!("input {}: removed", panel.path.display());
@@ -313,7 +354,10 @@ impl Inputs {
                     // The kernel's own repeats of a key held are left out;
                     // the UI times its own.
                     for e in events {
-                        if matches!(e.destructure(),EventSummary::Key(_,KeyCode::KEY_WAKEUP,1)) {
+                        if let EventSummary::Key(_, code, value) = e.destructure()
+                            && ((!display_on && self.wake_machine.on_gesture_key(code.0, value))
+                                || (code == KeyCode::KEY_WAKEUP && value == 1))
+                        {
                             out.push(Event::Wake);
                             continue;
                         }

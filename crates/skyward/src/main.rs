@@ -46,6 +46,8 @@ mod ui;
 #[cfg(target_os = "android")]
 mod updates;
 #[cfg(any(target_os = "android", test))]
+mod wake;
+#[cfg(any(target_os = "android", test))]
 mod waveform;
 #[cfg(target_os = "android")]
 mod wipe;
@@ -229,13 +231,11 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    // init starts the recovery service by path with no arguments.
     let started_as = std::env::args_os().next().unwrap_or_default();
     let name = Path::new(&started_as).file_name().unwrap_or_default();
     if name == "recovery" {
         return recovery();
     }
-    // Install scripts run the commands linked to this binary by their names.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(code) = skyward_install::commands::run(name, &args) {
         std::process::exit(code);
@@ -387,10 +387,6 @@ fn main() -> Result<()> {
                 Ok(None) => println!("it numbers its version in its own name"),
                 Err(e) => println!("it will not say which version it serves: {e:#}"),
             }
-            // A credential belonging to no one, which the secure world
-            // cannot recognise and counts against nobody. What comes back
-            // says whether the service takes a check at all, apart from
-            // whether it recognises what it is given.
             match gatekeeper.verify(NOBODY, &[], &[]) {
                 Ok(_) => println!("it took a credential belonging to no one"),
                 Err(e) => println!("asked about a credential belonging to no one it says: {e:#}"),
@@ -414,8 +410,6 @@ fn main() -> Result<()> {
         Cmd::Data { credential, close: false } => {
             use skyward_crypto::data;
             let binder = skyward_binder::driver::Binder::open()?;
-            // A partition the phone's table has encrypted in no way opens
-            // with no key service.
             let service = match data::keyed()? {
                 true => Some(skyward_crypto::keymint::KeyMint::open(&binder)?),
                 false => None,
@@ -451,9 +445,6 @@ fn main() -> Result<()> {
         Cmd::Ui { config, font, mono, unlock, dump } => {
             let cfg = DeviceConfig::load(&config)?;
             let start = if unlock { skyward_ui::app::Screen::Decrypt } else { skyward_ui::app::Screen::Home };
-            // The programs the recovery service started for the phone's
-            // keys are read from the partitions again, as it read them;
-            // where they do not show, it started none.
             let mut programs = cfg.services.clone();
             match booted_slot().and_then(|slot| keys::found(slot, secure::libraries()?.as_deref())?.steps) {
                 Ok(steps) => programs.extend(keys::programs(&steps)),
@@ -532,10 +523,6 @@ fn add_module_dirs(dirs: &mut Vec<PathBuf>, root: &Path) {
     }
 }
 
-// The original ramdisk may carry an extra model-specific 6.6 module
-// set. Match its own release, never select it just because the major and
-// minor match. This only determines search order; finit_module still
-// validates the actual module, including its signature where required.
 fn matches_embedded_release(dir: &Path, release: &str) -> bool {
     std::fs::read(dir.join("dwc3-msm.ko")).is_ok_and(|bytes| {
         bytes.split(|&b| b == 0).filter_map(|field| field.strip_prefix(b"vermagic="))
@@ -630,7 +617,6 @@ fn setup_binderfs() -> Result<()> {
     if !at.exists() {
         std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
     }
-    // Mount binderfs if it is not already a mount point.
     let mounted = std::fs::read_to_string("/proc/self/mounts")
         .map(|m| m.lines().any(|l| l.contains(" /dev/binderfs ")))
         .unwrap_or(false);
@@ -643,7 +629,6 @@ fn setup_binderfs() -> Result<()> {
         let rc = unsafe { libc::mount(src.as_ptr(), tgt.as_ptr(), fstype.as_ptr(), flags, data) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
-            // EBUSY means it is already mounted; anything else is a real failure.
             if err.raw_os_error() != Some(libc::EBUSY) {
                 return Err(err).context("mount binderfs on /dev/binderfs");
             }
@@ -651,20 +636,17 @@ fn setup_binderfs() -> Result<()> {
         skyward_sys::kmsg("binderfs mounted on /dev/binderfs")?;
     }
     skyward_sys::kmsg("setup_binderfs: opening binder-control")?;
-    // The control node is the way to tell binderfs to make a device node.
     let control = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/binderfs/binder-control")
         .context("open /dev/binderfs/binder-control")?;
-    // struct binderfs_device { char name[256]; u32 major; u32 minor; };
     #[repr(C)]
     struct BinderFsDevice {
         name: [u8; 256],
         major: u32,
         minor: u32,
     }
-    // BINDER_CTL_ADD = _IOWR('b', 1, struct binderfs_device)
     const BINDER_CTL_ADD: libc::c_int = 0xC108_6201u32 as libc::c_int;
     for name in ["binder", "hwbinder", "vndbinder"] {
         let node = at.join(name);
@@ -690,19 +672,12 @@ fn setup_binderfs() -> Result<()> {
         }
         skyward_sys::kmsg(&format!("binderfs made /dev/binderfs/{name}"))?;
     }
-    // The system's own init opens the drivers to every program; do the
-    // same so the services that register with the directory can run as
-    // the users their init scripts name. Also make the classic /dev/binder
-    // and /dev/hwbinder paths work: the binder library opens /dev/binder,
-    // but binderfs only creates /dev/binderfs/binder.
     for name in ["binder", "hwbinder", "vndbinder"] {
         let node = at.join(name);
         if node.exists() {
             std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o666))
                 .with_context(|| format!("open {} to every program", node.display()))?;
         }
-        // The classic device node the binder library and every Android
-        // program expects: a symlink to the binderfs node.
         let classic = Path::new("/dev").join(name);
         if !classic.exists() {
             std::os::unix::fs::symlink(&node, &classic)
@@ -719,17 +694,14 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes"))?;
     let props = skyward_info::installed_props(slot)?;
     adopt_installed_version(&props)?;
-    // Without logd the phone's own programs still run, and only what they
-    // log is lost, so why it did not start goes to the kernel log.
-    if let Some(logd) = &cfg.logd
-        && let Err(e) = start_logd(logd)
-    {
-        skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
+    if let Some(logd) = cfg.logd.clone() {
+        let _ = std::thread::Builder::new().name("logd-init".into()).spawn(move || {
+            if let Err(e) = start_logd(&logd) {
+                let _ = skyward_sys::kmsg(&format!("logd not started: {e:#}"));
+            }
+        });
     }
     let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
-    // The drivers ask for their firmware by name, and the kernel looks only
-    // in folders of its own unless told to pass on what it does not find
-    // there to ueventd, which looks in the recovery's firmware folders.
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
     if let Some(firmware) = &cfg.firmware {
         mount_firmware(&firmware.partition)?;
@@ -742,28 +714,27 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
     if cfg.device.codename == "marble" {
-        if let Err(e)=load_modules(cfg,&["qti_battery_charger_main".into()]) {
-            let _=skyward_sys::kmsg(&format!("battery module: {e:#}"));
-        }
-        marble_motor(cfg);
-        let result = start_marble_usb();
-        skyward_sys::kmsg(&format!("Marble USB after controller load: {result:#?}"))?;
+        let bg_cfg = cfg.clone();
+        let _ = std::thread::Builder::new().name("marble-peripherals".into()).spawn(move || {
+            if let Err(e) = load_modules(&bg_cfg, &["qti_battery_charger_main".into()]) {
+                let _ = skyward_sys::kmsg(&format!("battery module: {e:#}"));
+            }
+            marble_motor(&bg_cfg);
+            let _ = skyward_sys::ueventd::apply();
+            let result = start_marble_usb();
+            let _ = skyward_sys::kmsg(&format!("Marble USB after controller load: {result:#?}"));
+        });
     }
-    // A diagnostic build keeps the kernel's own log again now that the
-    // modules have probed (or failed to): what the touchscreen driver did
-    // is said only there, and the log kept at startup was taken before any
-    // of this ran.
     #[cfg(target_os = "android")]
-    if Path::new("/skyward-diag").exists()
-        && let Ok(text) = skyward_sys::kernel_log()
-    {
-        let kernel = Path::new("/metadata/skyward-kernel.log");
-        let _ = std::fs::write(kernel, &text);
-        let _ = skyward_sys::kmsg(&format!("the kernel's log after the modules loaded kept in {}", kernel.display()));
+    if Path::new("/skyward-diag").exists() {
+        let _ = std::thread::Builder::new().name("diag-klog".into()).spawn(|| {
+            if let Ok(text) = skyward_sys::kernel_log() {
+                let kernel = Path::new("/metadata/skyward-kernel.log");
+                let _ = std::fs::write(kernel, &text);
+                let _ = skyward_sys::kmsg(&format!("the kernel's log after the modules loaded kept in {}", kernel.display()));
+            }
+        });
     }
-    // The SPI bus and the touch driver's own device are said plainly: a
-    // driver that loaded but did not bind to its device is why a recovery
-    // has no touchscreen, and the reason has to be readable after the fact.
     match std::fs::read_link("/sys/bus/spi/devices/spi4.0/driver") {
         Ok(target) => skyward_sys::kmsg(&format!("spi4.0 driver -> {}", target.display()))?,
         Err(e) => skyward_sys::kmsg(&format!("spi4.0 has no driver: {e}"))?,
@@ -779,24 +750,14 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         }
         Err(e) => skyward_sys::kmsg(&format!("gtx8_spi driver not there: {e}"))?,
     }
-    // The input devices the modules just loaded made, named so a panel that
-    // came up but does not report touches is told apart from one that never
-    // appeared.
     if let Ok(dir) = std::fs::read_dir("/dev/input") {
         let names: Vec<String> = dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         skyward_sys::kmsg(&format!("/dev/input holds: {}", names.join(", ")))?;
     }
-    // The modules just loaded created device nodes the earlier pass could not
-    // have seen: msm_drm makes /dev/dri/card0 as it probes, and the panel
-    // cannot be opened without the owner this gives it. Run the rules again,
-    // now that those nodes are there.
     match skyward_sys::ueventd::apply() {
         Ok(nodes) => skyward_sys::kmsg(&format!("{nodes} device nodes given their owner once the modules loaded"))?,
         Err(e) => skyward_sys::kmsg(&format!("device nodes not given their owner after the modules loaded: {e:#}"))?,
     }
-    // What the display driver made, said plainly: a panel that is not there,
-    // or not openable, is why the recovery shows nothing, and the reason has
-    // to be readable after the fact.
     for node in ["/dev/dri/card0", "/dev/graphics/fb0"] {
         match std::fs::metadata(node) {
             Ok(m) => {
@@ -810,51 +771,27 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         let handed = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
     }
-    // The programs that use the phone's keys are linked against libraries
-    // the recovery's own folder does not hold, so these are in place before
-    // any of them starts.
     if let Some(libraries) = &cfg.libraries {
         place_libraries(libraries)?;
     }
-    // What the phone describes is known wherever its partitions could be
-    // read at all; what they say of its keys may still not be.
     let (described, found) = match found {
         Ok(found) => (found.described, found.steps),
         Err(e) => (Vec::new(), Err(e)),
     };
-    // What either service directory has to know of, it has to know before
-    // anything registers with it, so both are told of the configuration's
-    // programs and of those that use the phone's keys together.
     let key_programs = found.as_deref().map(keys::programs).unwrap_or_default();
     let programs = || services.iter().map(|p| &p.service).chain(&key_programs);
     let hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
     skyward_sys::kmsg(&format!("bring_up: {} hardware services to prepare", hardware.len()))?;
     if !hardware.is_empty() {
-        // The binder driver is compiled into the kernel, but its device
-        // nodes only appear once binderfs is mounted and told to make them.
-        // A recovery's init does not mount binderfs — the system's own does
-        // it in its init.rc — so a recovery that wants to talk to the
-        // phone's keymaster or gatekeeper over binder has to do it itself.
         setup_binderfs().context("set up binderfs for the phone's hardware services")?;
         secure::prepare_hardware_directory(&hardware)?;
         skyward_sys::kmsg("the directory for the phone's hardware services can run")?;
     }
-    // A program that registers with the service directory needs the
-    // directory to know the phone describes what it registers, and so does
-    // the secure element service where the recovery serves it. The WLAN's
-    // supplicant registers whenever the WLAN is turned on, and the
-    // directory can no longer start again by then: the key service
-    // registers with it below, and nothing would register that again.
     let mut registering: Vec<String> = programs().flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned()).collect();
     if found.as_deref().is_ok_and(keys::serves_elements) {
         registering.push(skyward_omapi::SERVICE.to_string());
     }
     registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
-    // A program may register more than the recovery waits for, as the
-    // WLAN's supplicant registers its maker's own service beside
-    // Android's, and ends where the directory turns one of them away. So
-    // the directory is told of all the phone describes, as the phone's
-    // own is.
     let mut told = registering.clone();
     told.extend(described.into_iter().filter(|name| !registering.contains(name)));
     if !told.is_empty() {
@@ -1036,10 +973,6 @@ fn keep_diagnostic_log() -> Result<()> {
     let kept = at.join("skyward-diag.log");
     skyward_sys::keep_log_also(&kept).with_context(|| format!("keep the log in {}", kept.display()))?;
     skyward_sys::kmsg(&format!("diagnostic log kept in {}", kept.display()))?;
-    // The kernel's own log says what the drivers did, which is what a
-    // recovery that comes up without a touchscreen needs to know: a module
-    // that loaded but did not probe says so only there. Reading it is only
-    // possible on the phone.
     #[cfg(target_os = "android")]
     {
         let kernel = at.join("skyward-kernel.log");
@@ -1064,18 +997,11 @@ fn keep_diagnostic_log() -> Result<()> {
 fn recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     skyward_sys::keep_log(Path::new(skyward_sys::LIVE_LOG))?;
-    // An optional diagnostic image may also persist early startup lines.
     let diag = Path::new("/skyward-diag").exists();
     if diag && let Err(e) = keep_diagnostic_log() {
-        // Nothing to report it to yet; the kernel log is the only place.
         let _ = skyward_sys::kmsg(&format!("the diagnostic log was not kept: {e:#}"));
     }
     let run = || -> Result<()> {
-        // Open to the programs the recovery runs as other users, the
-        // supplicant among them, whatever the umask. The folder is under the
-        // metadata partition's `ota` directory, the one place a recovery may
-        // write: the root of a recovery is the ramdisk, which it may only
-        // read, and install scripts empty /tmp.
         skyward_block::fstab::mount("metadata").context("mount the metadata partition for the recovery's own folder")?;
         std::fs::create_dir_all(skyward_sys::RUN).with_context(|| format!("make {}", skyward_sys::RUN))?;
         std::fs::set_permissions(skyward_sys::RUN, std::fs::Permissions::from_mode(0o755))
@@ -1090,25 +1016,18 @@ fn recovery() -> Result<()> {
             }
         }
         if cfg.device.codename == "marble" {
-            // Early init may run before ueventd publishes by-name links.
             if !Path::new("/tmp/vendor_modules").exists() {
                 let rc=std::process::Command::new("/system/bin/sh").arg("/skyward/load-marble.sh").status();
                 let _=skyward_sys::kmsg(&format!("vendor_boot staging retry {rc:?}"));
             }
             let _=skyward_sys::kmsg(&format!("Marble module order {:?}",module_folders(&cfg)));
         }
-        // adb is on unless its switch was turned off: with no settings kept,
-        // or none that can be read, a computer can still look into the
-        // phone. Turned off, adbd is never started, as init starts it only
-        // for a port that offers adb.
         #[cfg(target_os = "android")]
         let kept = settings::read()?;
         #[cfg(target_os = "android")]
         skyward_sys::usb::set_adb(kept.adb());
         let rest = skyward_sys::usb::resting();
         if cfg.device.codename != "marble" {
-        // A recovery that ended with a function of its own in the port took
-        // the port with it; going through "none" takes that function off.
         if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != rest) {
             skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
         }
@@ -1136,10 +1055,6 @@ fn recovery() -> Result<()> {
         if request.work == bcb::Work::Exit {
             return skyward_sys::power(if request.shutdown_after { Power::Off } else { Power::System });
         }
-        // An update the system asked for starts counting its starts in misc,
-        // as Android's own recovery counts them, so that one a restart cuts
-        // off is taken up again as a retry; one that follows the kernel
-        // stopping is not started at all.
         #[cfg(target_os = "android")]
         if let bcb::Work::Update(update) = &request.work
             && update.retry == 0
@@ -1147,49 +1062,40 @@ fn recovery() -> Result<()> {
         {
             bcb::write(&misc, &message.with_retry(1))?;
         }
-        // The kernel starts the clock from the RTC, days after 1970 on these
-        // phones; the screen and the files written still work without the
-        // real time, so a failure goes to the kernel log. The WLAN sets it
-        // again from the first network that reaches the internet.
         #[cfg(target_os = "android")]
-        match skyward_sys::clock::set_from_rtc() {
-            Ok(ms) => skyward_sys::kmsg(&format!("clock set to {} ms from the RTC and persist", ms))?,
-            Err(e) => skyward_sys::kmsg(&format!("clock not set: {e:#}"))?,
+        match skyward_sys::cpu::boost_performance() {
+            Ok(done) => skyward_sys::kmsg(&format!("performance & I/O boost active: {}", done.join(", ")))?,
+            Err(e) => skyward_sys::kmsg(&format!("performance & I/O boost incomplete: {e:#}"))?,
         }
-        // The kernel starts every core at its top frequency, and keeps idle
-        // ones from powering down, until the phone's own system boots and
-        // changes that; left so, the phone drains its battery with the
-        // screen off. The recovery works either way, so a failure goes to
-        // the kernel log.
         #[cfg(target_os = "android")]
-        match skyward_sys::cpu::run_as_system() {
-            Ok(done) => skyward_sys::kmsg(&format!("the CPUs run as the system runs them: {}", done.join(", ")))?,
-            Err(e) => skyward_sys::kmsg(&format!("the CPUs run as the kernel started them: {e:#}"))?,
-        }
+        let _ = std::thread::Builder::new().name("rtc-clock".into()).spawn(|| {
+            match skyward_sys::clock::set_from_rtc() {
+                Ok(ms) => { let _ = skyward_sys::kmsg(&format!("clock set to {} ms from the RTC and persist", ms)); }
+                Err(e) => { let _ = skyward_sys::kmsg(&format!("clock not set: {e:#}")); }
+            }
+        });
         #[cfg(target_os = "android")]
         {
             use skyward_ui::app::Screen;
-            // fastbootd rewrites super, which it cannot do while the slot's
-            // partitions are mapped and mounted, so fastboot runs without
-            // them and without what runs from them. So does work on whole
-            // partitions the system asks for, as in Android's own recovery:
-            // erasing them, which may take super with them, and undoing
-            // shared blocks, which writes to the slot's own.
             let mut programs = cfg.services.clone();
             if cfg.device.codename == "marble" && request.work == bcb::Work::Fastboot {
                 prepare_marble_fastboot(&cfg)?;
             } else if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
             }
-            if cfg.device.codename == "marble" {
-                keep_marble_boot_log();
-            } else {
+            if cfg.device.codename != "marble" {
                 let _ = skyward_sys::set_prop("sys.usb.ffs.ready", "1");
                 if let Err(e) = skyward_sys::set_prop("sys.usb.config", "adb") {
                     skyward_sys::kmsg(&format!("the USB port was not asked for adb again: {e:#}"))?;
                 }
             }
-            skyward_install::save_run_logs_best_effort();
+            let is_marble = cfg.device.codename == "marble";
+            let _ = std::thread::Builder::new().name("boot-logs".into()).spawn(move || {
+                if is_marble {
+                    keep_marble_boot_log();
+                }
+                skyward_install::save_run_logs_best_effort();
+            });
             let root = Path::new("/");
             ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), kept, request, Screen::Home, None)
         }
@@ -1221,8 +1127,6 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
             let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());
             let programs = steps.map(keys::programs).unwrap_or_default();
-            // Without them the screen still shows and the keys still work,
-            // so this reason goes to the kernel log as well.
             if let Err(e) = bring_up(cfg, slot, found) {
                 skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?;
             }
@@ -1234,16 +1138,19 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
                 if let Some(firmware)=&cfg.firmware {let _=mount_firmware(&firmware.partition);}
                 let _=std::fs::write(FIRMWARE_FALLBACK,"1");
                 if let Err(e)=load_modules(cfg,&cfg.modules.load) {let _=skyward_sys::kmsg(&format!("driver fallback: {e:#}"));}
-                marble_motor(cfg);
                 let _=skyward_sys::ueventd::apply();
-                let _=start_marble_usb();
+                let bg_cfg = cfg.clone();
+                let _ = std::thread::Builder::new().name("marble-fallback-peripherals".into()).spawn(move || {
+                    marble_motor(&bg_cfg);
+                    let _ = skyward_sys::ueventd::apply();
+                    let _ = start_marble_usb();
+                });
             }
             Ok(Vec::new())
         }
     }
 }
 
-// An unreadable update state is not permission to touch super.
 #[cfg(any(target_os = "android", test))]
 fn fastboot_driver_partitions(state: &Result<SnapshotState>) -> &'static [&'static str] {
     match state {
@@ -1252,16 +1159,11 @@ fn fastboot_driver_partitions(state: &Result<SnapshotState>) -> &'static [&'stat
     }
 }
 
-// Use only private read-only mappings of this slot, with a second
-// snapshot check in map_whole. Never mount or unmap a pre-existing dm
-// device. The bounded recursion releases each mapping even on load error.
 #[cfg(target_os = "android")]
 fn fastboot_drivers(cfg: &DeviceConfig, slot: skyward_vab::Slot, parts: &[&str], mut dirs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use skyward_block::{dm, mount};
 
     let (search, live) = marble_module_folders(cfg, dirs.clone())?;
-    // The series fallback and old embedded set come last. Consult more
-    // of this slot only when the live sources lack a driver or dependency.
     if parts.is_empty() || skyward_modules::priority_plan(&search[..live], &cfg.modules.load, &Default::default()).is_ok() {
         let _ = skyward_sys::kmsg(&format!("Marble Fastbootd module search: {search:?}"));
         return load_configured_modules(cfg, &search, &cfg.modules.load);
@@ -1285,7 +1187,6 @@ fn fastboot_drivers(cfg: &DeviceConfig, slot: skyward_vab::Slot, parts: &[&str],
     };
     let result = match mount::mount_ro(&whole.device, point.path()) {
         Ok(fs) => {
-            // Never run TempDir's recursive cleanup over a mounted tree.
             let point = point.keep();
             let _ = skyward_sys::kmsg(&format!("Marble Fastbootd {source} read-only at {} ({fs})", point.display()));
             add_module_dirs(&mut dirs, &point);
@@ -1315,8 +1216,6 @@ fn fastboot_drivers(cfg: &DeviceConfig, slot: skyward_vab::Slot, parts: &[&str],
 
 #[cfg(target_os = "android")]
 fn prepare_marble_fastboot(cfg: &DeviceConfig) -> Result<()> {
-    // Read only this slot's drivers. Do not leave a new mapping behind
-    // when fastbootd starts, and never create a snapshot here.
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
     if let Some(firmware) = &cfg.firmware { mount_firmware(&firmware.partition)?; }
     let slot = booted_slot()?;
@@ -1342,8 +1241,6 @@ fn wait_marble_udc(timeout: std::time::Duration) -> Result<String> {
     let controller = skyward_sys::prop("sys.usb.controller").context("init set no USB controller")?;
     let udc = Path::new("/sys/class/udc").join(&controller);
     if !udc.exists() {
-        // Stock init asks for peripheral mode before the modular PHY can
-        // finish probing. Repeat that request once the mode node exists.
         let platform = skyward_sys::prop("ro.boot.usb.dwc3_msm").unwrap_or_else(|| "a600000.ssusb".into());
         let mode = Path::new("/sys/bus/platform/devices").join(platform).join("mode");
         skyward_sys::wait_file(&mode, timeout).context("wait for the Qualcomm USB role switch")?;
