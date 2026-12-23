@@ -532,14 +532,14 @@ fn matches_embedded_release(dir: &Path, release: &str) -> bool {
 
 fn marble_module_folders(cfg: &DeviceConfig, dirs: Vec<PathBuf>) -> Result<(Vec<PathBuf>, usize)> {
     use std::os::unix::fs::MetadataExt;
-    let running=std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
-    let release=running.trim();
-    anyhow::ensure!(cfg.modules.supports_kernel(release),"wrong module profile");
-    let root=Path::new("/tmp/vendor_modules");
-    let mut first=Vec::new();
-    if let Ok(slot)=booted_slot()
-        && std::fs::symlink_metadata(root).is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o077==0)
-        && std::fs::read_to_string(root.join("ready")).is_ok_and(|s|s.trim()==format!("{} {release}",slot.suffix()))
+    let running = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
+    let release = running.trim();
+    anyhow::ensure!(cfg.modules.supports_kernel(release), "wrong module profile");
+    let root = Path::new("/tmp/vendor_modules");
+    let mut first = Vec::new();
+    if let Ok(slot) = booted_slot()
+        && std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o077 == 0)
+        && std::fs::read_to_string(root.join("ready")).is_ok_and(|s| s.trim() == format!("{} {release}", slot.suffix()))
     {
         first.push(root.join("lib/modules").join(release));
     }
@@ -550,7 +550,7 @@ fn marble_module_folders(cfg: &DeviceConfig, dirs: Vec<PathBuf>) -> Result<(Vec<
     if release.starts_with("6.6.") && matches_embedded_release(&legacy, release) {
         first.push(legacy);
     }
-    first.push(PathBuf::from(if release.starts_with("5.10.") {"/lib/modules/5.10"} else {"/lib/modules/6.6"}));
+    first.push(PathBuf::from(if release.starts_with("5.10.") { "/lib/modules/5.10" } else { "/lib/modules/6.6" }));
     Ok((first, live))
 }
 
@@ -591,24 +591,43 @@ fn load_configured_modules(cfg: &DeviceConfig, dirs: &[PathBuf], names: &[String
     skyward_modules::load(dirs, names)
 }
 
-/// Start the recovery's own logd where it needs libraries of the installed
-/// system, make the phone's firmware reachable to its drivers, mount the
-/// partitions its own programs and drivers use where it mounts them, load
-/// the configured kernel modules, hand the files the phone's init hands
-/// over as it boots to their accounts, and start the phone's own programs,
-/// read from the partitions just mounted: on the 13 Ultra, the touchscreen
-/// driver and the touch processing. Of the programs the configuration
-/// names, only those this phone's build of the hardware runs are started.
-/// The programs that use the phone's keys come after them, as `found`
-/// among the phone's partitions: where what the partitions say could not
-/// be made out, the phone's devices are up before that is said.
+/// Expose vendor/odm firmware blobs (such as Goodix touch firmware & gesture
+/// configs `goodix_firmware_TM_Second.bin` / `goodix_cfg_group_TM_Second.bin`)
+/// under `/system/etc/firmware` (`/etc/firmware`), which recovery `ueventd`
+/// searches first when kernel drivers request firmware.
 #[cfg(target_os = "android")]
-/// Mount binderfs and create the binder device nodes the phone's hardware
-/// services (keymaster, gatekeeper, weaver) need to talk over. The binder
-/// driver is built into the kernel, but its device nodes only appear once
-/// binderfs is mounted and the BINDER_CTL_ADD ioctl tells it to make them.
-/// A recovery's init does not do this — the system's own init.rc does — so
-/// a recovery that wants to decrypt data has to do it itself.
+fn stage_touch_firmware() {
+    let dst = Path::new("/system/etc/firmware");
+    if std::fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let mut linked = 0usize;
+    for src_dir in [
+        "/odm/etc/firmware",
+        "/vendor/etc/firmware",
+        "/odm/firmware",
+        "/vendor/firmware",
+        "/vendor/firmware_mnt/image",
+    ] {
+        let Ok(entries) = std::fs::read_dir(src_dir) else { continue };
+        for entry in entries.flatten() {
+            let target = dst.join(entry.file_name());
+            if std::fs::symlink_metadata(&target).is_err()
+                && std::os::unix::fs::symlink(entry.path(), &target).is_ok()
+            {
+                linked += 1;
+            }
+        }
+    }
+    if linked > 0 {
+        let _ = skyward_sys::kmsg(&format!(
+            "staged {linked} vendor/odm firmware entries into {}",
+            dst.display()
+        ));
+    }
+}
+
+#[cfg(target_os = "android")]
 fn setup_binderfs() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
@@ -703,9 +722,11 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     }
     let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
+    stage_touch_firmware();
     if let Some(firmware) = &cfg.firmware {
         mount_firmware(&firmware.partition)?;
     }
+    stage_touch_firmware();
     for name in &cfg.partitions.mounted {
         let at = skyward_block::fstab::mount(name)?;
         skyward_sys::kmsg(&format!("{name} is mounted on {}", at.display()))?;
@@ -815,18 +836,9 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     agree_on_the_notes_key(&registering)
 }
 
-/// How long a file handed over may take to be there once the modules are
-/// loaded: a driver makes its files as it takes its device up, and ueventd
-/// makes the device's node once the kernel has told it of the device,
-/// either of which may come after the load of the module returns.
 #[cfg(target_os = "android")]
 const FILES_MADE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Give each file the phone's own init hands over as it boots to the
-/// account it names, with the mode it gives, as its chown and chmod lines
-/// do. The files are the ones the modules just loaded make, which the
-/// phone's own programs open as those accounts; one not there yet is
-/// waited for.
 #[cfg(target_os = "android")]
 fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
     use skyward_sys::ueventd;
@@ -847,20 +859,12 @@ fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
     Ok(handed)
 }
 
-/// The folder the recovery's own programs load their libraries from.
 #[cfg(target_os = "android")]
 const RECOVERY_LIBRARIES: &str = "/system/lib64";
 
-/// How long logd may take to say it is ready once started.
 #[cfg(target_os = "android")]
 const LOGD_READY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Give the recovery's own logd the libraries of the installed system it
-/// loads, and start it at once rather than on init's next try, so that it
-/// keeps what the phone's own programs log from their start. Each library
-/// is copied beside the recovery's own under a name of its own and then
-/// renamed into place, so a logd an earlier run of the recovery service
-/// started keeps the copy it has open.
 #[cfg(target_os = "android")]
 fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
     for library in &logd.libraries {
@@ -871,11 +875,6 @@ fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
     skyward_sys::kmsg(&format!("logd runs with {} libraries of the installed system", logd.libraries.len()))
 }
 
-/// Put the libraries the phone keeps where a recovery's loader does not
-/// look beside the recovery's own, and say how many are there: the programs
-/// that use the phone's keys are linked against them, and on a phone whose
-/// partitions were built against no bundle of libraries that the recovery
-/// carries, nothing else puts them within reach.
 #[cfg(target_os = "android")]
 fn place_libraries(libraries: &skyward_config::Libraries) -> Result<()> {
     for library in &libraries.paths {
@@ -884,11 +883,6 @@ fn place_libraries(libraries: &skyward_config::Libraries) -> Result<()> {
     skyward_sys::kmsg(&format!("{} of the phone's own libraries put beside the recovery's", libraries.paths.len()))
 }
 
-/// Have the parts of the secure world that keep keys agree on the key they
-/// sign their notes with, where the phone has any that do. Android's key
-/// service has them agree as the phone starts; until they have, the
-/// credential service cannot write a note the key service will take, and
-/// the keys the phone guards behind a screen lock stay unusable.
 #[cfg(target_os = "android")]
 fn agree_on_the_notes_key(registered: &[String]) -> Result<()> {
     let interface = format!("{}/", skyward_crypto::sharedsecret::INTERFACE);
@@ -901,25 +895,15 @@ fn agree_on_the_notes_key(registered: &[String]) -> Result<()> {
     skyward_sys::kmsg(&format!("{agreed} of the secure world agreed on the key it signs its notes with"))
 }
 
-/// A slot of the credential service that belongs to no user, which the
-/// phone numbers its own from nothing upwards.
 #[cfg(target_os = "android")]
 const NOBODY: u32 = u32::MAX;
 
-/// The switch that has the kernel pass the firmware requests it cannot
-/// answer itself on to ueventd.
 #[cfg(target_os = "android")]
 const FIRMWARE_FALLBACK: &str = "/proc/sys/kernel/firmware_config/force_sysfs_fallback";
 
-/// Where the firmware partition is shown as well: the recovery's own
-/// ueventd looks in the image folder inside it.
 #[cfg(target_os = "android")]
 const FIRMWARE_SHOWN: &str = "/firmware";
 
-/// Mount the partition holding the firmware images where and as the
-/// phone's own table mounts it, which is where the loaders of the secure
-/// world's apps look for theirs, and show it where the recovery's ueventd
-/// looks for the rest. Both stay when the recovery service starts again.
 #[cfg(target_os = "android")]
 fn mount_firmware(partition: &str) -> Result<()> {
     let shown = Path::new(FIRMWARE_SHOWN);
@@ -932,18 +916,9 @@ fn mount_firmware(partition: &str) -> Result<()> {
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
 }
 
-/// What the phone's own secure services read to tell the secure world which
-/// build is running: the system's version and patch level, and the vendor
-/// partition's patch level. A recovery image carries its own, older build's
-/// values; the secure world then sees keys the installed system made as
-/// made under a build it does not know, and refuses them. The recovery's
-/// property files leave these out so that they can be set here instead.
 #[cfg(target_os = "android")]
 const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
 
-/// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
-/// run of the recovery service may have set it already, and init sets such
-/// a property only once.
 #[cfg(target_os = "android")]
 fn adopt_installed_version(props: &std::collections::HashMap<String, String>) -> Result<()> {
     for name in BUILD_VERSION {
@@ -960,14 +935,6 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
     Ok(())
 }
 
-/// Keep the recovery's own log on the metadata partition, where the booted
-/// system can read it after a recovery that stopped responding.
-///
-/// A diagnostic build's only job is to leave a record of what it said before
-/// it stopped, so this runs before any of the setup the ordinary path needs —
-/// including the folder under `/tmp`, which is what a recovery that ends at
-/// once never reaches. The metadata partition is mounted by reading the
-/// kernel's own fstab, so nothing here depends on the recovery's own work.
 fn keep_diagnostic_log() -> Result<()> {
     let at = skyward_block::fstab::mount("metadata").context("mount the metadata partition")?;
     let kept = at.join("skyward-diag.log");
@@ -986,14 +953,6 @@ fn keep_diagnostic_log() -> Result<()> {
     Ok(())
 }
 
-/// The recovery service. Its own folder is made and its log kept there from
-/// the start. The settings kept are read next, for whether adb is on, and
-/// where it is adb comes up before anything else, so a failure later on
-/// can be inspected; file transfer joins the port once the screen starts.
-/// Then the boot request in misc is read. A request whose work
-/// goes on stays in misc until the work is done; any other is cleared at
-/// once, so that any reboot from here boots the system. Failures go to the
-/// kernel log and still end the process, which init then starts again.
 fn recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     skyward_sys::keep_log(Path::new(skyward_sys::LIVE_LOG))?;
@@ -1017,10 +976,10 @@ fn recovery() -> Result<()> {
         }
         if cfg.device.codename == "marble" {
             if !Path::new("/tmp/vendor_modules").exists() {
-                let rc=std::process::Command::new("/system/bin/sh").arg("/skyward/load-marble.sh").status();
-                let _=skyward_sys::kmsg(&format!("vendor_boot staging retry {rc:?}"));
+                let rc = std::process::Command::new("/system/bin/sh").arg("/skyward/load-marble.sh").status();
+                let _ = skyward_sys::kmsg(&format!("vendor_boot staging retry {rc:?}"));
             }
-            let _=skyward_sys::kmsg(&format!("Marble module order {:?}",module_folders(&cfg)));
+            let _ = skyward_sys::kmsg(&format!("Marble module order {:?}", module_folders(&cfg)));
         }
         #[cfg(target_os = "android")]
         let kept = settings::read()?;
@@ -1028,12 +987,12 @@ fn recovery() -> Result<()> {
         skyward_sys::usb::set_adb(kept.adb());
         let rest = skyward_sys::usb::resting();
         if cfg.device.codename != "marble" {
-        if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != rest) {
-            skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
-        }
-        if rest != "none" {
-            skyward_sys::set_prop("sys.usb.config", rest)?;
-        }
+            if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != rest) {
+                skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
+            }
+            if rest != "none" {
+                skyward_sys::set_prop("sys.usb.config", rest)?;
+            }
         }
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
@@ -1109,11 +1068,6 @@ fn recovery() -> Result<()> {
     })
 }
 
-/// Map and mount the slot's partitions from super, then bring up what runs
-/// from them, and give the programs the partitions name for the phone's
-/// keys, which the recovery keeps running from then on. Recovery has to
-/// stay usable when super cannot be mounted, as after it is wiped, so the
-/// reason goes to the kernel log instead.
 #[cfg(target_os = "android")]
 fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_config::Service>> {
     match skyward_vab::mount_partitions(slot) {
@@ -1134,11 +1088,12 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
         }
         Err(e) => {
             skyward_sys::kmsg(&format!("partitions not mounted: {e:#}"))?;
-            if cfg.device.codename=="marble" {
-                if let Some(firmware)=&cfg.firmware {let _=mount_firmware(&firmware.partition);}
-                let _=std::fs::write(FIRMWARE_FALLBACK,"1");
-                if let Err(e)=load_modules(cfg,&cfg.modules.load) {let _=skyward_sys::kmsg(&format!("driver fallback: {e:#}"));}
-                let _=skyward_sys::ueventd::apply();
+            if cfg.device.codename == "marble" {
+                if let Some(firmware) = &cfg.firmware { let _ = mount_firmware(&firmware.partition); }
+                stage_touch_firmware();
+                let _ = std::fs::write(FIRMWARE_FALLBACK, "1");
+                if let Err(e) = load_modules(cfg, &cfg.modules.load) { let _ = skyward_sys::kmsg(&format!("driver fallback: {e:#}")); }
+                let _ = skyward_sys::ueventd::apply();
                 let bg_cfg = cfg.clone();
                 let _ = std::thread::Builder::new().name("marble-fallback-peripherals".into()).spawn(move || {
                     marble_motor(&bg_cfg);
@@ -1218,6 +1173,7 @@ fn fastboot_drivers(cfg: &DeviceConfig, slot: skyward_vab::Slot, parts: &[&str],
 fn prepare_marble_fastboot(cfg: &DeviceConfig) -> Result<()> {
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
     if let Some(firmware) = &cfg.firmware { mount_firmware(&firmware.partition)?; }
+    stage_touch_firmware();
     let slot = booted_slot()?;
     let state = skyward_vab::snapshot_state();
     let parts = fastboot_driver_partitions(&state);
