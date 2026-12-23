@@ -1,4 +1,3 @@
-
 pub use crate::orig_pages::*;
 
 use crate::app::{
@@ -135,16 +134,8 @@ fn ksu_lkm_page(cx: &Ctx) -> Frame {
     let y = widgets::paragraph(&mut c, t, f, top, desc);
     let slot_heading = l.among("目标引导分区", "目標引導分區", "Target Boot Partition");
     let y = widgets::section(&mut c, t, f, y, slot_heading);
-    let slot_a_title = match l {
-        Lang::Hans => format!("槽位 A ({})", s.ksu_part_a),
-        Lang::Hant => format!("槽位 A ({})", s.ksu_part_a),
-        Lang::En => format!("Slot A ({})", s.ksu_part_a),
-    };
-    let slot_b_title = match l {
-        Lang::Hans => format!("槽位 B ({})", s.ksu_part_b),
-        Lang::Hant => format!("槽位 B ({})", s.ksu_part_b),
-        Lang::En => format!("Slot B ({})", s.ksu_part_b),
-    };
+    let slot_a_title = format!("{} ({})", l.among("槽位 A", "槽位 A", "Slot A"), s.ksu_part_a);
+    let slot_b_title = format!("{} ({})", l.among("槽位 B", "槽位 B", "Slot B"), s.ksu_part_b);
     let sub_a = slot_ksu_subtitle(l, s.ksu_slot_a_installed);
     let sub_b = slot_ksu_subtitle(l, s.ksu_slot_b_installed);
     let slots = widgets::list(
@@ -202,11 +193,10 @@ fn ksu_lkm_page(cx: &Ctx) -> Frame {
     );
     out.extend(hits(&back_list.rows, &[Action::CloseCustomScreen]));
     let target_part = if s.ksu_slot_b { &s.ksu_part_b } else { &s.ksu_part_a };
-    let slide_label = match l {
-        Lang::Hans => format!("滑动直接修补 {target_part}"),
-        Lang::Hant => format!("滑動直接修補 {target_part}"),
-        Lang::En => format!("Slide to Patch {target_part}"),
-    };
+    let slide_label = format!(
+        "{} {target_part}",
+        l.among("滑动直接修补", "滑動直接修補", "Slide to Patch")
+    );
     let track = widgets::confirm(&mut c, t, f, back_list.bottom + t.m.dp(24.0), &slide_label, false, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::RunScript) });
     let title = l.among("修补 KernelSU (内置 6.6)", "修補 KernelSU (內建 6.6)", "Patch KernelSU (Built-in 6.6)");

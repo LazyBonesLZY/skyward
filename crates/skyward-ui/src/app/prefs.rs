@@ -1,4 +1,3 @@
-
 use super::*;
 use anyhow::{Context, Result};
 use jiff::tz::TimeZone;
@@ -457,7 +456,7 @@ mod tests {
     fn wake_gestures_and_auto_ksu_switches_persist() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
-        assert!(!app.state.single_tap_wake && app.state.double_tap_wake);
+        assert!(!app.state.single_tap_wake && app.state.double_tap_wake && app.state.auto_install_ksu);
         let (_, wy) = spot(&mut app, &f, &i, Action::Toggle(Switch::DoubleTapWake));
         if wy > H as f32 * 0.8 {
             scroll_to(&mut app, &f, (wy - H as f32 * 0.6).min(1800.0), 0);
@@ -474,11 +473,11 @@ mod tests {
         );
         app.open(Screen::Install);
         tap_at(&mut app, &f, &i, Action::Toggle(Switch::AutoInstallKsu), 4000);
-        assert!(app.state.auto_install_ksu);
+        assert!(!app.state.auto_install_ksu);
         let kept = Settings::read(&app.settings().text()).unwrap();
         let mut next = State::default();
         kept.apply(&mut next);
-        assert!(next.single_tap_wake && !next.double_tap_wake && next.auto_install_ksu);
+        assert!(next.single_tap_wake && !next.double_tap_wake && !next.auto_install_ksu);
     }
 
 

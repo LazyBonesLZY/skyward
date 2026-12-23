@@ -71,14 +71,11 @@ fn marble_mounts_the_partitions_its_firmware_and_keys_are_on() {
     let cfg = DeviceConfig::parse(include_str!("../../../devices/marble.toml")).unwrap();
     assert_eq!(cfg.firmware.as_ref().expect("marble names a firmware partition").partition, "modem");
     assert_eq!(cfg.partitions.mounted, ["persist"]);
-    let wlan = cfg.wlan.as_ref().expect("marble names its WLAN");
-    assert_eq!(wlan.interface, "wlan0");
-    assert_eq!(
-        wlan.modules,
-        ["cnss_prealloc", "cnss_nl", "cnss_utils", "mhi", "qrtr", "cnss2", "qca_cld3_wlan"]
-    );
-    assert_eq!(wlan.writes.len(), 1);
-    assert_eq!((wlan.writes[0].path.as_str(), wlan.writes[0].value.as_str()), ("/sys/kernel/cnss/fs_ready", "1"));
+    assert!(cfg.wlan.is_none(), "marble omits WLAN");
+    assert!(cfg.update.is_none(), "marble omits online update");
+    let cfg_510 = DeviceConfig::parse(include_str!("../../../profiles/marble-510.toml")).unwrap();
+    assert!(cfg_510.wlan.is_none(), "marble 5.10 profile omits WLAN");
+    assert!(cfg_510.update.is_none(), "marble 5.10 profile omits online update");
     assert_eq!(
         cfg.haptics.as_ref().expect("marble names its motor").resonance,
         "/sys/class/haptics/lra_frequency_hz"
