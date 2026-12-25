@@ -181,12 +181,20 @@ impl App {
     /// up). Past an end the finger's travel goes into the pull, which the
     /// page follows with growing resistance; coming back undoes the pull
     /// before the page scrolls again.
+    pub(super) fn update_install_follow(&mut self) {
+        if self.screen() == Screen::Installing {
+            let threshold = self.theme().m.dp(48.0);
+            self.install_follow_output = self.top().1 + threshold >= self.max_scroll();
+        }
+    }
+
     pub(super) fn drag_by(&mut self, d: f32) {
         self.dirty = true;
         let max = self.max_scroll();
         let mut s = self.top().1;
         drag_by(&mut s, &mut self.pull, max, d);
         self.top_mut().1 = s;
+        self.update_install_follow();
     }
 }
 

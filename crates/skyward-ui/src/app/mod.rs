@@ -753,6 +753,8 @@ pub struct App {
     cols: u32,
     backdrop: Option<Canvas>,
     split: Option<split::Split>,
+    install_follow_output: bool,
+    install_scroll_pending: bool,
     corners: f32,
     dirty: bool,
     w: u32,
@@ -846,6 +848,8 @@ impl App {
             cols: 0,
             backdrop: None,
             split,
+            install_follow_output: true,
+            install_scroll_pending: false,
             corners: 0.0,
             dirty: true,
             w,
@@ -1096,6 +1100,7 @@ impl App {
         let mut s = self.top().1;
         if scroll::tick(&mut s, &mut self.fling, &mut self.bounce, &mut self.seek, self.frame.as_ref(), max, hard_bounce, now) {
             self.top_mut().1 = s;
+            self.update_install_follow();
             self.dirty = true;
         }
         if let Some((glide, pitch, scrolled)) = self.glide {

@@ -75,6 +75,31 @@ impl App {
             self.height = frame.height(&t);
             self.frame = Some(frame);
             self.clamp_scroll();
+            if std::mem::take(&mut self.install_scroll_pending)
+                && screen == Screen::Installing
+                && self.install_follow_output
+            {
+                let (dock_h, rows_end) = {
+                    let fr = self.frame.as_ref().expect("rendered above");
+                    let dock_h = fr.dock.as_ref().map_or(0.0, |d| d.canvas.h as f32);
+                    let rows_end = fr.rows.as_ref().map(|r| (r.bottom() + t.m.bottom_margin).ceil());
+                    (dock_h, rows_end)
+                };
+                let visible_h = (self.h as f32 - dock_h).max(1.0);
+                if let Some(content_end) = rows_end
+                    && content_end > visible_h
+                {
+                    let target = (content_end - visible_h).clamp(0.0, self.max_scroll());
+                    if (target - self.top().1).abs() > 0.5 {
+                        self.fling = None;
+                        self.seek = None;
+                        self.pull = 0.0;
+                        self.bounce = None;
+                        self.top_mut().1 = target;
+                        self.snap = true;
+                    }
+                }
+            }
             // A control to bring into view is scrolled to as the keys would
             // reveal it: there at once, or easing there.
             if let Some((action, eased)) = self.bring.take() {
