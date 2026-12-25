@@ -1231,7 +1231,7 @@ impl<'a> Pages<'a> {
         };
         app.take_settings(kept.held(), named);
         app.state.ksu_slot_b = info.slot == Some(skyward_vab::Slot::B);
-        inputs.set_wake_gestures(app.state.single_tap_wake, app.state.double_tap_wake);
+        inputs.set_wake_gestures(app.state.double_tap_wake);
         refresh_dynamic_ui_state(&mut app, info.slot);
         for what in missing {
             app.started_without(what);
@@ -1465,10 +1465,21 @@ impl<'a> Pages<'a> {
         if let (Some(worker), false, false) = (self.systems_worker.as_mut(), self.switch_asked, self.fastboot) {
             worker.send(systems::Task::Resume);
         }
+        if let Some(drive_told) = look_for_drive(&mut self.plugged, &mut self.seen)? {
+            let fx = self.app.set_usb_drive(drive_told);
+            self.carry_out(fx, monotonic_ms())?;
+        } else if self.seen.is_some()
+            && let Some(drive_told) = look_for_drive(&mut self.plugged, &mut self.seen)?
+        {
+            let fx = self.app.set_usb_drive(drive_told);
+            self.carry_out(fx, monotonic_ms())?;
+        }
         if !self.fastboot && !self.sideloading {
             skyward_sys::usb::set_adb(self.app.state.adb);
             skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
-            if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
+            if self.usb_host_active() {
+                let _ = skyward_sys::kmsg("USB host/OTG active at UI startup; deferring peripheral gadget switch");
+            } else if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
                 skyward_sys::kmsg(&format!("the port did not switch to {}: {e:#}", skyward_sys::usb::resting()))?;
                 self.app.report(&format!("{e:#}"), monotonic_ms());
             }
@@ -1572,6 +1583,7 @@ impl<'a> Pages<'a> {
             }
         }
         if uevents.heard()? {
+            let _ = skyward_sys::ueventd::apply();
             self.readings.ask();
             self.asked = Some(Instant::now());
         }
@@ -1712,14 +1724,14 @@ impl<'a> Pages<'a> {
                 }
             }
             if waking {
-                self.inputs.set_wake_gestures(self.app.state.single_tap_wake, self.app.state.double_tap_wake);
+                self.inputs.set_wake_gestures(self.app.state.double_tap_wake);
                 self.app.redraw();
             }
             if let Err(e) = self.surface.speed_up() {
                 let _ = skyward_sys::kmsg(&format!("display speed_up failed: {e:#}"));
             }
         } else {
-            let tap_wake = self.app.state.single_tap_wake || self.app.state.double_tap_wake;
+            let tap_wake = self.app.state.double_tap_wake;
             if !self.blanked {
                 self.screen.data.fill(0);
                 if let Err(e) = self.surface.present(&self.screen).and_then(|()| self.surface.settle()) {
@@ -1730,15 +1742,15 @@ impl<'a> Pages<'a> {
             if self.surface.is_on() {
                 // Program /proc/touchpanel/double_tap_enable_indep BEFORE resting the
                 // DRM panel so goodix_ts_suspend enters gesture mode with the right mask.
-                self.inputs.set_wake_gestures(self.app.state.single_tap_wake, self.app.state.double_tap_wake);
+                self.inputs.set_wake_gestures(self.app.state.double_tap_wake);
                 if let Err(e) = self.surface.rest() {
                     let _ = skyward_sys::kmsg(&format!("display rest failed: {e:#}"));
                 }
-                // Keep the panel in Power::Resting (LP2) while ST2W/DT2W is enabled so
+                // Keep the panel in Power::Resting (LP2) while DT2W is enabled so
                 // Goodix_gsx_gesture stays powered and wakes instantaneously.
                 self.rested_at = (!tap_wake).then(Instant::now);
             } else if !tap_wake && self.rested_at.is_some_and(|at| at.elapsed() >= REST) {
-                self.inputs.set_wake_gestures(false, false);
+                self.inputs.set_wake_gestures(false);
                 if let Err(e) = self.surface.turn_off() {
                     let _ = skyward_sys::kmsg(&format!("display turn_off failed: {e:#}"));
                 }
@@ -1863,6 +1875,11 @@ impl<'a> Pages<'a> {
             self.kept = false;
         }
         Ok(())
+    }
+
+    pub(super) fn usb_host_active(&self) -> bool {
+        self.plugged.is_some()
+            || (self.cfg.device.codename == "marble" && crate::marble_usb_in_host_mode())
     }
 
     fn mounts(&self) -> Result<Vec<skyward_ui::app::MountRow>, String> {
