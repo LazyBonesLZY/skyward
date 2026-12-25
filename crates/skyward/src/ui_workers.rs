@@ -70,16 +70,19 @@ impl Pages<'_> {
                         Ok(EnsureKsuOutcome::AlreadyInstalled { partition }) => {
                             let msg = format!("{partition} 已安装 KernelSU，跳过重复修补");
                             let _ = skyward_sys::kmsg(&msg);
+                            self.app.state.auto_ksu_note = Some(format!("{partition} 已含 KernelSU"));
                             self.app.report(&msg, now);
                         }
                         Ok(EnsureKsuOutcome::Patched { partition, lkm }) => {
                             let msg = format!("已使用内置 6.6 模块 ({lkm}) 自动修补 {partition}");
                             let _ = skyward_sys::kmsg(&msg);
+                            self.app.state.auto_ksu_note = Some(format!("已自动修补 {partition} ({lkm})"));
                             self.app.report(&msg, now);
                         }
                         Err(e) => {
                             let msg = format!("自动修补 KernelSU 失败: {e:#}");
                             let _ = skyward_sys::kmsg(&msg);
+                            self.app.state.auto_ksu_note = Some(format!("KernelSU 自动修补失败: {e}"));
                             self.app.report(&msg, now);
                         }
                     }
@@ -698,7 +701,18 @@ impl Pages<'_> {
         for came in incoming {
             let effects = match came {
                 Incoming::Arrived => self.app.arrive(),
-                Incoming::Drive(drive) => self.app.set_usb_drive(drive),
+                Incoming::Drive(drive) => {
+                    let unplugged = drive.is_none();
+                    let fx = self.app.set_usb_drive(drive);
+                    if unplugged && !self.fastboot && !self.sideloading && !self.usb_host_active() {
+                        skyward_sys::usb::set_adb(self.app.state.adb);
+                        skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
+                        if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
+                            let _ = skyward_sys::kmsg(&format!("USB gadget restore after OTG unplug: {e:#}"));
+                        }
+                    }
+                    fx
+                }
                 Incoming::Asked(asked) => {
                     skyward_sys::kmsg(&format!("asked on the recovery socket: {asked:?}"))?;
                     answer(asked, self.fastboot)
@@ -1309,7 +1323,7 @@ impl Pages<'_> {
     }
 
     fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
-        let rests = !self.fastboot && !self.sideloading;
+        let rests = !self.fastboot && !self.sideloading && !self.usb_host_active();
         match (on, self.transfer.take()) {
             (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
                 Ok(t) => {
@@ -1349,7 +1363,9 @@ impl Pages<'_> {
         if !self.fastboot && !self.sideloading {
             skyward_sys::usb::set_adb(self.app.state.adb);
             skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
-            if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
+            if !self.usb_host_active()
+                && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
+            {
                 let _ = skyward_sys::kmsg(&format!("post-decrypt USB switch failed: {e:#}"));
                 self.app.report(&format!("{e:#}"), now);
             }
@@ -1359,8 +1375,8 @@ impl Pages<'_> {
 
     fn handle_runtime_request(&mut self, req: RuntimeRequest, now: u64) -> Result<()> {
         match req {
-            RuntimeRequest::WakeGestures { single_tap, double_tap } => {
-                self.inputs.set_wake_gestures(single_tap, double_tap);
+            RuntimeRequest::WakeGestures { double_tap } => {
+                self.inputs.set_wake_gestures(double_tap);
             }
             RuntimeRequest::FormatData => {
                 if self.eraser.is_some() {
@@ -1430,6 +1446,7 @@ impl Pages<'_> {
         skyward_sys::kmsg(if on { "adb is turned on" } else { "adb is turned off" })?;
         if !self.fastboot
             && !self.sideloading
+            && !self.usb_host_active()
             && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
         {
             skyward_sys::kmsg(&format!("the port did not go over to adb turned {}: {e:#}", if on { "on" } else { "off" }))?;
