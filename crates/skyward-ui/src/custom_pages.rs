@@ -1,9 +1,9 @@
 pub use crate::orig_pages::*;
 
 use crate::app::{
-    slider_place, Action, BackupField, Confirm, CustomScreen, Data, Frame, Hit, Place, Screen,
-    SkywardEnd, SkywardJob, Slider, Source, State, Switch, UsbDrive, Wipe, BACKUP_PARTS,
-    SCREEN_OFF, WIPES,
+    slider_place, Action, BackupField, Confirm, CustomScreen, Data, Dock, Frame, Hit, Install,
+    Place, Screen, SkywardEnd, SkywardJob, Slider, Source, State, Switch, Target, UsbDrive, Wipe,
+    BACKUP_PARTS, SCREEN_OFF, WIPES,
 };
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -13,8 +13,9 @@ use crate::icons::Icon;
 use crate::lang::{Lang, Text};
 use crate::texts;
 use crate::theme::Theme;
-use crate::widgets::{self, Caption, Row, Trail};
+use crate::widgets::{self, Caption, DockButton, Row, Trail};
 use skyward_info::VERSION;
+use skyward_install::Outcome;
 
 const BLUE: Rgba = Rgba::rgb(0x34, 0x82, 0xff);
 const GREEN: Rgba = Rgba::rgb(0x1d, 0xcd, 0x3a);
@@ -69,6 +70,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Wipe => wipe(cx),
         Screen::Backup => backup(cx),
         Screen::Install => install(cx),
+        Screen::Installing => installing(cx),
         Screen::Advanced => advanced(cx),
         _ => crate::orig_pages::render(screen, cx),
     }
@@ -306,19 +308,11 @@ pub fn settings(cx: &Ctx) -> Frame {
         t,
         f,
         y,
-        &[
-            Row::new(l.among("单击亮屏 (ST2W)", "單擊亮屏 (ST2W)", "Single Tap to Wake (ST2W)"))
-                .subtitle(l.among("息屏时单击触摸屏唤醒显示", "息屏時單擊觸控螢幕喚醒顯示", "Wake screen with a single tap"))
-                .trail(Trail::Switch(s.single_tap_wake)),
-            Row::new(l.among("双击亮屏 (DT2W)", "雙擊亮屏 (DT2W)", "Double Tap to Wake (DT2W)"))
-                .subtitle(l.among("息屏时快速双击触摸屏唤醒显示", "息屏時快速雙擊觸控螢幕喚醒顯示", "Wake screen with a double tap"))
-                .trail(Trail::Switch(s.double_tap_wake)),
-        ],
+        &[Row::new(l.among("双击亮屏 (DT2W)", "雙擊亮屏 (DT2W)", "Double Tap to Wake (DT2W)"))
+            .subtitle(l.among("息屏时快速双击触摸屏唤醒显示", "息屏時快速雙擊觸控螢幕喚醒顯示", "Wake screen with a double tap"))
+            .trail(Trail::Switch(s.double_tap_wake))],
     );
-    out.extend(hits(
-        &gestures.rows,
-        &[Action::Toggle(Switch::SingleTapWake), Action::Toggle(Switch::DoubleTapWake)],
-    ));
+    out.extend(hits(&gestures.rows, &[Action::Toggle(Switch::DoubleTapWake)]));
     y = widgets::section(&mut c, t, f, gestures.bottom, l.pick(texts::settings::DEBUGGING));
     let debug = widgets::list(
         &mut c,
@@ -713,6 +707,79 @@ pub fn advanced(cx: &Ctx) -> Frame {
         ],
     );
     Frame::new(t, fit(c, t, tools.bottom), out, l.pick(texts::page::ADVANCED), top)
+}
+
+pub fn installing(cx: &Ctx) -> Frame {
+    let mut frame = crate::orig_pages::render(Screen::Installing, cx);
+    if cx.state.source != Source::Rescue
+        && let Install::Finished { outcome, .. } = &cx.state.install
+    {
+        frame.dock = Some(installing_finished_dock(cx, outcome));
+    }
+    frame
+}
+
+fn installing_finished_dock(cx: &Ctx, outcome: &Outcome) -> Dock {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut status = match outcome {
+        Outcome::Installed { slot, .. } => format!(
+            "✓ {} ({})",
+            l.among("系统更新安装完成", "系統更新安裝完成", "Update installed"),
+            slot.letter()
+        ),
+        Outcome::Flashed { partition, .. } => format!(
+            "✓ {} ({partition})",
+            l.among("分区镜像刷入完成", "分區映像刷入完成", "Flashed partition")
+        ),
+        Outcome::Ran { .. } => l
+            .among("✓ 安装包刷入完成", "✓ 安裝包刷入完成", "✓ Package installation complete")
+            .to_string(),
+        Outcome::SystemInstalled { name } => format!(
+            "✓ {} ({name})",
+            l.among("双系统安装完成", "雙系統安裝完成", "Dual-boot system installed")
+        ),
+        Outcome::Cancelled => l
+            .among("已取消安装，未写入任何分区", "已取消安裝，未寫入任何分區", "Installation cancelled; nothing written")
+            .to_string(),
+        Outcome::Refused(_) => l
+            .among("✕ 无法安装此刷机包", "✕ 無法安裝此刷機包", "✕ Package cannot be installed")
+            .to_string(),
+        Outcome::Failed(_) => l
+            .among("✕ 安装失败，请检查上方输出日志", "✕ 安裝失敗，請檢查上方輸出日誌", "✕ Installation failed; check output log")
+            .to_string(),
+    };
+    if let Some(note) = s.auto_ksu_note.as_deref() {
+        status.push_str(" · ");
+        status.push_str(note);
+    }
+
+    let back_action = match s.source {
+        Source::Asked { .. } => Action::Open(Screen::Install),
+        _ => Action::Back,
+    };
+    let back_label = l.among("返回", "返回", "Back");
+    let reboot_sys_label = l.pick(texts::installed::REBOOT_TO_SYSTEM);
+
+    let mut buttons: Vec<(&str, DockButton)> = vec![(back_label, DockButton::Plain)];
+    let mut actions: Vec<Action> = vec![back_action];
+
+    if let Outcome::Flashed { partition, .. } = outcome
+        && partition == "recovery"
+    {
+        buttons.push((l.pick(texts::installed::REBOOT_TO_RECOVERY), DockButton::Plain));
+        actions.push(Action::RebootTo(Target::Recovery));
+    }
+
+    let reboot_style = match outcome {
+        Outcome::Failed(_) => DockButton::Danger,
+        Outcome::Cancelled | Outcome::Refused(_) => DockButton::Plain,
+        _ => DockButton::Accent,
+    };
+    buttons.push((reboot_sys_label, reboot_style));
+    actions.push(Action::RebootTo(Target::System));
+
+    let (canvas, rects) = widgets::dock_bar(t, f, t.pal.bg, Some(&status), &buttons);
+    Dock { canvas, hits: hits(&rects, &actions) }
 }
 
 #[allow(dead_code)]

@@ -583,8 +583,11 @@ mod tests {
         let (max, (top, bottom)) = (app.max_scroll(), app.band(0.0));
         let half = (bottom - top) / 2.0;
         assert!(max > half * 4.0, "the script's output runs on below the controls: {max}");
-        let last = *app.spots().expect("drawn").last().expect("controls on the page");
-        light_on(&mut app, &f, &i, last.stop);
+        let spots = app.spots().expect("drawn").to_vec();
+        let last_page = *spots.iter().rfind(|s| s.group == Group::Page).expect("page controls");
+        let dock_count = spots.iter().filter(|s| s.group == Group::Dock).count();
+        assert_eq!(dock_count, 2, "bottom completion dock offers Back and Reboot");
+        light_on(&mut app, &f, &i, last_page.stop);
         let mut at = app.resting();
         let mut presses = 0;
         while at < max {
@@ -593,16 +596,20 @@ mod tests {
             at = app.resting();
             presses += 1;
             assert!(presses < 40);
-            if !app.shows(&last, at) {
-                assert_eq!(lit(&mut app, &f, &i), None, "with no control in view, nothing is lit");
+            if !app.shows(&last_page, at) {
+                assert_eq!(lit(&mut app, &f, &i), None, "with no page control in view, nothing is lit yet");
             }
         }
+        for _ in 0..dock_count {
+            press(&mut app, Key::VolumeDown, 0);
+            assert_eq!(app.lit().map(|s| s.group), Some(Group::Dock), "at the bottom, the dock actions light next");
+        }
         press(&mut app, Key::VolumeDown, 0);
-        let first = app.spots().expect("drawn")[0].stop;
-        assert_eq!((lit(&mut app, &f, &i), app.resting()), (Some(first), 0.0), "past the end the light goes round to the top");
+        let first = spots[0].stop;
+        let last = spots.last().expect("dock control").stop;
+        assert_eq!((lit(&mut app, &f, &i), app.resting()), (Some(first), 0.0), "past the dock the light goes round to the top");
         press(&mut app, Key::VolumeUp, 0);
-        assert_eq!(lit(&mut app, &f, &i), Some(last.stop), "and up from it round to the last control");
-        assert!(app.shows(&last, app.resting()), "which shows");
+        assert_eq!(lit(&mut app, &f, &i), Some(last), "and up from it round to the last dock control");
         let resting = app.resting();
         app.tick(5000);
         assert_eq!(app.top().1, resting, "where the page eased to");
