@@ -38,10 +38,9 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-const KEYS: [KeyCode; 7] = [
+const KEYS: [KeyCode; 6] = [
     KeyCode::KEY_WAKEUP,
     KeyCode(wake::KEY_GOTO_CODE),
-    KeyCode(wake::KEY_FOD_SINGLE_TAP_CODE),
     KeyCode::KEY_POWER,
     KeyCode::KEY_VOLUMEUP,
     KeyCode::KEY_VOLUMEDOWN,
@@ -135,7 +134,7 @@ impl Panel {
         };
         for e in events {
             match e.destructure() {
-                // Never drop gesture wake keys (`KEY_GOTO`, `KEY_WAKEUP`, etc.)
+                // Never drop gesture wake keys (`KEY_GOTO`, `KEY_WAKEUP`)
                 // even if an earlier multitouch frame experienced SYN_DROPPED.
                 EventSummary::Key(_, code, value) if !display_on && wake_machine.on_gesture_key(code.0, value) => out.push(Event::Wake),
                 EventSummary::Key(_, KeyCode::KEY_WAKEUP, 1) => out.push(Event::Wake),
@@ -218,7 +217,7 @@ impl Inputs {
             buttons: Vec::new(),
             seen: HashSet::new(),
             touch_writes,
-            wake_machine: TapWakeMachine::new(false, true),
+            wake_machine: TapWakeMachine::new(true),
             w: w as f32,
             h: h as f32,
         };
@@ -249,7 +248,7 @@ impl Inputs {
                         Err(e) => skyward_sys::kmsg(&format!("{} was not written to {}: {e}", w.value, w.path))?,
                     }
                 }
-                wake::configure_xiaomi_touch(self.wake_machine.single_tap, self.wake_machine.double_tap);
+                wake::configure_xiaomi_touch(self.wake_machine.double_tap);
             } else if keys {
                 set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
                 self.wakeful.add(dev.as_raw_fd())?;
@@ -285,9 +284,9 @@ impl Inputs {
         self.wakeful.fd()
     }
 
-    pub fn set_wake_gestures(&mut self, single_tap: bool, double_tap: bool) {
-        self.wake_machine.set_modes(single_tap, double_tap);
-        wake::configure_xiaomi_touch(single_tap, double_tap);
+    pub fn set_wake_gestures(&mut self, double_tap: bool) {
+        self.wake_machine.set_double_tap(double_tap);
+        wake::configure_xiaomi_touch(double_tap);
     }
 
     #[allow(dead_code)]
