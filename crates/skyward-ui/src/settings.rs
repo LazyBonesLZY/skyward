@@ -1,4 +1,3 @@
-
 use crate::app::{Place, State, SystemZone, SCREEN_OFF, TIME_ZONES};
 use crate::Lang;
 use anyhow::{Context, Result};
@@ -26,7 +25,6 @@ pub struct Settings {
     pub system_time_zone: Option<String>,
     pub vibrate: bool,
     pub vibration: f32,
-    pub single_tap_wake: bool,
     pub double_tap_wake: bool,
     pub file_transfer: bool,
     pub adb: bool,
@@ -97,7 +95,6 @@ impl Settings {
             system_time_zone: state.system_zone.as_ref().map(|zone| zone.name.clone()),
             vibrate: state.vibrate,
             vibration: state.vibration,
-            single_tap_wake: state.single_tap_wake,
             double_tap_wake: state.double_tap_wake,
             file_transfer: state.file_transfer,
             adb: state.adb,
@@ -156,7 +153,6 @@ impl Settings {
         if (0.0..=1.0).contains(&self.vibration) {
             state.vibration = self.vibration;
         }
-        state.single_tap_wake = self.single_tap_wake;
         state.double_tap_wake = self.double_tap_wake;
         state.file_transfer = self.file_transfer;
         state.adb = self.adb;
@@ -318,6 +314,7 @@ mod tests {
         assert_eq!(json["wlan"], false, "the WLAN starts off");
         assert_eq!(json["spoken"], "zh-Hans");
         assert!(json.get("language").is_none(), "no language is chosen until one is");
+        assert!(json.get("single_tap_wake").is_none(), "single tap wake is removed");
         let never = Settings::of(&State { screen_off: SCREEN_OFF.len() - 1, ..State::default() });
         assert_eq!(never.screen_off, 0, "a screen that stays on");
     }
@@ -325,10 +322,10 @@ mod tests {
     #[test]
     fn what_a_file_leaves_out_is_what_a_recovery_starts_with() {
         assert!(Settings::read("{}").unwrap().dark, "missing dark defaults to dark mode");
-        let kept = Settings::read(r#"{ "dark": false, "backup": { "compress": true }, "colour": "blue" }"#).unwrap();
+        let kept = Settings::read(r#"{ "dark": false, "single_tap_wake": true, "backup": { "compress": true }, "colour": "blue" }"#).unwrap();
         let mut state = State::default();
         kept.apply(&mut state);
-        assert!(!state.dark && state.compress);
+        assert!(!state.dark && state.compress && state.double_tap_wake);
         assert_eq!(Settings::of(&state), Settings { dark: false, backup: Backup { compress: true, ..Backup::default() }, ..Settings::default() });
         assert!(!state.language_chosen);
         let earlier = Settings::read(r#"{ "logs": { "kinds": ["kernel"], "to": "storage" } }"#).unwrap();
@@ -433,4 +430,5 @@ mod tests {
         keeper.remade();
         keeper.due(light.clone(), 20_000);
         assert_eq!(keeper.due(light.clone(), 22_000), Some(light), "erasing takes the file with it, so it is written again");
-    }}
+    }
+}

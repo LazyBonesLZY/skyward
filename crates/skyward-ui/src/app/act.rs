@@ -119,7 +119,6 @@ impl App {
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::KeepBackups => &mut self.state.keep_backups,
                     Switch::KeepSystems => &mut self.state.keep_systems,
-                    Switch::SingleTapWake => &mut self.state.single_tap_wake,
                     Switch::DoubleTapWake => &mut self.state.double_tap_wake,
                     Switch::AutoInstallKsu => &mut self.state.auto_install_ksu,
                     Switch::Wlan | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
@@ -130,9 +129,8 @@ impl App {
                 match switch {
                     Switch::FileTransfer => return vec![Effect::FileTransfer(now_on)],
                     Switch::Adb => return vec![Effect::Adb(now_on)],
-                    Switch::SingleTapWake | Switch::DoubleTapWake => {
+                    Switch::DoubleTapWake => {
                         self.state.pending_requests.push(RuntimeRequest::WakeGestures {
-                            single_tap: self.state.single_tap_wake,
                             double_tap: self.state.double_tap_wake,
                         });
                     }

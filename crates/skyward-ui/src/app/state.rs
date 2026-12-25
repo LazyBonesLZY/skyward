@@ -1,4 +1,3 @@
-
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +28,7 @@ pub struct FstabBackupPart {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeRequest {
-    WakeGestures { single_tap: bool, double_tap: bool },
+    WakeGestures { double_tap: bool },
     FormatData,
     InstallKsuLkm { slot_b: bool },
 }
@@ -47,7 +46,6 @@ pub struct State {
     pub now: i64,
     pub vibrate: bool,
     pub vibration: f32,
-    pub single_tap_wake: bool,
     pub double_tap_wake: bool,
     pub file_transfer: bool,
     pub adb: bool,
@@ -72,6 +70,7 @@ pub struct State {
     pub recovery_partitions: bool,
     pub keep_recovery: bool,
     pub auto_install_ksu: bool,
+    pub auto_ksu_note: Option<String>,
     pub custom_screen: Option<CustomScreen>,
     pub fstab_partitions: Vec<FstabBackupPart>,
     pub ksu_slot_b: bool,
@@ -169,7 +168,6 @@ impl Default for State {
             now: 0,
             vibrate: true,
             vibration: SLIDER_START,
-            single_tap_wake: false,
             double_tap_wake: true,
             file_transfer: true,
             adb: true,
@@ -194,6 +192,7 @@ impl Default for State {
             recovery_partitions: false,
             keep_recovery: true,
             auto_install_ksu: true,
+            auto_ksu_note: None,
             custom_screen: None,
             fstab_partitions: Vec::new(),
             ksu_slot_b: false,
