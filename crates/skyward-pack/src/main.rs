@@ -476,8 +476,14 @@ fn strip_blocking_qcom_waits(rc: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rc.len());
     for line in rc.split_inclusive(|b| *b == b'\n') {
         let trimmed = std::str::from_utf8(line).map(str::trim_start).unwrap_or("");
+        // Strip 10-second unbooted ADSP/battery wait stalls AND stock
+        // `write .../ssusb/mode peripheral` rules that permanently lock
+        // Qualcomm `dwc3-msm` into `override_mode = USB_DR_MODE_PERIPHERAL`
+        // and block UCSI `USB_ROLE_HOST` OTG switching.
         if trimmed.starts_with("wait /sys/kernel/boot_adsp")
             || trimmed.starts_with("wait /sys/class/power_supply/battery")
+            || (trimmed.starts_with("write ")
+                && (trimmed.contains("ssusb/mode") || trimmed.contains("dwc3_msm}/mode")))
         {
             continue;
         }
@@ -856,7 +862,7 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
     #[test]
     fn merge_qcom_rc_preserves_stock_bootdevice_strips_blocking_waits_and_is_idempotent() {
         let mut rd = Ramdisk { entries: Vec::new() };
-        let stock = b"on fs\n    wait /dev/block/platform/soc/${ro.boot.bootdevice}\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n    wait /sys/kernel/boot_adsp/boot\n    wait /sys/class/power_supply/battery\n";
+        let stock = b"on fs\n    wait /dev/block/platform/soc/${ro.boot.bootdevice}\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n    write /sys/bus/platform/devices/a600000.ssusb/mode peripheral\n    write /sys/bus/platform/devices/${ro.boot.usb.dwc3_msm}/mode peripheral\n    wait /sys/kernel/boot_adsp/boot\n    wait /sys/class/power_supply/battery\n";
         rd.add("init.recovery.qcom.rc", 0o750, stock.to_vec()).unwrap();
         merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
         let once = rd.find("init.recovery.qcom.rc").unwrap().data.clone();
@@ -864,6 +870,8 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
         assert!(text.contains("/dev/block/bootdevice"));
         assert!(!text.contains("wait /sys/kernel/boot_adsp"));
         assert!(!text.contains("wait /sys/class/power_supply/battery"));
+        assert!(!text.contains("ssusb/mode"));
+        assert!(!text.contains("dwc3_msm}/mode"));
         assert!(text.contains("policy0/scaling_governor performance"));
         merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
         assert_eq!(rd.find("init.recovery.qcom.rc").unwrap().data, once);

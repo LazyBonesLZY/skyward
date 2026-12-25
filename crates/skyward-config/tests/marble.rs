@@ -24,6 +24,21 @@ fn marble_config_matches_recorded_hardware_and_orders_usb_phy_first() {
     assert!(pos("qcom-spmi-pmic") < pos("pinctrl-spmi-gpio"));
     assert!(pos("qcom-spmi-pmic") < pos("qcom-pon"));
     assert!(pos("qcom-pon") < pos("pm8941-pwrkey"));
+    // ADSP PAS remoteproc, interconnect voters, PMIC GLink, UCSI, 5V OTG
+    // charger VBUS boost, and Type-C SuperSpeed redriver must load before
+    // dwc3-msm so cold-plugged and hot-plugged USB OTG drives enumerate.
+    assert!(pos("icc-bcm-voter") < pos("icc-rpmh"));
+    assert!(pos("icc-rpmh") < pos("qnoc-qos"));
+    assert!(pos("qnoc-qos") < pos("qnoc-waipio"));
+    assert!(pos("qnoc-waipio") < pos("qcom_q6v5_pas"));
+    assert!(pos("smp2p") < pos("qcom_q6v5_pas"));
+    assert!(pos("qcom_q6v5_pas") < pos("qti_pmic_glink"));
+    assert!(pos("qti_pmic_glink") < pos("ucsi_qti_glink"));
+    assert!(pos("qti_pmic_glink") < pos("qti_battery_charger_main"));
+    assert!(pos("ucsi_qti_glink") < pos("dwc3-msm"));
+    assert!(pos("qti_battery_charger_main") < pos("dwc3-msm"));
+    assert!(pos("redriver") < pos("nb7vpq904m"));
+    assert!(pos("nb7vpq904m") < pos("dwc3-msm"));
     // The eUSB2 repeater and PHY have to be up before the controller probes,
     // and the QMP PHY before it as well; Skyward's own dependency ordering
     // does not know these, they are soft dependencies.
@@ -50,6 +65,13 @@ fn marble_config_matches_recorded_hardware_and_orders_usb_phy_first() {
     assert!(!modules.iter().any(|m| m == "fts_touch_spi"));
     assert!(!modules.iter().any(|m| m == "goodix_core"));
     assert!(!modules.iter().any(|m| m == "goodix_3626"));
+
+    let run6_load: Vec<&str> = include_str!("../../../profiles/run6/modules.load")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(modules, &run6_load, "marble.toml and profiles/run6/modules.load stay aligned");
 }
 
 #[test]
