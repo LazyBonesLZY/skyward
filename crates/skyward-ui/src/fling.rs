@@ -54,12 +54,22 @@ impl Tracker {
         // A curve needs more distinct times than its degree: two give a
         // line, three or more a parabola.
         let times = 1 + self.samples.windows(2).filter(|w| w[1].0 != w[0].0).count();
+        let linear = || if stt > 1e-12 { sty / stt } else { 0.0 };
         let slope = match times {
             1 => 0.0,
-            2 => sty / stt,
-            _ => (sty * sqq - sqy * stq) / (stt * sqq - stq * stq),
+            2 => linear(),
+            _ => {
+                let denom = stt * sqq - stq * stq;
+                let scale = stt * sqq;
+                if scale <= 0.0 || denom.abs() <= 1e-12 * scale {
+                    linear()
+                } else {
+                    (sty * sqq - sqy * stq) / denom
+                }
+            }
         };
-        slope as f32
+        let slope = slope as f32;
+        if slope.is_finite() { slope } else { 0.0 }
     }
 }
 
@@ -84,15 +94,24 @@ impl Fling {
     /// `velocity` pixels per second (signed, in scroll direction) on a
     /// screen of `ppi` pixels per inch.
     pub fn new(start: u64, from: f32, velocity: f32, ppi: f32) -> Fling {
+        if !velocity.is_finite() || velocity == 0.0 || !ppi.is_finite() || ppi <= 0.0 {
+            return Fling { start, from, distance: 0.0, duration: 0.0 };
+        }
         let physical = 9.806_65 * 39.37 * ppi * 0.84;
         let l = (INFLEXION * velocity.abs() / (FRICTION * physical)).ln();
         let duration = 1000.0 * (l / (DECELERATION_RATE - 1.0)).exp();
         let distance = FRICTION * physical * (DECELERATION_RATE / (DECELERATION_RATE - 1.0) * l).exp();
+        if !duration.is_finite() || duration <= 0.0 || !distance.is_finite() {
+            return Fling { start, from, distance: 0.0, duration: 0.0 };
+        }
         Fling { start, from, distance: distance.copysign(velocity), duration }
     }
 
     /// Where the glide is at `now`, and whether it has come to rest.
     pub fn at(&self, now: u64) -> (f32, bool) {
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return (self.from, true);
+        }
         let t = (now.saturating_sub(self.start) as f32 / self.duration).min(1.0);
         (self.from + self.distance * ease(t), t >= 1.0)
     }
@@ -196,5 +215,25 @@ mod tests {
         let up = Fling::new(0, 1000.0, -3000.0, 560.0);
         assert!(up.at(100).0 < 1000.0, "a glide follows the sign of the speed");
         assert_eq!(up.at(100_000), (1000.0 + up.distance, true));
+    }
+
+    #[test]
+    fn non_monotonic_timestamps_produce_a_finite_velocity() {
+        let mut t = Tracker::default();
+        t.add(10, 100.0);
+        t.add(20, 200.0);
+        t.add(10, 120.0);
+        let v = t.velocity(10);
+        assert!(v.is_finite(), "non-monotonic samples must not produce NaN/inf: {v}");
+    }
+
+    #[test]
+    fn zero_or_non_finite_velocity_fling_rests_immediately() {
+        for v in [0.0, f32::NAN, f32::INFINITY] {
+            let f = Fling::new(100, 42.0, v, 560.0);
+            assert_eq!(f.at(100), (42.0, true));
+            assert_eq!(f.at(200), (42.0, true));
+            assert_eq!(f.velocity(100), 0.0);
+        }
     }
 }

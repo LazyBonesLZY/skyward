@@ -189,7 +189,7 @@ pub fn name_lines(face: &Face, px: f32, name: &str, w: f32) -> Vec<String> {
     let cut = name.char_indices().map(|(at, ch)| at + ch.len_utf8()).take_while(|&end| width(&name[..end]) <= w).last().unwrap_or(0);
     let (first, rest) = name.split_at(cut);
     let second = match rest.rfind('.') {
-        Some(dot) if width(&rest[dot..]) < w => {
+        Some(dot) if width(&rest[dot..]) + width("…") <= w => {
             let ext = &rest[dot..];
             format!("{}{ext}", middle(&c, face, px, &rest[..dot], w - width(ext)))
         }
@@ -474,15 +474,26 @@ pub fn strip(t: &Theme, f: &Fonts, top: &str, folder: &str) -> Pinned {
     let total = widths.iter().sum::<f32>() + step * (names.len() - 1) as f32;
     let mut x = side(t).min(m.w as f32 - side(t) - total);
     let (top, h) = (m.dp(PILL_TOP_DP), m.dp(PILL_DP));
+    let max_x = m.w as f32;
     let mut hits = Vec::new();
     for (k, (name, &w)) in names.iter().zip(&widths).enumerate() {
         let here = k + 1 == names.len();
         let (fill, ink) = if here { (p.here, p.here_text) } else { (p.pill, p.pill_text) };
-        c.fill_round_rect(x, top, w, h, h / 2.0, fill);
-        c.text_center(&f.value, name, x + w / 2.0, top + h / 2.0, px, ink);
+        if x + w > 0.0 && x < max_x {
+            c.fill_round_rect(x, top, w, h, h / 2.0, fill);
+            c.text_center(&f.value, name, x + w / 2.0, top + h / 2.0, px, ink);
+        }
         if !here {
-            hits.push(Hit { rect: Rect::new(x, top, w, h), action: Action::OpenAncestor(k) });
-            arrow(&mut c, t, x + w + m.dp(ARROW_GAP_DP), top + h / 2.0, p.arrow);
+            if x + w > 0.0 {
+                let left = x.clamp(0.0, max_x);
+                let right = (x + w).clamp(0.0, max_x);
+                if right > left {
+                    hits.push(Hit { rect: Rect::new(left, top, right - left, h), action: Action::OpenAncestor(k) });
+                }
+            }
+            if x + w + step > 0.0 && x + w < max_x {
+                arrow(&mut c, t, x + w + m.dp(ARROW_GAP_DP), top + h / 2.0, p.arrow);
+            }
         }
         x += w + step;
     }
@@ -638,6 +649,29 @@ mod tests {
         let deep = strip(&t, &f, "根目录", "/data/media/0/Android/data/com.example.something.long/files/cache/images");
         let last = deep.hits.last().expect("the capsules before the folder shown");
         assert!(last.rect.x + last.rect.w < t.m.w as f32, "the end shows");
-        assert!(deep.hits[0].rect.x < 0.0, "the start runs off the left edge");
+        assert_ne!(deep.hits[0].action, Action::OpenAncestor(0), "off-screen start capsules are omitted");
+        assert!(
+            deep.hits.iter().all(|h| h.rect.x >= 0.0 && h.rect.w > 0.0 && h.rect.x + h.rect.w <= t.m.w as f32),
+            "every retained hit rect is clipped to the strip: {:?}",
+            deep.hits
+        );
+    }
+
+    #[test]
+    fn name_lines_respects_width_when_extension_leaves_no_room_for_ellipsis() {
+        let f = crate::font::bundled();
+        let c = Canvas::new(0, 0);
+        let px = 40.0;
+        let ext = ".superlongextension";
+        let ext_w = c.text_width(&f.heading, ext, px);
+        let ell_w = c.text_width(&f.heading, "…", px);
+        // Tight enough that `width(ext) < w` yet `width(ext) + width("…") > w`.
+        let w = ext_w + ell_w * 0.5;
+        let name = format!("{}{ext}", "a".repeat(60));
+        let lines = name_lines(&f.heading, px, &name, w);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert!(c.text_width(&f.heading, line, px) <= w + 1e-3, "{line:?} exceeds {w}");
+        }
     }
 }

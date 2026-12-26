@@ -17,7 +17,7 @@ pub(super) fn sidebar_section(screen: Screen, of_restore: bool) -> Option<Screen
         Screen::Restore | Screen::RestoreBackup => Some(Screen::Restore),
         Screen::Mount => Some(Screen::Mount),
         Screen::Decrypt => Some(Screen::Decrypt),
-        Screen::Wipe | Screen::FactoryReset | Screen::Erase => Some(Screen::Wipe),
+        Screen::Wipe | Screen::FactoryReset | Screen::FormatData | Screen::Erase => Some(Screen::Wipe),
         Screen::Advanced
         | Screen::Files
         | Screen::FileInfo
@@ -35,7 +35,8 @@ pub(super) fn sidebar_section(screen: Screen, of_restore: bool) -> Option<Screen
         | Screen::Filesystems
         | Screen::Filesystem
         | Screen::PartWork
-        | Screen::Logs => Some(Screen::Advanced),
+        | Screen::Logs
+        | Screen::KsuLkm => Some(Screen::Advanced),
         Screen::Settings
         | Screen::ScreenOff
         | Screen::Language
@@ -326,12 +327,14 @@ impl App {
         if let (Some(press), None) = (sp.row_press.filter(|p| now >= p.rise), &sp.row_art) {
             let page = &sp.frame.as_ref().expect("rendered above").canvas;
             let (x, y, rw, rh) = row_part(press.rect, page);
-            let pressed = t.pressed();
-            let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
-            let cx = Ctx { t: &pressed, f, info, state, term, band: Some(band) };
-            let down = pages::home_with_active(&cx, desired_active).canvas;
-            assert_eq!((down.w, down.h), (page.w, page.h), "a sidebar row held down lays out identically");
-            sp.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
+            if rw > 0 && rh > 0 {
+                let pressed = t.pressed();
+                let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
+                let cx = Ctx { t: &pressed, f, info, state, term, band: Some(band) };
+                let down = pages::home_with_active(&cx, desired_active).canvas;
+                assert_eq!((down.w, down.h), (page.w, page.h), "a sidebar row held down lays out identically");
+                sp.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
+            }
         }
 
         let bar_level = sp.bar.level(now);

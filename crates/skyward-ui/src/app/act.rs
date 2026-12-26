@@ -7,6 +7,9 @@ impl App {
         let l = self.state.lang;
         match action {
             Action::Open(s) => {
+                if s == Screen::Install && self.screen() == Screen::Installing && matches!(self.state.install, Install::Finished { .. }) {
+                    self.state.install = Install::Idle;
+                }
                 if s == Screen::Search && self.screen() == Screen::Home && !self.split_active() {
                     if let Some((rest, _)) = self.seek.take() {
                         self.top_mut().1 = rest;
@@ -37,39 +40,20 @@ impl App {
                     self.go_home();
                 }
             }
-            Action::Back | Action::CloseSearch => {
-                if self.state.custom_screen.take().is_some() {
-                    self.state.confirm = 0.0;
-                    self.settle_page();
-                    self.refresh();
-                    return Vec::new();
-                }
-                return self.back(now);
-            }
-            Action::CloseCustomScreen => {
-                self.state.custom_screen = None;
-                self.state.confirm = 0.0;
-                self.settle_page();
-                self.refresh();
-            }
+            Action::Back | Action::CloseSearch | Action::CloseCustomScreen => return self.back(now),
             Action::OpenFormatData => {
-                self.state.custom_screen = Some(CustomScreen::FormatData);
-                self.state.confirm = 0.0;
-                self.settle_page();
-                self.refresh();
+                self.open(Screen::FormatData);
+                return self.arrive_at(Screen::FormatData);
             }
             Action::OpenKsuLkm => {
-                if let Some(slot) = self.state.next_slot {
-                    self.state.ksu_slot_b = slot == skyward_vab::Slot::B;
-                }
-                self.state.custom_screen = Some(CustomScreen::KsuLkm);
-                self.state.confirm = 0.0;
-                self.settle_page();
-                self.refresh();
+                self.open(Screen::KsuLkm);
+                return self.arrive_at(Screen::KsuLkm);
             }
             Action::SelectKsuSlot(slot_b) => {
-                self.state.ksu_slot_b = slot_b;
-                self.refresh();
+                if !self.state.ksu_patching {
+                    self.state.ksu_slot_b = slot_b;
+                    self.refresh();
+                }
             }
             Action::ToggleFstabPart(idx) => {
                 if let Some(part) = self.state.fstab_partitions.get_mut(idx) {
@@ -90,7 +74,7 @@ impl App {
                 }
             }
             Action::Toggle(Switch::Wlan) => {
-                let w = self.state.wlan.as_mut().expect("the WLAN switch shows on a phone whose WLAN is brought up");
+                let Some(w) = self.state.wlan.as_mut() else { return Vec::new() };
                 let on = matches!(w.power, Power::Off | Power::Failed(_));
                 *w = Wlan { power: if on { Power::Starting } else { Power::Off }, ..Wlan::default() };
                 self.state.wlan_on = on;
@@ -141,13 +125,15 @@ impl App {
                 if self.state.mount_failure.take().is_some() {
                     self.refresh();
                 }
-                let row = &self.state.mounts.as_ref().expect("a partition toggled is one the page lists")[i];
+                let Ok(mounts) = &self.state.mounts else { return Vec::new() };
+                let Some(row) = mounts.get(i) else { return Vec::new() };
                 let base = row.base.clone();
                 return vec![if row.mounted { Effect::Unmount(base) } else { Effect::Mount(base) }];
             }
             Action::RebootTarget(i) => {
+                let Some(&target) = TARGETS.get(i) else { return Vec::new() };
                 self.state.reboot = i;
-                let which = reboot_confirm(TARGETS[i]);
+                let which = reboot_confirm(target);
                 if which == Confirm::Edl {
                     self.bring = Some((Action::Confirm(which), Some(now)));
                 }
@@ -179,7 +165,7 @@ impl App {
             },
             Action::FlashPartition(k) => {
                 if let Install::Choosing(choice) = &mut self.state.install
-                    && choice.partitions[k].fits
+                    && choice.partitions.get(k).is_some_and(|p| p.fits)
                 {
                     choice.partition = Some(k);
                     self.refresh();
@@ -192,7 +178,9 @@ impl App {
                 }
             }
             Action::SystemSize(k) => {
-                if let Install::SystemChoosing(choice) = &mut self.state.install {
+                if let Install::SystemChoosing(choice) = &mut self.state.install
+                    && k < choice.sizes.len()
+                {
                     choice.size = k;
                     self.refresh();
                 }
@@ -231,16 +219,19 @@ impl App {
                 self.open(if action == Action::NewFolder { Screen::NewFolder } else { Screen::NewFile });
             }
             Action::TickEntry(i) => {
-                let name = self.state.files.entry(i).name.clone();
-                let ticked = self.state.ticked.as_mut().expect("an entry is ticked while the folder has its entries ticked");
+                let Some(name) = self.state.files.entries.as_ref().ok().and_then(|e| e.get(i)).map(|e| e.name.clone()) else {
+                    return Vec::new();
+                };
+                let Some(ticked) = self.state.ticked.as_mut() else { return Vec::new() };
                 if !ticked.remove(&name) {
                     ticked.insert(name);
                 }
                 self.refresh();
             }
             Action::TickAll => {
-                let entries = self.state.files.entries.as_ref().expect("entries are ticked in a folder that was read");
-                let ticked = self.state.ticked.as_mut().expect("all are ticked while the folder has its entries ticked");
+                let (Ok(entries), Some(ticked)) = (&self.state.files.entries, self.state.ticked.as_mut()) else {
+                    return Vec::new();
+                };
                 if ticked.len() == entries.len() {
                     ticked.clear();
                 } else {
@@ -266,7 +257,7 @@ impl App {
                 }
             }
             Action::Paste => {
-                let clip = self.state.clip.clone().expect("only picked entries are pasted");
+                let Some(clip) = self.state.clip.clone() else { return Vec::new() };
                 let folder = std::path::Path::new(&self.state.files.path);
                 let named = |path: &String| file_name(path).unwrap_or_else(|| path.clone());
                 let staying = clip.op == FileOp::Move && clip.paths.iter().all(|p| std::path::Path::new(p).parent() == Some(folder));
@@ -285,24 +276,32 @@ impl App {
                 self.refresh();
             }
             Action::RenameEntry => {
-                self.state.new_name = self.state.file.as_ref().expect("the file page shows an entry").name.as_str().into();
+                let Some(file) = self.state.file.as_ref() else { return Vec::new() };
+                self.state.new_name = file.name.as_str().into();
                 self.state.layer = Layer::Letters;
                 self.open(Screen::Rename);
             }
-            Action::EditEntry => return vec![Effect::OpenText(self.entry_path())],
+            Action::EditEntry => {
+                if self.state.file.is_none() {
+                    return Vec::new();
+                }
+                return vec![Effect::OpenText(self.entry_path())];
+            }
             Action::InstallEntry => {
-                let size = self.state.file.as_ref().expect("the file page shows an entry").size;
+                let Some(file) = self.state.file.as_ref() else { return Vec::new() };
+                let size = file.size;
                 return self.install_opened(self.entry_path(), size, now);
             }
             Action::SaveText | Action::LeaveEditor { save: true } => {
+                let Some(ed) = self.state.editor.as_ref() else { return Vec::new() };
                 self.leaving_saved = action != Action::SaveText;
-                let ed = self.state.editor.as_ref().expect("the editor page shows a file");
                 return vec![Effect::SaveText { path: ed.path.clone(), bytes: ed.bytes() }];
             }
             Action::LeaveEditor { save: false } => self.leave_editor(),
             Action::OpenPermissions => self.open(Screen::Permissions),
             Action::ModeBit(bit) => {
-                let mode = self.state.file.as_ref().expect("the permissions page shows an entry").mode;
+                let Some(file) = self.state.file.as_ref() else { return Vec::new() };
+                let mode = file.mode;
                 return vec![Effect::SetMode { path: self.entry_path(), mode: (mode ^ bit) & 0o7777 }];
             }
             Action::AskDelete => {
@@ -311,7 +310,7 @@ impl App {
                 self.refresh();
             }
             Action::Resolve(choice) => {
-                let Clash { clip, into, taken, .. } = self.state.clash.take().expect("a choice answers a clash");
+                let Some(Clash { clip, into, taken, .. }) = self.state.clash.take() else { return Vec::new() };
                 self.leave(true);
                 self.stack.pop();
                 self.settle_page();
@@ -323,7 +322,7 @@ impl App {
                 return vec![Effect::Paste { op: clip.op, paths: clip.paths, into, clash: Some(choice) }];
             }
             Action::StopJob => {
-                let job = self.state.job.as_mut().expect("only work under way is stopped");
+                let Some(job) = self.state.job.as_mut() else { return Vec::new() };
                 if job.outcome.is_none() && !job.stopping {
                     job.stopping = true;
                     self.refresh();
@@ -331,7 +330,7 @@ impl App {
                 }
             }
             Action::StopRelabel => {
-                let job = self.state.relabel.as_mut().expect("only work under way is stopped");
+                let Some(job) = self.state.relabel.as_mut() else { return Vec::new() };
                 if job.outcome.is_none() && !job.stopping {
                     job.stopping = true;
                     self.refresh();
@@ -344,10 +343,13 @@ impl App {
                 self.open(Screen::Filesystem);
             }
             Action::ChooseFs(choice) => {
-                let row = self.fs_row().expect("the page of a partition shows one that was read");
+                let Some(row) = self.fs_row() else { return Vec::new() };
                 let action = match choice {
                     FsChoice::Repair => FsAction::Repair,
-                    FsChoice::Remake(k) => FsAction::Remake(row.others[k].clone()),
+                    FsChoice::Remake(k) => {
+                        let Some(fs) = row.others.get(k) else { return Vec::new() };
+                        FsAction::Remake(fs.clone())
+                    }
                 };
                 self.state.fs_action = action;
                 self.refresh();
@@ -375,27 +377,29 @@ impl App {
                 self.refresh();
             }
             Action::OpenBackup(i) => {
-                let entry = self.state.backups[i].clone();
+                let Some(entry) = self.state.backups.get(i).cloned() else { return Vec::new() };
                 let parts = entry.held.as_ref().map_or([false; 5], |h| h.parts);
                 self.state.restore = Some((entry, parts));
                 self.state.asking_delete = false;
                 self.open(Screen::RestoreBackup);
             }
             Action::RestorePart(k) => {
-                let (_, parts) = self.state.restore.as_mut().expect("the restore page shows a backup");
-                parts[k].toggle();
-                self.refresh();
+                let Some((_, parts)) = self.state.restore.as_mut() else { return Vec::new() };
+                if let Some(p) = parts.get_mut(k) {
+                    p.toggle();
+                    self.refresh();
+                }
             }
             Action::NameBackup(field) => self.name_backup(field),
             Action::TypeIntoBackup(field) => {
-                let naming = self.state.naming.as_mut().expect("the fields are on the page that names a backup");
+                let Some(naming) = self.state.naming.as_mut() else { return Vec::new() };
                 if naming.field != field {
                     naming.field = field;
                     self.refresh();
                 }
             }
             Action::StopBackup => {
-                let job = self.state.backup_job.as_mut().expect("only work under way is stopped");
+                let Some(job) = self.state.backup_job.as_mut() else { return Vec::new() };
                 if job.outcome.is_none() && !job.stopping {
                     job.stopping = true;
                     self.refresh();
@@ -444,7 +448,9 @@ impl App {
                 self.refresh();
             }
             Action::OpenEntry(i) => {
-                let entry = self.state.files.entry(i).clone();
+                let Some(entry) = self.state.files.entries.as_ref().ok().and_then(|e| e.get(i)).cloned() else {
+                    return Vec::new();
+                };
                 match entry.kind {
                     FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => {
                         let scroll = self.top().1;
@@ -477,9 +483,11 @@ impl App {
             }
             Action::ChooseEntry(i) => {
                 let screen = self.screen();
-                let Screen::Choose(place) = screen else { unreachable!("only a place's folder is chosen in") };
+                let Screen::Choose(place) = screen else { return Vec::new() };
                 let folder = self.state.folder(screen);
-                let entry = folder.entry(i).clone();
+                let Some(entry) = folder.entries.as_ref().ok().and_then(|e| e.get(i)).cloned() else {
+                    return Vec::new();
+                };
                 let path = folder.inside(&entry.name);
                 match entry.kind {
                     FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => {
@@ -488,7 +496,7 @@ impl App {
                         return vec![Effect::ReadPlace(place, path)];
                     }
                     FileKind::File | FileKind::Link { folder: false, .. } => return self.install_file(place, path, entry.size, now),
-                    FileKind::Special => unreachable!("a place lists no special files"),
+                    FileKind::Special => return Vec::new(),
                 }
             }
             Action::OpenAncestor(depth) => {
@@ -501,7 +509,7 @@ impl App {
                 }
             }
             Action::JoinNetwork(i) => {
-                let w = self.state.wlan.as_ref().expect("networks show on a phone whose WLAN is brought up");
+                let Some(w) = self.state.wlan.as_ref() else { return Vec::new() };
                 let Some(network) = w.networks.get(i).cloned() else { return Vec::new() };
                 if w.joined.as_ref().is_some_and(|j| j.ssid == network.ssid) {
                     return self.act(Action::OpenJoined, now);
@@ -516,7 +524,7 @@ impl App {
                 }
             }
             Action::NetworkDetails(i) => {
-                let w = self.state.wlan.as_ref().expect("networks show on a phone whose WLAN is brought up");
+                let Some(w) = self.state.wlan.as_ref() else { return Vec::new() };
                 let Some(network) = w.networks.get(i).cloned() else { return Vec::new() };
                 self.state.details = Some(network);
                 self.open(Screen::WlanNetwork);
@@ -528,7 +536,7 @@ impl App {
                 self.open(Screen::WlanNetwork);
             }
             Action::OpenJoined | Action::JoinedDetails => {
-                let w = self.state.wlan.as_ref().expect("a network is chosen on a phone whose WLAN is brought up");
+                let Some(w) = self.state.wlan.as_ref() else { return Vec::new() };
                 let Some(j) = w.joined.clone() else { return Vec::new() };
                 let found = w.networks.iter().find(|n| n.ssid == j.ssid).cloned();
                 let network = found.unwrap_or(Network {
@@ -547,7 +555,7 @@ impl App {
                 }
             }
             Action::LeaveNetwork => {
-                let w = self.state.wlan.as_ref().expect("a network is left on a phone whose WLAN is brought up");
+                let Some(w) = self.state.wlan.as_ref() else { return Vec::new() };
                 let Some(ssid) = w.joined.as_ref().map(|j| j.ssid.clone()) else { return Vec::new() };
                 if !self.state.left.contains(&ssid) {
                     self.state.left.push(ssid);
@@ -558,8 +566,10 @@ impl App {
                 return fx;
             }
             Action::ForgetNetwork => {
-                let ssid = self.state.details.as_ref().expect("a network is forgotten on its details page").ssid.clone();
-                let w = self.state.wlan.as_ref().expect("a network is forgotten on a phone whose WLAN is brought up");
+                let (Some(details), Some(w)) = (self.state.details.as_ref(), self.state.wlan.as_ref()) else {
+                    return Vec::new();
+                };
+                let ssid = details.ssid.clone();
                 let joined = w.joined.as_ref().is_some_and(|j| j.ssid == ssid);
                 self.state.saved.forget(&ssid);
                 self.state.left.retain(|left| *left != ssid);
@@ -579,20 +589,21 @@ impl App {
                 self.open(Screen::WlanAdd);
             }
             Action::TypeInto(field) => {
-                let a = self.state.adding.as_mut().expect("the fields are on the page that adds a network");
+                let Some(a) = self.state.adding.as_mut() else { return Vec::new() };
                 if a.field != field {
                     a.field = field;
                     self.refresh();
                 }
             }
             Action::ChooseSecurity => {
-                self.state.adding.as_mut().expect("the protection is on the page that adds a network").choosing = true;
+                let Some(a) = self.state.adding.as_mut() else { return Vec::new() };
+                a.choosing = true;
                 self.row_press = None;
                 self.row_art = None;
                 self.refresh();
             }
             Action::PickSecurity(security) => {
-                let a = self.state.adding.as_mut().expect("the protections open on the page that adds a network");
+                let Some(a) = self.state.adding.as_mut() else { return Vec::new() };
                 a.security = security;
                 a.choosing = false;
                 if !security.password() {
@@ -602,13 +613,18 @@ impl App {
             }
             Action::Caret => {}
             Action::CloseChoices => {
-                self.state.adding.as_mut().expect("the protections open on the page that adds a network").choosing = false;
+                let Some(a) = self.state.adding.as_mut() else { return Vec::new() };
+                a.choosing = false;
                 self.refresh();
             }
             Action::CheckUpdate => {
                 if !self.state.online() {
-                    self.open(Screen::Wlan);
-                    return self.arrive_at(Screen::Wlan);
+                    if self.state.offers(Screen::Wlan) {
+                        self.open(Screen::Wlan);
+                        return self.arrive_at(Screen::Wlan);
+                    }
+                    self.say(l.pick(texts::update::WLAN_FIRST), now);
+                    return Vec::new();
                 }
                 if self.state.check != Check::Asking {
                     self.state.check = Check::Asking;
@@ -617,14 +633,18 @@ impl App {
                 }
             }
             Action::Download => {
-                let release = self.state.newest().expect("the download is offered for the newest system").clone();
+                let Some(release) = self.state.newest().cloned() else { return Vec::new() };
                 if !self.state.data.storage_open() {
                     self.open(Screen::Decrypt);
                     return self.arrive_at(Screen::Decrypt);
                 }
                 if !self.state.online() {
-                    self.open(Screen::Wlan);
-                    return self.arrive_at(Screen::Wlan);
+                    if self.state.offers(Screen::Wlan) {
+                        self.open(Screen::Wlan);
+                        return self.arrive_at(Screen::Wlan);
+                    }
+                    self.say(l.pick(texts::update::WLAN_FIRST), now);
+                    return Vec::new();
                 }
                 if !self.state.downloading() {
                     self.state.download = Some(DownloadJob { progress: None, rate: 0, waiting: false, outcome: None, stopping: false });
@@ -633,7 +653,7 @@ impl App {
                 }
             }
             Action::StopDownload => {
-                let job = self.state.download.as_mut().expect("only a download under way is stopped");
+                let Some(job) = self.state.download.as_mut() else { return Vec::new() };
                 if job.outcome.is_none() && !job.stopping {
                     job.stopping = true;
                     self.refresh();
@@ -641,14 +661,18 @@ impl App {
                 }
             }
             Action::InstallDownloaded => {
-                let name = self.state.newest().expect("the package installed is the newest system's").name.clone();
-                let Have::Whole(size) = self.state.have else { unreachable!("only a whole package is offered to install") };
+                let Some(name) = self.state.newest().map(|r| r.name.clone()) else { return Vec::new() };
+                let Have::Whole(size) = self.state.have else { return Vec::new() };
                 return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
             }
             Action::CheckSkyward => {
                 if !self.state.online() {
-                    self.open(Screen::Wlan);
-                    return self.arrive_at(Screen::Wlan);
+                    if self.state.offers(Screen::Wlan) {
+                        self.open(Screen::Wlan);
+                        return self.arrive_at(Screen::Wlan);
+                    }
+                    self.say(l.pick(texts::update::WLAN_FIRST), now);
+                    return Vec::new();
                 }
                 if self.state.skyward_check != SkywardCheck::Asking {
                     self.state.skyward_check = SkywardCheck::Asking;
@@ -657,10 +681,16 @@ impl App {
                 }
             }
             Action::UpdateSkyward => {
-                let build = self.state.skyward_newest().and_then(|n| n.build.clone()).expect("the update is offered for the newest release's build");
+                let Some(build) = self.state.skyward_newest().and_then(|n| n.build.clone()) else {
+                    return Vec::new();
+                };
                 if !self.state.online() {
-                    self.open(Screen::Wlan);
-                    return self.arrive_at(Screen::Wlan);
+                    if self.state.offers(Screen::Wlan) {
+                        self.open(Screen::Wlan);
+                        return self.arrive_at(Screen::Wlan);
+                    }
+                    self.say(l.pick(texts::update::WLAN_FIRST), now);
+                    return Vec::new();
                 }
                 if !matches!(self.state.install, Install::Idle | Install::Finished { .. }) {
                     self.say(l.pick(INSTALL_UNFINISHED), now);
@@ -673,7 +703,7 @@ impl App {
                 }
             }
             Action::StopSkywardUpdate => {
-                let job = self.state.skyward_job.as_mut().expect("only an update under way is stopped");
+                let Some(job) = self.state.skyward_job.as_mut() else { return Vec::new() };
                 if job.outcome.is_none() && !job.stopping && !matches!(job.stage, Some(SkywardStage::Write { .. })) {
                     job.stopping = true;
                     self.refresh();
@@ -847,8 +877,7 @@ impl App {
                     fx.push(Effect::Reboot(target));
                 }
             }
-            Confirm::Wipe if self.state.custom_screen == Some(CustomScreen::FormatData) => {
-                self.state.custom_screen = None;
+            Confirm::FormatData => {
                 self.state.pending_requests.push(RuntimeRequest::FormatData);
                 self.refresh();
             }
@@ -866,11 +895,23 @@ impl App {
                     self.refresh();
                 }
             }
-            Confirm::RunScript if self.state.custom_screen == Some(CustomScreen::KsuLkm) => {
-                let slot_b = self.state.ksu_slot_b;
-                self.state.custom_screen = None;
-                self.state.pending_requests.push(RuntimeRequest::InstallKsuLkm { slot_b });
-                self.refresh();
+            Confirm::PatchKsu => {
+                if self.state.ksu_patching {
+                    self.say(
+                        l.among("正在修补引导分区，请等待完成", "正在修補引導分區，請等待完成", "Patching boot partition; please wait"),
+                        now,
+                    );
+                } else if !self.state.ksu_builtin_ready && self.state.ksu_detected_lkm.is_none() {
+                    self.say(
+                        l.among("未检测到内置 KernelSU 模块", "未偵測到內建 KernelSU 模組", "Built-in KernelSU module not found"),
+                        now,
+                    );
+                } else {
+                    let slot_b = self.state.ksu_slot_b;
+                    self.state.ksu_result = None;
+                    self.state.pending_requests.push(RuntimeRequest::InstallKsuLkm { slot_b });
+                    self.refresh();
+                }
             }
             Confirm::RunScript => {
                 if self.state.install == Install::ConfirmingScript {
@@ -905,7 +946,7 @@ impl App {
                 }
             }
             Confirm::Restore => {
-                let (entry, parts) = self.state.restore.as_ref().expect("the restore page shows a backup");
+                let Some((entry, parts)) = self.state.restore.as_ref() else { return fx };
                 let restore = Effect::Restore { place: entry.place, name: entry.name.clone(), parts: *parts };
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
                 if !parts.contains(&true) {

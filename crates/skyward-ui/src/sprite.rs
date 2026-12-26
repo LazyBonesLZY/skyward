@@ -34,7 +34,7 @@ impl Sprite {
     /// the passes down the sprite run along whole rows at a time.
     pub fn blurred(&self, radius: f32) -> Sprite {
         let half = (radius / 2.0).round() as usize;
-        if half == 0 {
+        if half == 0 || self.w == 0 || self.h == 0 {
             return self.clone();
         }
         let (w, h) = (self.w as usize, self.h as usize);
@@ -76,9 +76,10 @@ impl Sprite {
     /// `color` at `alpha` of its strength, over an opaque canvas.
     pub fn draw(&self, c: &mut Canvas, dx: f32, dy: f32, color: Rgba, alpha: f32) {
         assert!(c.whole(), "a sprite is drawn on a canvas holding all its rows");
-        if alpha <= 0.0 {
+        if alpha.is_nan() || alpha <= 0.0 {
             return;
         }
+        let alpha = alpha.clamp(0.0, 1.0);
         let (ox, oy) = ((self.x + dx).round() as i32, (self.y + dy).round() as i32);
         let (w, cw) = (self.w as i32, c.w as i32);
         // Strength 0 to 256, so mixing divides by a shift.
@@ -116,9 +117,10 @@ impl Sprite {
         }
         assert!(c.whole(), "a sprite is drawn on a canvas holding all its rows");
         let Some((x0, y0, x1, y1)) = self.bounds(dx, dy, scale, c.w as usize, c.h as usize) else { return };
-        if alpha <= 0.0 {
+        if alpha.is_nan() || alpha <= 0.0 {
             return;
         }
+        let alpha = alpha.clamp(0.0, 1.0);
         let strength = (alpha * color.a as f32 / 255.0 * 256.0).round() as u32;
         let ink = [color.r as u32, color.g as u32, color.b as u32];
         let row = c.w as usize * 4;
@@ -165,7 +167,9 @@ impl Sprite {
                 let from = x0 as i64 - left as i64;
                 let a = (-from).clamp(0, out.len() as i64) as usize;
                 let b = (w as i64 - from).clamp(a as i64, out.len() as i64) as usize;
-                out[a..b].copy_from_slice(&src[(from + a as i64) as usize..(from + b as i64) as usize]);
+                if a < b {
+                    out[a..b].copy_from_slice(&src[(from + a as i64) as usize..(from + b as i64) as usize]);
+                }
             }
             return;
         }
@@ -275,5 +279,41 @@ mod tests {
         s.draw_scaled(&mut c, 0.0, 0.0, 0.5, Rgba::rgb(255, 0, 0), 1.0);
         assert_eq!(red(&c, 30, 40), 0, "the centre stays");
         assert_eq!(red(&c, 26, 40), 255, "the edge pulls in");
+    }
+
+    #[test]
+    fn blurring_zero_sized_sprite_returns_empty_clone() {
+        let empty_w = Sprite { w: 0, h: 4, cov: Vec::new(), x: 0.0, y: 0.0 };
+        assert_eq!(empty_w.blurred(8.0), empty_w);
+        let empty_h = Sprite { w: 4, h: 0, cov: Vec::new(), x: 0.0, y: 0.0 };
+        assert_eq!(empty_h.blurred(8.0), empty_h);
+    }
+
+    #[test]
+    fn cover_row_at_unit_scale_handles_non_overlapping_and_empty_sprites() {
+        let s = dot();
+        let mut out = [9u8; 8];
+        s.cover_row(0.0, 0.0, 1.0, 35, 100, &mut out);
+        assert_eq!(out, [0; 8], "past right edge");
+        out = [9u8; 8];
+        s.cover_row(0.0, 0.0, 1.0, 35, 0, &mut out);
+        assert_eq!(out, [0; 8], "left of sprite");
+        let empty = Sprite { w: 0, h: 10, cov: Vec::new(), x: 0.0, y: 0.0 };
+        out = [9u8; 8];
+        empty.cover_row(0.0, 0.0, 1.0, 2, 0, &mut out);
+        assert_eq!(out, [0; 8], "zero-width sprite");
+    }
+
+    #[test]
+    fn drawing_clamps_alpha_above_one() {
+        let s = dot();
+        let (mut expected, mut over) = (white(80, 80), white(80, 80));
+        s.draw(&mut expected, 0.0, 0.0, Rgba::rgb(255, 0, 0), 1.0);
+        s.draw(&mut over, 0.0, 0.0, Rgba::rgb(255, 0, 0), 1.8);
+        assert_eq!(over.data, expected.data);
+        let (mut expected_scaled, mut over_scaled) = (white(80, 80), white(80, 80));
+        s.draw_scaled(&mut expected_scaled, 0.0, 0.0, 0.5, Rgba::rgb(255, 0, 0), 1.0);
+        s.draw_scaled(&mut over_scaled, 0.0, 0.0, 0.5, Rgba::rgb(255, 0, 0), 1.8);
+        assert_eq!(over_scaled.data, expected_scaled.data);
     }
 }

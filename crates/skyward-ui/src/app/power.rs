@@ -56,6 +56,13 @@ impl App {
             self.charging = Some(Charging { since: now, shown, dark_after: dark });
             self.let_keys_go();
             self.dirty = true;
+        } else if self.charging.is_some() {
+            if self.display_on {
+                self.dismiss_charging(now);
+            } else {
+                self.end_charging();
+            }
+            self.dirty = true;
         }
         if self.display_on {
             self.stir(now);

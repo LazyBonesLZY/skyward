@@ -6,6 +6,7 @@
 //! endings it had and every byte it held that is not text.
 
 use crate::line::Line;
+use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 
 mod view;
@@ -14,6 +15,9 @@ pub use view::*;
 
 /// The most of a file the editor takes.
 pub const MAX_BYTES: u64 = 16 << 20;
+
+/// The most bytes of removed and inserted text kept in undo/redo history.
+const MAX_UNDO_BYTES: usize = 16 << 20;
 
 /// The columns from one tab stop to the next.
 const TAB: usize = 4;
@@ -135,6 +139,54 @@ struct Change {
     rev: (u64, u64),
 }
 
+impl Change {
+    fn bytes(&self) -> usize {
+        self.removed.len() + self.inserted.len()
+    }
+}
+
+/// Bounded undo/redo stack that evicts the oldest entries once total payload
+/// bytes exceed [`MAX_UNDO_BYTES`].
+#[derive(Clone, Debug, Default, PartialEq)]
+struct History {
+    entries: VecDeque<Change>,
+    bytes: usize,
+}
+
+impl History {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn push(&mut self, change: Change) {
+        self.bytes += change.bytes();
+        self.entries.push_back(change);
+        self.trim();
+    }
+
+    fn pop(&mut self) -> Option<Change> {
+        let change = self.entries.pop_back()?;
+        self.bytes -= change.bytes();
+        Some(change)
+    }
+
+    fn trim(&mut self) {
+        while self.bytes > MAX_UNDO_BYTES && self.entries.len() > 1 {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes -= old.bytes();
+            }
+        }
+        if self.bytes > MAX_UNDO_BYTES {
+            self.clear();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Editor {
     /// Where the file is.
@@ -167,8 +219,8 @@ pub struct Editor {
     /// The first row in view, and how many the view shows.
     top: usize,
     view: usize,
-    undo: Vec<Change>,
-    redo: Vec<Change>,
+    undo: History,
+    redo: History,
     /// The revision the text stands at, the one it was read or last saved
     /// at, and the next a change takes.
     rev: u64,
@@ -309,8 +361,8 @@ impl Editor {
             anchor: None,
             top: 0,
             view,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: History::default(),
+            redo: History::default(),
             rev: 0,
             saved: 0,
             next: 1,
@@ -324,9 +376,13 @@ impl Editor {
         ed
     }
 
+    fn effective_gutter(&self) -> usize {
+        gutter(self.lines.len()).min(self.width.saturating_sub(1))
+    }
+
     /// Wrap every line again, at the width the line numbers leave.
     fn rewrap(&mut self) {
-        self.gutter = gutter(self.lines.len());
+        self.gutter = self.effective_gutter();
         self.cols = self.width.saturating_sub(self.gutter).max(1);
         self.rows = self.lines.iter().map(|l| breaks(l, self.cols).len()).collect();
     }
@@ -562,7 +618,7 @@ impl Editor {
         let rows: Vec<usize> = put.iter().map(|l| breaks(l, self.cols).len()).collect();
         self.lines.splice(from.0..=to.0, put);
         self.rows.splice(from.0..=to.0, rows);
-        if gutter(self.lines.len()) != self.gutter {
+        if self.effective_gutter() != self.gutter {
             self.rewrap();
         }
         end
@@ -606,19 +662,28 @@ impl Editor {
                     Kind::Other => false,
                 }
         };
-        match self.undo.last_mut().filter(|last| self.join && joins(last)) {
+        match self.undo.entries.back_mut().filter(|last| self.join && joins(last)) {
             Some(last) => {
-                match kind {
-                    Kind::Typed => last.inserted.push_str(text),
+                let added = match kind {
+                    Kind::Typed => {
+                        last.inserted.push_str(text);
+                        text.len()
+                    }
                     Kind::Erased => {
                         last.removed.insert_str(0, &removed);
                         last.at = from;
+                        removed.len()
                     }
-                    Kind::Deleted => last.removed.push_str(&removed),
+                    Kind::Deleted => {
+                        last.removed.push_str(&removed);
+                        removed.len()
+                    }
                     Kind::Other => unreachable!("only typing joins"),
-                }
+                };
                 last.after = after;
                 last.rev.1 = rev;
+                self.undo.bytes += added;
+                self.undo.trim();
             }
             None => self.undo.push(Change { at: from, removed, inserted: text.to_string(), kind, before, after, rev: (self.rev, rev) }),
         }
@@ -1622,5 +1687,53 @@ mod tests {
         assert_eq!((ed.text().as_str(), ed.hit_selected()), ("a=1\nb=1\nc=1\n", Some(0)), "with none selected, the next is");
         ed.bar_typed(Some('z'));
         assert_eq!((ed.replace(), ed.replace_all()), (false, 0));
+    }
+
+    #[test]
+    fn undo_history_evicts_oldest_entries_beyond_byte_cap() {
+        let mut ed = Editor::new("/a".into(), "", 40, 10);
+        let chunk = "x".repeat(6 << 20);
+        ed.paste(&chunk);
+        assert_eq!(ed.undo.entries.len(), 1);
+        assert_eq!(ed.undo.bytes, 6 << 20);
+        ed.select_all();
+        ed.cut();
+        assert_eq!(ed.undo.entries.len(), 2);
+        assert_eq!(ed.undo.bytes, 12 << 20);
+        // Third 6 MiB change pushes total to 18 MiB > 16 MiB, evicting the oldest.
+        ed.paste(&chunk);
+        assert_eq!(ed.undo.entries.len(), 2);
+        assert_eq!(ed.undo.bytes, 12 << 20);
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "");
+        assert!(ed.undo());
+        assert_eq!(ed.text().len(), 6 << 20);
+        assert!(!ed.undo(), "the oldest entry was evicted");
+
+        // A single snapshot exceeding the full budget is dropped cleanly.
+        let mut h = History::default();
+        let mark = Mark { cursor: (0, 0), anchor: None };
+        h.push(Change {
+            at: (0, 0),
+            removed: String::new(),
+            inserted: "a".repeat(MAX_UNDO_BYTES + 1),
+            kind: Kind::Other,
+            before: mark,
+            after: mark,
+            rev: (0, 1),
+        });
+        assert!(h.is_empty() && h.bytes == 0);
+    }
+
+    #[test]
+    fn narrow_width_keeps_gutter_plus_cols_invariant() {
+        let many = "ab\n".repeat(150);
+        for width in 1..=6 {
+            let ed = Editor::new("/a".into(), &many, width, 10);
+            assert!(ed.cols() >= 1, "width={width}");
+            assert_eq!(ed.gutter() + ed.cols(), width, "width={width}");
+        }
+        let zero = Editor::new("/a".into(), &many, 0, 10);
+        assert_eq!((zero.gutter(), zero.cols()), (0, 1));
     }
 }

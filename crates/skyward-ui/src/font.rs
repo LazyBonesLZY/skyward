@@ -36,6 +36,10 @@ pub(crate) const SUBPIXELS: f32 = 4.0;
 /// anew.
 const GLYPHS_KEPT: usize = 16_384;
 
+/// So many em-size ink extents at the most are kept; past that, they are
+/// measured anew.
+const INKS_KEPT: usize = 128;
+
 #[derive(Default)]
 struct Known {
     /// Each character's glyph and advance, unscaled.
@@ -104,11 +108,16 @@ impl Face {
     /// baseline (negative is above). Rows centre text on this, as the stock
     /// settings do.
     pub fn ink(&self, em_px: f32) -> (f32, f32) {
-        if let Some(&ink) = self.known.borrow().inks.get(&em_px.to_bits()) {
+        let key = em_px.to_bits();
+        if let Some(&ink) = self.known.borrow().inks.get(&key) {
             return ink;
         }
         let ink = self.bounds('中', em_px);
-        self.known.borrow_mut().inks.insert(em_px.to_bits(), ink);
+        let mut known = self.known.borrow_mut();
+        if known.inks.len() >= INKS_KEPT {
+            known.inks.clear();
+        }
+        known.inks.insert(key, ink);
         ink
     }
 

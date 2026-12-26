@@ -290,11 +290,16 @@ pub fn draw(c: &mut Canvas, t: &Theme, f: &Fonts, l: &Layout, ed: &Editor, look:
                 wash(a.max(start), b.min(end), past, picked);
             }
         }
-        if start == 0 {
+        if start == 0 && ed.gutter() > 1 {
             let number = (line + 1).to_string();
+            let digits = ed.gutter() - 1;
             let ink = if line == cursor_line { t.pal.text } else { faint };
-            let x = l.x0 + (ed.gutter() - 1 - number.len()) as f32 * l.cell;
-            c.text(&f.mono, &number, x, y - f.body.ink(l.px).0, l.px, ink, None);
+            if number.len() <= digits {
+                let x = l.x0 + (digits - number.len()) as f32 * l.cell;
+                c.text(&f.mono, &number, x, y - f.body.ink(l.px).0, l.px, ink, None);
+            } else {
+                c.text(&f.mono, &number, l.x0, y - f.body.ink(l.px).0, l.px, ink, Some(digits as f32 * l.cell));
+            }
         }
         text_row(c, t, f, l, x0, y, text);
     }
@@ -443,11 +448,14 @@ fn bubble(c: &mut Canvas, t: &Theme, f: &Fonts, l: &Layout, ed: &Editor, look: &
     };
     // The choices side by side, on as many lines as the card's width takes.
     let (px, pad, item_h, inset) = (m.sub_px, m.dp(BUBBLE_PAD_DP), m.dp(BUBBLE_H_DP), m.dp(6.0));
-    let room = l.card.w - inset * 2.0;
+    let room = (l.card.w - inset * 2.0).max(0.0);
+    if room <= 0.0 {
+        return;
+    }
     let mut lines: Vec<Vec<(EditAct, &str, f32)>> = vec![Vec::new()];
     let mut used = 0.0;
     for (act, name) in offered {
-        let w = c.text_width(&f.heading, name, px) + pad * 2.0;
+        let w = (c.text_width(&f.heading, name, px) + pad * 2.0).min(room);
         if used + w > room && used > 0.0 {
             lines.push(Vec::new());
             used = 0.0;
@@ -455,7 +463,7 @@ fn bubble(c: &mut Canvas, t: &Theme, f: &Fonts, l: &Layout, ed: &Editor, look: &
         lines.last_mut().expect("a line is there to add to").push((act, name, w));
         used += w;
     }
-    let w = lines.iter().map(|line| line.iter().map(|item| item.2).sum::<f32>()).fold(0.0, f32::max);
+    let w = lines.iter().map(|line| line.iter().map(|item| item.2).sum::<f32>()).fold(0.0f32, f32::max).min(room);
     let h = item_h * lines.len() as f32;
     let off = m.dp(BUBBLE_OFF_DP);
     let above = l.row_y(first) - off - h;
@@ -468,7 +476,9 @@ fn bubble(c: &mut Canvas, t: &Theme, f: &Fonts, l: &Layout, ed: &Editor, look: &
     } else {
         top
     };
-    let x = (mid - w / 2.0).clamp(l.card.x + inset, l.card.x + l.card.w - inset - w).round();
+    let lo = l.card.x + inset;
+    let hi = (l.card.x + l.card.w - inset - w).max(lo);
+    let x = (mid - w / 2.0).clamp(lo, hi).round();
     let y = y.round();
     let radius = m.dp(BUBBLE_RADIUS_DP);
     c.shadow_round_rect(x, y, w, h, radius, m.dp(BUBBLE_SHADOW_DP), t.pal.shadow.with_alpha(t.pal.shadow.a.saturating_mul(2)));
@@ -480,9 +490,11 @@ fn bubble(c: &mut Canvas, t: &Theme, f: &Fonts, l: &Layout, ed: &Editor, look: &
             let at = Rect::new(ix, iy, iw, item_h);
             if look.held.contains(&EditPart::Do(act)) {
                 let gap = m.dp(3.0);
-                c.fill_round_rect(at.x + gap, at.y + gap, at.w - gap * 2.0, at.h - gap * 2.0, radius - gap, over(t.pal.row_press, t.pal.popup));
+                if at.w > gap * 2.0 && at.h > gap * 2.0 {
+                    c.fill_round_rect(at.x + gap, at.y + gap, at.w - gap * 2.0, at.h - gap * 2.0, (radius - gap).max(0.0), over(t.pal.row_press, t.pal.popup));
+                }
             }
-            c.text_center(&f.heading, name, at.x + at.w / 2.0, at.y + at.h / 2.0, px, t.pal.text);
+            c.text_center_in(&f.heading, name, at.x + at.w / 2.0, at.y + at.h / 2.0, px, t.pal.text, (at.w - m.dp(8.0)).max(1.0));
             parts.push((at, EditPart::Do(act)));
             ix += iw;
         }
@@ -653,7 +665,7 @@ fn bar_button(c: &mut Canvas, t: &Theme, f: &Fonts, r: Rect, mark: Mark, held: b
             stroke([-5.5, -2.75, 0.0, 2.75]);
             stroke([0.0, 2.75, 5.5, -2.75]);
         }
-        Mark::Word(word) => c.text_center(&f.heading, word, cx, cy, m.sub_px, t.pal.text),
+        Mark::Word(word) => c.text_center_in(&f.heading, word, cx, cy, m.sub_px, t.pal.text, (r.w - m.dp(8.0)).max(1.0)),
     }
 }
 
@@ -685,15 +697,17 @@ fn draw_entry(c: &mut Canvas, t: &Theme, f: &Fonts, e: &Entry, x: f32, y: f32, c
     c.fill_round_rect(x, y, w, h, m.dp(KEY_RADIUS_DP), t.pal.card);
     if e.focused {
         let sw = m.dp(1.5);
-        c.stroke_round_rect(x + sw / 2.0, y + sw / 2.0, w - sw, h - sw, m.dp(KEY_RADIUS_DP) - sw / 2.0, sw, t.pal.accent);
+        if w > sw && h > sw {
+            c.stroke_round_rect(x + sw / 2.0, y + sw / 2.0, w - sw, h - sw, (m.dp(KEY_RADIUS_DP) - sw / 2.0).max(0.0), sw, t.pal.accent);
+        }
     }
     let (pad, px, cy) = (m.dp(12.0), m.dp(15.0), y + h / 2.0);
-    let mut room = w - pad * 2.0 - m.dp(4.0);
+    let mut room = (w - pad * 2.0 - m.dp(4.0)).max(0.0);
     if let Some((note, none)) = e.note {
         let nw = c.text_width(&f.value, note, m.label_px);
         let ink = if none { t.pal.danger } else { t.pal.value };
         c.text_vc(&f.value, note, x + w - pad - nw, cy, m.label_px, ink, None);
-        room -= nw + m.dp(8.0);
+        room = (room - nw - m.dp(8.0)).max(0.0);
     }
     let (shown, to_cursor) = widgets::field_text(&f.body, e.text, px, room);
     let (ink_top, ink_bottom) = f.body.ink(px);
@@ -704,7 +718,7 @@ fn draw_entry(c: &mut Canvas, t: &Theme, f: &Fonts, e: &Entry, x: f32, y: f32, c
         widgets::draw_caret(c, t, at);
     }
     if e.text.is_empty() {
-        c.text(&f.body, e.hint, x + pad, base, px, t.pal.placeholder, None);
+        c.text(&f.body, e.hint, x + pad, base, px, t.pal.placeholder, Some(room));
     } else {
         c.text(&f.body, shown, x + pad, base, px, t.pal.text, None);
     }
@@ -763,18 +777,34 @@ fn find_bar(
     let found = ed.hits().len();
     let count = format!("{}/{found}", ed.hit_selected().map_or(0, |k| k + 1));
     let note = (!query.is_empty()).then_some((count.as_str(), found == 0));
-    let find = Entry { at: Rect::new(left, y, x - left, h), text: query, hint: lang.pick(texts::editor::FIND), note, focused: field == Field::Query };
+    let find = Entry { at: Rect::new(left, y, (x - left).max(0.0), h), text: query, hint: lang.pick(texts::editor::FIND), note, focused: field == Field::Query };
     // What to put in its place.
     let (y, h) = key_row(t, l, 1);
-    let mut x = right;
-    for (word, act) in [(texts::editor::REPLACE_ALL, EditAct::ReplaceAll), (texts::editor::REPLACE, EditAct::Replace)] {
+    let total_w = (right - left).max(0.0);
+    let avail = (total_w - gap * 2.0).max(0.0);
+    let min_field = m.dp(100.0).min(avail * 0.5).max(total_w * 0.35).min(avail);
+    let words = [(texts::editor::REPLACE_ALL, EditAct::ReplaceAll), (texts::editor::REPLACE, EditAct::Replace)];
+    let labels = words.map(|(word, act)| {
         let word = lang.pick(word);
-        let w = word_width(c, t, f, word);
+        (word, word_width(c, t, f, word), act)
+    });
+    let natural_btns: f32 = labels.iter().map(|item| item.1).sum();
+    let max_btns = (avail - min_field).max(0.0);
+    let scale = if natural_btns > max_btns && natural_btns > 0.0 { max_btns / natural_btns } else { 1.0 };
+    let mut x = right;
+    for (word, natural_w, act) in labels {
+        let w = natural_w * scale;
         x -= w;
         button(c, x, y, w, h, Mark::Word(word), act);
         x -= gap;
     }
-    let put = Entry { at: Rect::new(left, y, x - left, h), text: with, hint: lang.pick(texts::editor::REPLACE_WITH), note: None, focused: field == Field::With };
+    let put = Entry {
+        at: Rect::new(left, y, (x - left).max(0.0), h),
+        text: with,
+        hint: lang.pick(texts::editor::REPLACE_WITH),
+        note: None,
+        focused: field == Field::With,
+    };
     parts.push((find.at, EditPart::Do(EditAct::Into(Field::Query))));
     parts.push((put.at, EditPart::Do(EditAct::Into(Field::With))));
     entries(c, t, f, [find, put])
@@ -807,6 +837,56 @@ fn goto_bar(
     bar_button(c, t, f, go, Mark::Word(word), look.held.contains(&EditPart::Do(EditAct::Go)));
     parts.push((go, EditPart::Do(EditAct::Go)));
     let range = format!("1–{}", ed.line_count());
-    let field = Entry { at: Rect::new(left, y, go.x - gap - left, h), text: line, hint: &range, note: None, focused: true };
+    let field = Entry { at: Rect::new(left, y, (go.x - gap - left).max(0.0), h), text: line, hint: &range, note: None, focused: true };
     entries(c, t, f, [field])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubble_and_find_bar_stay_within_a_narrow_160px_layout() {
+        let f = crate::font::bundled();
+        for (h, ppd) in [(800u32, 1.0f32), (1200u32, 2.0f32)] {
+            let t = Theme::light(160, h, ppd);
+            let cw = cell(&t, &f);
+
+            // Selection bubble with long actions (Select all) on a narrow card.
+            let lay = layout(&t, cw, Under::Nothing);
+            let mut ed = Editor::new("/etc/hosts".into(), "alpha beta gamma\nsecond line\n", lay.cols, lay.rows);
+            ed.select_word(0, 1.0);
+            ed.bubble = true;
+            let mut c = Canvas::filled(160, h, t.pal.bg);
+            let drawn = draw(&mut c, &t, &f, &lay, &ed, &Look { lang: Lang::En, held: &[], clip: true });
+            let actions: Vec<Rect> = drawn.parts.iter().filter_map(|&(r, p)| matches!(p, EditPart::Do(_)).then_some(r)).collect();
+            assert!(!actions.is_empty());
+            for r in actions {
+                assert!(r.x >= lay.card.x && r.x + r.w <= lay.card.x + lay.card.w + 1.0, "bubble action {r:?} outside {:?}", lay.card);
+            }
+
+            // Find/replace bar with long translations preserves Replace-With width.
+            let lay = layout(&t, cw, Under::Keys);
+            let mut ed = Editor::new("/etc/hosts".into(), "alpha beta\n", lay.cols, lay.rows);
+            ed.open_find();
+            for lang in [Lang::En, Lang::It] {
+                let mut c = Canvas::filled(160, h, t.pal.bg);
+                let drawn = draw(&mut c, &t, &f, &lay, &ed, &Look { lang, held: &[], clip: false });
+                let with_rect = drawn
+                    .parts
+                    .iter()
+                    .find_map(|&(r, p)| (p == EditPart::Do(EditAct::Into(Field::With))).then_some(r))
+                    .expect("replace-with input present");
+                assert!(
+                    with_rect.w >= lay.card.w * 0.35 - 1.0,
+                    "lang={lang:?} ppd={ppd}: replace-with too narrow: {with_rect:?} in {:?}",
+                    lay.card
+                );
+                for act in [EditAct::Replace, EditAct::ReplaceAll] {
+                    let btn = drawn.parts.iter().find_map(|&(r, p)| (p == EditPart::Do(act)).then_some(r)).expect("button present");
+                    assert!(btn.x >= t.m.margin - 0.5 && btn.x + btn.w <= t.m.w as f32 - t.m.margin + 0.5, "{act:?} {btn:?}");
+                }
+            }
+        }
+    }
 }

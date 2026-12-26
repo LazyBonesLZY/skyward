@@ -480,9 +480,9 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Wipe, W, H, PPD);
         tap_at(&mut app, &f, &i, Action::OpenFormatData, 1000);
-        assert_eq!(app.state.custom_screen, Some(CustomScreen::FormatData));
+        assert_eq!(app.screen(), Screen::FormatData);
         tap_at(&mut app, &f, &i, Action::CloseCustomScreen, 1100);
-        assert_eq!(app.state.custom_screen, None);
+        assert_eq!(app.screen(), Screen::Wipe);
 
         let mut app = App::new(Screen::Backup, W, H, PPD);
         app.state.backup = [false; 5];
@@ -515,8 +515,9 @@ mod tests {
         assert!(app.state.fstab_partitions.iter().all(|p| p.selected));
 
         let mut app = App::new(Screen::Advanced, W, H, PPD);
-        tap_at(&mut app, &f, &i, Action::OpenKsuLkm, 3000);
-        assert_eq!(app.state.custom_screen, Some(CustomScreen::KsuLkm));
+        let fx = tap_at(&mut app, &f, &i, Action::OpenKsuLkm, 3000);
+        assert_eq!(app.screen(), Screen::KsuLkm);
+        assert_eq!(fx, vec![Effect::ReadSlots], "opening KsuLkm requests fresh slot/KSU status");
         tap_at(&mut app, &f, &i, Action::SelectKsuSlot(true), 3100);
         assert!(app.state.ksu_slot_b);
     }
@@ -799,5 +800,82 @@ mod tests {
         assert_eq!(app.deadline(1000), Some(12_000));
         app.tick(15_000);
         assert!(!app.display_on());
+    }
+
+    #[test]
+    fn format_data_and_ksu_lkm_support_edge_back_split_view_confirm_labels_and_guards() {
+        let (f, i) = (fonts(), info());
+        // Edge-swipe back from FormatData pops back to Wipe (not stuck, not Home).
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        tap_at(&mut app, &f, &i, Action::Open(Screen::Wipe), 100);
+        tap_at(&mut app, &f, &i, Action::OpenFormatData, 200);
+        assert_eq!(app.screen(), Screen::FormatData);
+        app.frame(&f, &i);
+        let (fmt_label, fmt_danger) = pages::confirm_label(Confirm::FormatData, &app.state);
+        assert!(fmt_danger && fmt_label.contains("Data"), "FormatData keeps its red label: {fmt_label}");
+        app.touch(Touch::Down(0, 10.0, H as f32 / 2.0), &f, 300);
+        app.touch(Touch::Move(0, 120.0, H as f32 / 2.0), &f, 315);
+        app.touch(Touch::Move(0, 420.0, H as f32 / 2.0), &f, 330);
+        app.touch(Touch::Up(0), &f, 345);
+        assert_eq!(app.screen(), Screen::Wipe, "edge-swipe back leaves FormatData to Wipe");
+
+        // KsuLkm: hides confirm slider when LKM missing; shows blue label when ready; blocks back while patching.
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        tap_at(&mut app, &f, &i, Action::Open(Screen::Advanced), 400);
+        let fx = tap_at(&mut app, &f, &i, Action::OpenKsuLkm, 500);
+        assert_eq!(app.screen(), Screen::KsuLkm);
+        assert_eq!(fx, vec![Effect::ReadSlots]);
+        assert!(
+            app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Confirm(Confirm::PatchKsu)),
+            "slider hidden when built-in LKM is absent"
+        );
+        app.state.ksu_builtin_ready = true;
+        app.refresh();
+        assert!(
+            app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Confirm(Confirm::PatchKsu)),
+            "slider shown once built-in LKM is ready"
+        );
+        let (ksu_label, ksu_danger) = pages::confirm_label(Confirm::PatchKsu, &app.state);
+        assert!(!ksu_danger && ksu_label.contains("boot_a"), "PatchKsu keeps its blue slot label: {ksu_label}");
+
+        app.state.ksu_patching = true;
+        app.refresh();
+        assert!(!app.frame(&f, &i).back, "back arrow hidden while patching");
+        app.act(Action::Back, 600);
+        assert_eq!(app.screen(), Screen::KsuLkm, "back blocked while patching");
+        app.state.ksu_patching = false;
+        app.state.ksu_result = Some(Ok("boot_a patched".into()));
+        app.refresh();
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::RebootTo(Target::System)));
+
+        // Tablet split-view: sidebar switching cleanly leaves KsuLkm.
+        let mut tablet = App::new(Screen::Home, 1680, 1040, 2.0);
+        assert!(tablet.split_active());
+        let _ = tablet.frame(&f, &i);
+        tablet.open_from_sidebar(Screen::Advanced, 1000);
+        let fx = tablet.act(Action::OpenKsuLkm, 1100);
+        assert_eq!(fx, vec![Effect::ReadSlots]);
+        assert_eq!(tablet.screen(), Screen::KsuLkm);
+        assert!(tablet.frame(&f, &i).back, "nested KsuLkm in split-view keeps back arrow");
+        tablet.open_from_sidebar(Screen::Settings, 1200);
+        assert_eq!(tablet.screen(), Screen::Settings, "sidebar switches away from KsuLkm cleanly");
+    }
+
+    #[test]
+    fn non_finite_settings_serialize_without_panicking_and_wlan_actions_guard_absent_wlan() {
+        let (f, i) = (fonts(), info());
+        let mut s = Settings::of(&State::default());
+        s.brightness = f32::NAN;
+        s.vibration = f32::INFINITY;
+        let json = s.text();
+        let parsed = Settings::read(&json).expect("sanitized JSON parses cleanly");
+        assert!(parsed.brightness.is_finite() && parsed.vibration.is_finite());
+
+        let mut app = App::new(Screen::Update, W, H, PPD);
+        app.state.wlan = None;
+        app.frame(&f, &i);
+        let fx = app.act(Action::CheckUpdate, 100);
+        assert!(fx.is_empty());
+        assert_eq!(app.screen(), Screen::Update, "CheckUpdate does not open Screen::Wlan when wlan is absent");
     }
 }

@@ -373,8 +373,16 @@ impl App {
                 }
                 Drag::Scroll { .. } if self.pull != 0.0 => {
                     // A page let go past its end springs back.
-                    self.bounce = Some(Spring::new(now, motion::rubber(self.pull, self.h as f32), 0.0, 0.4));
+                    let pull = self.pull;
+                    self.bounce = Some(Spring::new(now, motion::rubber(pull, self.h as f32), 0.0, 0.4));
                     self.pull = 0.0;
+                    if self.screen() == Screen::Installing {
+                        if pull < 0.0 {
+                            self.install_follow_output = false;
+                        } else {
+                            self.update_install_follow();
+                        }
+                    }
                     self.dirty = true;
                 }
                 Drag::Scroll { .. } => {
@@ -390,8 +398,18 @@ impl App {
                         Fling::new(now, scroll, speed, self.px_per_dp * 160.0)
                     });
                     match glide {
-                        Some(glide) if !(folding(scroll) && folding(glide.at(u64::MAX).0)) => self.fling = Some(glide),
-                        _ => self.settle_fold(now),
+                        Some(glide) if !(folding(scroll) && folding(glide.at(u64::MAX).0)) => {
+                            if self.screen() == Screen::Installing && speed < 0.0 {
+                                self.install_follow_output = false;
+                            }
+                            self.fling = Some(glide);
+                        }
+                        _ => {
+                            self.settle_fold(now);
+                            if self.screen() == Screen::Installing && self.install_follow_output && self.install_scroll_pending {
+                                self.refresh();
+                            }
+                        }
                     }
                 }
                 Drag::Edge { armed: true, .. } => fx.extend(self.back(now)),
@@ -679,7 +697,7 @@ impl App {
         let (label, danger) = pages::confirm_label(which, &self.state);
         if let Some(fr) = self.frame.as_mut() {
             fr.canvas.fill_rect(track.x, track.y, track.w, track.h, t.pal.bg);
-            widgets::confirm(&mut fr.canvas, t, f, track.y, label, danger, self.state.confirm);
+            widgets::confirm(&mut fr.canvas, t, f, track.y, &label, danger, self.state.confirm);
         }
         self.layer = None;
     }

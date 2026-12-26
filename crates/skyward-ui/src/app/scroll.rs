@@ -194,7 +194,13 @@ impl App {
         let mut s = self.top().1;
         drag_by(&mut s, &mut self.pull, max, d);
         self.top_mut().1 = s;
-        self.update_install_follow();
+        if self.screen() == Screen::Installing {
+            if d < 0.0 {
+                self.install_follow_output = false;
+            } else if d > 0.0 {
+                self.update_install_follow();
+            }
+        }
     }
 }
 

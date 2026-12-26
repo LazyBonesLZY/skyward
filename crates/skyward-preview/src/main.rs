@@ -164,13 +164,51 @@ type MountShot<'a> = (&'a str, bool, &'a DeviceInfo, Option<MountFailure>, &'a [
 type PageShot<'a> = (&'a str, Screen, bool, &'a dyn Fn(&mut App));
 
 fn main() -> Result<()> {
+    enum Mode {
+        All,
+        Calibrate,
+        Match(PathBuf),
+        Tablet(Panel),
+    }
+
     let args: Vec<String> = std::env::args().collect();
-    let out = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("preview-out"));
+    let mut out: Option<PathBuf> = None;
+    let mut lang = Lang::Hans;
+    let mut mode = Mode::All;
+    let mut about_only = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lang" => {
+                i += 1;
+                let locale = args.get(i).ok_or_else(|| anyhow!("--lang needs a locale"))?;
+                lang = Lang::for_locale(locale)?;
+            }
+            "--calibrate" => mode = Mode::Calibrate,
+            "--match" => {
+                i += 1;
+                let probes = args.get(i).ok_or_else(|| anyhow!("--match needs a probe file"))?;
+                mode = Mode::Match(PathBuf::from(probes));
+            }
+            "--tablet" => {
+                let panel = match args.get(i + 1).filter(|a| !a.starts_with("--") && (out.is_some() || a.contains('@'))) {
+                    Some(arg) => {
+                        i += 1;
+                        Panel::named(arg)?
+                    }
+                    None => Panel::DEFAULT,
+                };
+                mode = Mode::Tablet(panel);
+            }
+            "--about-only" => about_only = true,
+            flag if flag.starts_with("--") => return Err(anyhow!("unknown option {flag:?}")),
+            arg if out.is_none() => out = Some(PathBuf::from(arg)),
+            arg => return Err(anyhow!("unexpected argument {arg:?}")),
+        }
+        i += 1;
+    }
+    let out = out.unwrap_or_else(|| PathBuf::from("preview-out"));
     std::fs::create_dir_all(&out)?;
-    let lang = match args.iter().position(|a| a == "--lang") {
-        Some(k) => Lang::for_locale(args.get(k + 1).ok_or_else(|| anyhow!("--lang needs a locale"))?)?,
-        None => Lang::Hans,
-    };
     LANG.set(lang).expect("the language is chosen once");
     skyward_ui::canvas::watch_texts();
 
@@ -187,25 +225,20 @@ fn main() -> Result<()> {
     let ppd = cfg.display.density as f32 / 160.0;
     let light = Theme::light(w, h, ppd);
 
-    match args.get(2).map(String::as_str) {
-        Some("--calibrate") => {
+    match mode {
+        Mode::Calibrate => {
             let path = out.join("calibrate.png");
             write_png(&path, &calibrate(&fonts, &light)?)?;
             println!("wrote {}", path.display());
             return Ok(());
         }
-        Some("--match") => {
-            let probes = args.get(3).ok_or_else(|| anyhow!("--match needs a probe file"))?;
-            return matcher::run(&fonts, Path::new(probes));
+        Mode::Match(probes) => {
+            return matcher::run(&fonts, &probes);
         }
-        Some("--tablet") => {
-            let panel = match args.get(3).filter(|a| !a.starts_with("--")) {
-                Some(arg) => Panel::named(arg)?,
-                None => Panel::DEFAULT,
-            };
+        Mode::Tablet(panel) => {
             return render_tablet(&out, &cfg, &fonts, lang, panel);
         }
-        _ => {}
+        Mode::All => {}
     }
 
     let mut info = nezha(&cfg);
@@ -222,16 +255,20 @@ fn main() -> Result<()> {
     info.os_version = Some("OS3.0.5.0.VMRCNXM".into());
     for dark in [false, true] {
         let mut app = opened(Screen::About, w, h, ppd);
+        app.set_screen_corners(cfg.display.corner_radius as f32);
         app.state.dark = dark;
-        let mut frame = whole_page(&mut app, &fonts, &info);
-        let bg = app.theme().pal.bg;
-        let mut backing = Canvas::new(frame.w, frame.h);
-        backing.clear(bg);
-        backing.put(&frame, 0);
-        frame = backing;
-        write_png(&out.join(if dark {"marble-about-dark.png"} else {"marble-about-light.png"}), &frame)?;
+        app.frame(&fonts, &info);
+        for ms in (0..2000).step_by(16) {
+            app.tick(ms);
+        }
+        app.tick(2000);
+        let mut frame = Canvas::new(w, h);
+        app.compose(&mut frame, &fonts, &info, CLOCK, 2000);
+        write_png(&out.join(if dark { "marble-about-dark.png" } else { "marble-about-light.png" }), &frame)?;
     }
-    if args.iter().any(|a| a == "--about-only") { return Ok(()); }
+    if about_only {
+        return Ok(());
+    }
     let pending = DeviceInfo { snapshot: SnapshotState::Snapshotted, ..info.clone() };
     let pattern = Data::Locked { user: 0, keys: Keys::Pattern, checking: false };
     // Whole pages, the way a long screenshot shows them. The About page's
@@ -1209,25 +1246,25 @@ fn main() -> Result<()> {
         // adb turned off: its switch, alone and with file transfer off
         // too, and what an install from a computer says of where the port
         // goes and comes back to.
-        ("234-settings-light-adb-off", Screen::Settings, false, &|app| app.state.adb = false),
-        ("235-settings-dark-usb-off", Screen::Settings, true, &|app| {
+        ("240-settings-light-adb-off", Screen::Settings, false, &|app| app.state.adb = false),
+        ("241-settings-dark-usb-off", Screen::Settings, true, &|app| {
             app.state.adb = false;
             app.state.file_transfer = false;
         }),
-        ("236-installing-light-sideload-switching-adb-off", Screen::Home, false, &|app| {
+        ("242-installing-light-sideload-switching-adb-off", Screen::Home, false, &|app| {
             app.state.adb = false;
             app.start_sideload();
         }),
-        ("237-installing-light-sideload-waiting-adb-off", Screen::Home, false, &|app| {
+        ("243-installing-light-sideload-waiting-adb-off", Screen::Home, false, &|app| {
             app.state.adb = false;
             app.start_sideload();
             app.install(skyward_install::Event::Waiting, 0);
         }),
-        ("238-installing-dark-rescue-switching-adb-off", Screen::Home, true, &|app| {
+        ("244-installing-dark-rescue-switching-adb-off", Screen::Home, true, &|app| {
             app.state.adb = false;
             app.start_rescue();
         }),
-        ("239-installing-dark-rescue-waiting-adb-off", Screen::Home, true, &|app| {
+        ("245-installing-dark-rescue-waiting-adb-off", Screen::Home, true, &|app| {
             app.state.adb = false;
             app.start_rescue();
             app.install(skyward_install::Event::Waiting, 0);
@@ -2502,7 +2539,7 @@ fn whole_page(app: &mut App, f: &Fonts, info: &DeviceInfo) -> Canvas {
         c.put(&p.canvas, p.top.round() as i32);
     }
     if let Some(d) = &frame.dock {
-        c.put(&d.canvas, (c.h - d.canvas.h) as i32);
+        c.put(&d.canvas, c.h.saturating_sub(d.canvas.h) as i32);
     }
     widgets::status_bar(&mut c, &t, f, &app.bar(CLOCK, info), t.pal.status);
     c

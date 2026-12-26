@@ -70,6 +70,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Reboot => reboot(cx),
         Screen::Wipe => wipe(cx),
         Screen::FactoryReset => reset(cx),
+        Screen::FormatData => crate::pages::format_data_page(cx),
         Screen::Mount => mount(cx),
         Screen::Install => install(cx),
         Screen::Choose(place) => choose(cx, place),
@@ -98,6 +99,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::TimeZone => time_zone(cx),
         Screen::TimeZones(region) => time_zones(cx, region),
         Screen::Logs => logs(cx),
+        Screen::KsuLkm => crate::pages::ksu_lkm_page(cx),
         Screen::Update => update(cx),
         Screen::SkywardUpdate => skyward_update(cx),
         Screen::License => license(cx),
@@ -123,8 +125,27 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
 
 /// Label and colour of each swipe-to-confirm control: the filesystem
 /// page's as `s` says what it is to do.
-pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
+pub fn confirm_label(which: Confirm, s: &State) -> (Cow<'static, str>, bool) {
     use texts::confirm;
+    match which {
+        Confirm::FormatData => {
+            return (
+                Cow::Borrowed(s.lang.among("滑动格式化 Data", "滑動格式化 Data", "Slide to Format Data")),
+                true,
+            );
+        }
+        Confirm::PatchKsu => {
+            let target_part = if s.ksu_slot_b { &s.ksu_part_b } else { &s.ksu_part_a };
+            return (
+                Cow::Owned(format!(
+                    "{} {target_part}",
+                    s.lang.among("滑动直接修补", "滑動直接修補", "Slide to Patch")
+                )),
+                false,
+            );
+        }
+        _ => {}
+    }
     let (label, danger) = match which {
         Confirm::Filesystem => match s.fs_action {
             FsAction::Repair => (confirm::REPAIR, true),
@@ -133,6 +154,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::Reboot => (confirm::REBOOT, false),
         Confirm::Edl => (confirm::ENTER_EDL, true),
         Confirm::Wipe => (confirm::WIPE, true),
+        Confirm::FormatData | Confirm::PatchKsu => unreachable!("handled above"),
         Confirm::Flash => (confirm::FLASH, true),
         Confirm::Backup => (confirm::BACK_UP, false),
         Confirm::Restore => (confirm::RESTORE, true),
@@ -157,7 +179,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::RemoveSystem => (confirm::REMOVE, true),
         Confirm::InstallSystem => (confirm::INSTALL, false),
     };
-    (s.lang.pick(label), danger)
+    (Cow::Borrowed(s.lang.pick(label)), danger)
 }
 
 /// The home page's large title.
@@ -201,6 +223,19 @@ fn fitted(t: &Theme, bottom: f32) -> u32 {
 /// than one screen.
 fn fit(c: Canvas, t: &Theme, bottom: f32) -> Canvas {
     c.crop_height(fitted(t, bottom))
+}
+
+/// Draw a scrollable page, re-drawing onto a taller canvas when content grows
+/// past the default three-screen sheet.
+pub(crate) fn grow_page<T>(cx: &Ctx, mut draw: impl FnMut(Canvas) -> (Canvas, f32, T)) -> (Canvas, T) {
+    let (c, bottom, extra) = draw(long_page(cx));
+    let want = fitted(cx.t, bottom);
+    if want > c.h {
+        let (c, bottom, extra) = draw(sheet(cx, want, cx.t.pal.bg));
+        (fit(c, cx.t, bottom), extra)
+    } else {
+        (fit(c, cx.t, bottom), extra)
+    }
 }
 
 fn hits(rects: &[Rect], actions: &[Action]) -> Vec<Hit> {
@@ -453,54 +488,55 @@ pub fn screen_off(cx: &Ctx) -> Frame {
 /// stays.
 pub fn mount(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = long_page(cx);
-    let mut out = Vec::new();
     let top = t.m.content_top;
-
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
-    let bottom = match &s.mounts {
-        Err(why) => {
-            let y = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::UNREADABLE)).trail(Trail::None)]).bottom;
-            widgets::footnote(&mut c, t, f, y, why)
-        }
-        Ok(mounts) if mounts.is_empty() => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::NONE)).trail(Trail::None)]).bottom,
-        Ok(mounts) => {
-            let subs: Vec<String> = mounts
-                .iter()
-                .map(|m| match m.holders.is_empty() {
-                    true => m.point.clone(),
-                    false => texts::mount::in_use_by(l, &m.point, m.holders.join(l.pick(texts::list::SEPARATOR))),
-                })
-                .collect();
-            let rows: Vec<Row> = mounts
-                .iter()
-                .zip(&subs)
-                .map(|(m, sub)| {
-                    let trail = if m.holders.is_empty() { Trail::Switch(m.mounted) } else { Trail::Text(l.pick(texts::mount::IN_USE)) };
-                    Row::new(&m.base).subtitle(sub).trail(trail)
-                })
-                .collect();
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            out.extend(list.rows.iter().zip(mounts).enumerate().map(|(i, (&rect, m))| {
-                let action = match m.holders.is_empty() {
-                    true => Action::MountToggle(i),
-                    false => Action::Unavailable(l.pick(texts::mount::CANT_UNMOUNT_IN_USE)),
+    let (c, out) = grow_page(cx, |mut c| {
+        let mut out = Vec::new();
+        let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
+        let bottom = match &s.mounts {
+            Err(why) => {
+                let y = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::UNREADABLE)).trail(Trail::None)]).bottom;
+                widgets::footnote(&mut c, t, f, y, why)
+            }
+            Ok(mounts) if mounts.is_empty() => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::NONE)).trail(Trail::None)]).bottom,
+            Ok(mounts) => {
+                let subs: Vec<String> = mounts
+                    .iter()
+                    .map(|m| match m.holders.is_empty() {
+                        true => m.point.clone(),
+                        false => texts::mount::in_use_by(l, &m.point, m.holders.join(l.pick(texts::list::SEPARATOR))),
+                    })
+                    .collect();
+                let rows: Vec<Row> = mounts
+                    .iter()
+                    .zip(&subs)
+                    .map(|(m, sub)| {
+                        let trail = if m.holders.is_empty() { Trail::Switch(m.mounted) } else { Trail::Text(l.pick(texts::mount::IN_USE)) };
+                        Row::new(&m.base).subtitle(sub).trail(trail)
+                    })
+                    .collect();
+                let list = widgets::list(&mut c, t, f, y, &rows);
+                out.extend(list.rows.iter().zip(mounts).enumerate().map(|(i, (&rect, m))| {
+                    let action = match m.holders.is_empty() {
+                        true => Action::MountToggle(i),
+                        false => Action::Unavailable(l.pick(texts::mount::CANT_UNMOUNT_IN_USE)),
+                    };
+                    Hit { rect, action }
+                }));
+                let y = match &s.mount_failure {
+                    Some(failure) => widgets::footnote(&mut c, t, f, list.bottom, &fmt::mount_failure(l, failure)),
+                    None => list.bottom,
                 };
-                Hit { rect, action }
-            }));
-            let y = match &s.mount_failure {
-                Some(failure) => widgets::footnote(&mut c, t, f, list.bottom, &fmt::mount_failure(l, failure)),
-                None => list.bottom,
-            };
-            let about = match cx.info.slot.map(|s| s.letter()) {
-                Some(slot) => texts::mount::shows_slot(l, slot),
-                None => l.pick(texts::mount::SHOWS).into(),
-            };
-            widgets::footnote(&mut c, t, f, y, &about)
-        }
-    };
+                let about = match cx.info.slot.map(|s| s.letter()) {
+                    Some(slot) => texts::mount::shows_slot(l, slot),
+                    None => l.pick(texts::mount::SHOWS).into(),
+                };
+                widgets::footnote(&mut c, t, f, y, &about)
+            }
+        };
+        (c, bottom, out)
+    });
 
-    Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::MOUNT), top)
+    Frame::new(t, c, out, l.pick(texts::page::MOUNT), top)
 }
 
 /// Who made the recovery, as the About page names them under its version.
@@ -690,20 +726,19 @@ pub fn specs(cx: &Ctx) -> Frame {
 /// a user whose files wait on one is asked with the control that lock is
 /// answered with, from the start.
 pub fn decrypt(cx: &Ctx) -> Frame {
-    let (c, l) = (page(cx), cx.state.lang);
+    let l = cx.state.lang;
     match &cx.state.data {
-        Data::Locked { user, keys, checking } => code(cx, c, *user, *keys, *checking),
+        Data::Locked { user, keys, checking } => code(cx, page(cx), *user, *keys, *checking),
         Data::Closed | Data::Opening => data_status(
             cx,
-            c,
             Icon::Lock,
             l.pick(texts::decrypt::DATA_PARTITION),
             Some(l.pick(texts::decrypt::READING_LOCK)),
             None,
         ),
-        Data::Open => data_status(cx, c, Icon::Folder, l.pick(texts::decrypt::DECRYPTED), Some(l.pick(texts::decrypt::SEE_FILES)), None),
-        Data::Failed(why) => data_status(cx, c, Icon::Lock, l.pick(texts::decrypt::FAILED), None, Some(why)),
-        Data::Erased => data_status(cx, c, Icon::Wipe, l.pick(texts::data::ERASED), Some(l.pick(texts::decrypt::MADE_ANEW)), None),
+        Data::Open => data_status(cx, Icon::Folder, l.pick(texts::decrypt::DECRYPTED), Some(l.pick(texts::decrypt::SEE_FILES)), None),
+        Data::Failed(why) => data_status(cx, Icon::Lock, l.pick(texts::decrypt::FAILED), None, Some(why)),
+        Data::Erased => data_status(cx, Icon::Wipe, l.pick(texts::data::ERASED), Some(l.pick(texts::decrypt::MADE_ANEW)), None),
     }
 }
 
@@ -713,29 +748,37 @@ const TITLE_PITCH: f32 = 32.0;
 
 /// Where the partition stands, under its sign: a line on it, or why it
 /// did not open and a way to try again; then the way off the page.
-fn data_status(cx: &Ctx, mut c: Canvas, icon: Icon, title: &str, note: Option<&str>, why: Option<&str>) -> Frame {
+fn data_status(cx: &Ctx, icon: Icon, title: &str, note: Option<&str>, why: Option<&str>) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let m = &t.m;
     let x = m.w as f32 / 2.0;
     let sign_cy = m.dp(150.0);
-    c.fill_circle(x, sign_cy, m.dp(30.0), t.pal.card);
-    icons::glyph(&mut c, icon, x, sign_cy, m.dp(40.0), t.pal.accent);
-    // What stands under the title moves down by the lines the title takes.
     let room = m.w as f32 - m.title_x * 2.0;
-    let more = widgets::centred(&mut c, &f.heading, title, x, sign_cy + m.dp(64.0), m.dp(24.0), m.dp(TITLE_PITCH), t.pal.text, room);
-    if let Some(note) = note {
-        widgets::centred(&mut c, &f.body, note, x, sign_cy + m.dp(98.0) + more, m.sub_px, m.sub_pitch, t.pal.subtitle, room);
-    }
-    let mut out = Vec::new();
-    if let Some(why) = why {
-        widgets::paragraph(&mut c, t, f, sign_cy + m.dp(88.0) + more, why);
-        let again = widgets::button(&mut c, t, f, m.h as f32 * 0.62, l.pick(texts::common::TRY_AGAIN));
-        out.push(Hit { rect: again, action: Action::OpenData });
-    }
-    let leave_cy = m.h as f32 - m.dp(64.0);
     let leave = l.pick(if matches!(cx.state.data, Data::Open | Data::Erased) { texts::common::DONE } else { texts::decrypt::NOT_NOW });
-    c.text_center(&f.heading, leave, x, leave_cy, m.row_title_px, t.pal.accent);
-    out.push(Hit { rect: Rect::new(x - m.dp(80.0), leave_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
+    let (c, out) = grow_page(cx, |mut c| {
+        c.fill_circle(x, sign_cy, m.dp(30.0), t.pal.card);
+        icons::glyph(&mut c, icon, x, sign_cy, m.dp(40.0), t.pal.accent);
+        // What stands under the title moves down by the lines the title takes.
+        let more = widgets::centred(&mut c, &f.heading, title, x, sign_cy + m.dp(64.0), m.dp(24.0), m.dp(TITLE_PITCH), t.pal.text, room);
+        let mut content_bottom = sign_cy + m.dp(88.0) + more;
+        if let Some(note) = note {
+            let note_more = widgets::centred(&mut c, &f.body, note, x, sign_cy + m.dp(98.0) + more, m.sub_px, m.sub_pitch, t.pal.subtitle, room);
+            content_bottom = sign_cy + m.dp(98.0) + more + note_more + m.sub_pitch;
+        }
+        let mut out = Vec::new();
+        if let Some(why) = why {
+            let para_bottom = widgets::paragraph(&mut c, t, f, sign_cy + m.dp(88.0) + more, why);
+            let btn_y = (m.h as f32 * 0.62).max(para_bottom + m.dp(20.0));
+            let again = widgets::button(&mut c, t, f, btn_y, l.pick(texts::common::TRY_AGAIN));
+            content_bottom = again.y + again.h;
+            out.push(Hit { rect: again, action: Action::OpenData });
+        }
+        let leave_cy = (m.h as f32 - m.dp(64.0)).max(content_bottom + m.dp(44.0));
+        c.text_center(&f.heading, leave, x, leave_cy, m.row_title_px, t.pal.accent);
+        out.push(Hit { rect: Rect::new(x - m.dp(80.0), leave_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
+        let bottom = if leave_cy + m.dp(32.0) <= m.h as f32 { 0.0 } else { leave_cy + m.dp(32.0) };
+        (c, bottom, out)
+    });
     Frame { header: false, ..Frame::new(t, c, out, l.pick(texts::page::DECRYPT), 0.0) }
 }
 
@@ -784,8 +827,14 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
             top
         }
         Keys::Pattern => {
-            let span = m.dp(300.0);
-            let cy = m.dp(300.0) + span / 2.0;
+            let header_bottom = m.dp(166.0) + more + m.sub_pitch + m.dp(16.0);
+            let skip_top = m.h as f32 - m.dp(26.0) - m.dp(64.0);
+            let avail_h = (skip_top - header_bottom).max(m.dp(120.0));
+            let avail_w = (m.w as f32 - m.margin * 2.0 - m.dp(40.0)).max(m.dp(120.0));
+            let span = m.dp(300.0).min((avail_h - m.dp(36.0)).max(m.dp(120.0))).min(avail_w);
+            let min_cy = header_bottom + span / 2.0 + m.dp(16.0);
+            let max_cy = (skip_top - span / 2.0 - m.dp(16.0)).max(min_cy);
+            let cy = (m.dp(300.0) + span / 2.0).clamp(min_cy, max_cy);
             widgets::pattern_lock(&mut c, t, x, cy, span, &s.pattern, s.turned_down.is_some());
             if takes {
                 out.push(Hit { rect: Rect::new(x - span, cy - span, span * 2.0, span * 2.0), action: Action::Pattern });
@@ -865,7 +914,7 @@ pub fn reboot(cx: &Ctx) -> Frame {
         y = widgets::notes(&mut c, t, f, y + t.m.card_gap, l.pick(edl::ONCE_THERE), &points);
     }
     let (label, danger) = confirm_label(which, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), &label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(which) });
     Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::REBOOT), top)
 }
@@ -990,10 +1039,11 @@ fn update_stage(l: Lang, stage: Option<&Stage>) -> (String, Option<f32>) {
             (texts::installing::update_writing(l, percent(s)), Some(s))
         }
         Some(Stage::Verifying { index, count, partition }) => {
-            (texts::installing::update_verifying(l, partition, index + 1, count), Some(*index as f32 / *count as f32))
+            let p = if *count == 0 { 0.0 } else { (*index as f32 / *count as f32).clamp(0.0, 1.0) };
+            (texts::installing::update_verifying(l, partition, index + 1, count), Some(p))
         }
         Some(Stage::Finishing) => (l.pick(texts::installing::UPDATE_FINISHING).into(), None),
-        Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING).into(), Some(*done as f32 / *total as f32)),
+        Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING).into(), Some(share(*done, *total))),
         Some(
             Stage::Resizing | Stage::Flashing { .. } | Stage::Script { .. } | Stage::Signature { .. } | Stage::Allocating { .. } | Stage::Root { .. } | Stage::Storing,
         )
@@ -1031,8 +1081,8 @@ fn script_stage<'a>(l: Lang, stage: Option<&Stage>, said: &'a [String]) -> (&'a 
     let running = l.pick(texts::installing::RUNNING_SCRIPT);
     let last = said.iter().rev().map(|line| line.trim()).find(|line| !line.is_empty()).unwrap_or(running);
     match stage {
-        Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING), Some(*done as f32 / *total as f32)),
-        Some(Stage::Script { thousandths }) => (last, Some(f32::from(*thousandths) / 1000.0)),
+        Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING), Some(share(*done, *total))),
+        Some(Stage::Script { thousandths }) => (last, Some((f32::from(*thousandths) / 1000.0).clamp(0.0, 1.0))),
         _ => (last, None),
     }
 }
@@ -1085,15 +1135,22 @@ fn pick_title(l: Lang, pick: Pick, current: Option<Slot>) -> String {
 /// Installing a package step by step: receiving what the computer sends
 /// with `adb sideload`, or reading the file chosen, then installing it.
 pub fn installing(cx: &Ctx) -> Frame {
+    installing_with_dock(cx, None)
+}
+
+pub(crate) fn installing_with_dock(cx: &Ctx, dock: Option<Dock>) -> Frame {
     let (t, s) = (cx.t, cx.state);
+    let min_h = t.m.h.saturating_sub(dock.as_ref().map_or(0, |d| d.canvas.h));
     // Three screens hold every step but one: an image that tells nothing of
     // where it goes lists every partition of the phone, and is drawn again
     // on a canvas as tall as the page came to.
     let (mut c, mut out, mut rows, mut bottom) = installing_on(cx, long_page(cx));
-    if fitted(t, bottom) > c.h {
-        (c, out, rows, bottom) = installing_on(cx, sheet(cx, fitted(t, bottom), t.pal.bg));
+    let want = ((bottom + t.m.bottom_margin).ceil() as u32).max(min_h);
+    if want > c.h {
+        (c, out, rows, bottom) = installing_on(cx, sheet(cx, want, t.pal.bg));
     }
-    Frame { rows, ..Frame::new(t, fit(c, t, bottom), out, install_title(s.lang, s.source), t.m.content_top) }
+    let fitted_h = ((bottom + t.m.bottom_margin).ceil() as u32).max(min_h);
+    Frame { rows, dock, ..Frame::new(t, c.crop_height(fitted_h), out, install_title(s.lang, s.source), t.m.content_top) }
 }
 
 /// The installing page drawn on `c`, which is given back with what the page
@@ -1235,7 +1292,7 @@ fn installing_on(cx: &Ctx, mut c: Canvas) -> (Canvas, Vec<Hit>, Option<Rows>, f3
                         FlashPlace::Single => parts.bottom,
                     };
                     let (label, danger) = confirm_label(Confirm::Flash, cx.state);
-                    let track = widgets::confirm(&mut c, t, f, bottom + t.m.dp(28.0), label, danger, s.confirm);
+                    let track = widgets::confirm(&mut c, t, f, bottom + t.m.dp(28.0), &label, danger, s.confirm);
                     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Flash) });
                     let note = l.pick(match s.source {
                         Source::Computer => texts::flash::OVERWRITES_ENDS_SIDELOAD,
@@ -1269,7 +1326,7 @@ fn installing_on(cx: &Ctx, mut c: Canvas) -> (Canvas, Vec<Hit>, Option<Rows>, f3
             };
             let y = widgets::list(&mut c, t, f, top, &[standing(&title, color, icon, &detail)]).bottom;
             let (label, danger) = confirm_label(which, cx.state);
-            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), &label, danger, s.confirm);
             out.push(Hit { rect: track, action: Action::Confirm(which) });
             widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_WRITES_NOTHING))
         }
@@ -1331,7 +1388,7 @@ fn installing_on(cx: &Ctx, mut c: Canvas) -> (Canvas, Vec<Hit>, Option<Rows>, f3
             out.extend(hits(&list.rows, &picks));
             let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::installing::ROOM_NOTE));
             let (label, danger) = confirm_label(Confirm::InstallSystem, cx.state);
-            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
             out.push(Hit { rect: track, action: Action::Confirm(Confirm::InstallSystem) });
             widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_WRITES_NOTHING))
         }
@@ -1348,7 +1405,7 @@ fn installing_on(cx: &Ctx, mut c: Canvas) -> (Canvas, Vec<Hit>, Option<Rows>, f3
                 y = widgets::footnote(&mut c, t, f, y, note);
             }
             let (label, danger) = confirm_label(Confirm::RunScript, cx.state);
-            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), &label, danger, s.confirm);
             out.push(Hit { rect: track, action: Action::Confirm(Confirm::RunScript) });
             widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_RUNS_NOTHING))
         }
@@ -1624,7 +1681,7 @@ pub fn wipe(cx: &Ctx) -> Frame {
         y = widgets::footnote(&mut c, t, f, y, &texts::wipe::chosen(l, n as u64, fmt::bytes(bytes)));
     }
     let (label, danger) = confirm_label(Confirm::Wipe, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Wipe) });
     Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::WIPE), top)
 }
@@ -1786,8 +1843,8 @@ pub fn reset(cx: &Ctx) -> Frame {
     }
     let (label, danger) = confirm_label(Confirm::FactoryReset, s);
     let track = match s.reset_waits() {
-        Some(_) => widgets::confirm_waiting(&mut c, t, f, y + t.m.dp(24.0), label),
-        None => widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm),
+        Some(_) => widgets::confirm_waiting(&mut c, t, f, y + t.m.dp(24.0), &label),
+        None => widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm),
     };
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::FactoryReset) });
     Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::wipe::RESET), top)
@@ -1827,10 +1884,11 @@ pub fn search(cx: &Ctx) -> Frame {
             widgets::list(&mut c, t, f, top, &[Row::new(&none).trail(Trail::None)]);
         } else {
             let rows: Vec<Row> = found.iter().map(|e| Row::new(l.pick(e.title)).subtitle(l.pick(e.place))).collect();
-            let list = widgets::list(&mut c, t, f, top, &rows);
-            // The keyboard covers what does not fit above it.
-            let shown = list.rows.iter().zip(&found).filter(|(r, _)| r.y + r.h <= kb_top);
-            out.extend(shown.map(|(&rect, e)| Hit { rect, action: Action::Open(e.screen) }));
+            let fit = widgets::list_fit_count(&c, t, f, &rows, (kb_top - top).max(0.0));
+            if fit > 0 {
+                let list = widgets::list(&mut c, t, f, top, &rows[..fit]);
+                out.extend(list.rows.iter().zip(&found[..fit]).map(|(&rect, e)| Hit { rect, action: Action::Open(e.screen) }));
+            }
         }
     }
     let find = l.pick(texts::search::SEARCH);
@@ -1890,7 +1948,7 @@ pub fn backup(cx: &Ctx) -> Frame {
     out.extend(hits(&options.rows, &[Action::Toggle(Switch::Compress), Action::Toggle(Switch::Verify)]));
     let y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
     let (label, danger) = confirm_label(Confirm::Backup, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Backup) });
     Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::BACKUP), top)
 }
@@ -1919,7 +1977,9 @@ pub fn backup_name(cx: &Ctx) -> Frame {
     use texts::backup::naming as said;
     let mut c = page(cx);
     let mut out = Vec::new();
-    let top = m.content_top;
+    let kb_top = m.h as f32 - widgets::keyboard_height(t);
+    let compact = kb_top - m.content_top < m.dp(220.0);
+    let top = if compact { widgets::bar_bottom(t) + m.dp(8.0) } else { m.content_top };
     let y = widgets::section_first(&mut c, t, f, top, l.pick(said::NAME));
     let name = widgets::text_field(&mut c, t, f, y, &naming.name, false);
     let y = widgets::section(&mut c, t, f, name.bottom, l.pick(said::NOTE));
@@ -1927,9 +1987,11 @@ pub fn backup_name(cx: &Ctx) -> Frame {
     let fields = vec![(Action::TypeIntoBackup(BackupField::Name), name.text), (Action::TypeIntoBackup(BackupField::Note), note.text)];
     out.extend(fields.iter().map(|(action, text)| Hit { rect: text.rect, action: *action }));
     let caret = if naming.field == BackupField::Note { note.caret } else { name.caret };
-    widgets::footnote(&mut c, t, f, note.bottom, l.pick(said::HOW));
+    if note.bottom + m.dp(40.0) <= kb_top {
+        widgets::footnote(&mut c, t, f, note.bottom, l.pick(said::HOW));
+    }
     keyboard_hits(&mut c, t, f, s, l.pick(texts::common::DONE), &mut out);
-    Frame { caret: Some(caret), fields, ..Frame::new(t, c, out, l.pick(said::TITLE), top) }
+    Frame { header: !compact, caret: Some(caret), fields, ..Frame::new(t, c, out, l.pick(said::TITLE), top) }
 }
 
 /// The backups found, newest first, to restore one, each by its name or,
@@ -1937,28 +1999,30 @@ pub fn backup_name(cx: &Ctx) -> Frame {
 /// after them, to be deleted.
 pub fn restore(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = long_page(cx);
-    let mut out = Vec::new();
     let top = t.m.content_top;
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::restore::BACKUPS));
-    let bottom = if s.backups.is_empty() {
-        widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::restore::NONE)).trail(Trail::None)]).bottom
-    } else {
-        let lines: Vec<(String, String)> = s
-            .backups
-            .iter()
-            .map(|b| match &b.held {
-                Ok(h) => fmt::backup_row(l, h, place_name(l, b.place), s.zone()),
-                Err(_) => (b.name.clone(), format!("{} · {}", l.pick(texts::common::UNREADABLE), place_name(l, b.place))),
-            })
-            .collect();
-        let rows: Vec<Row> = lines.iter().map(|(title, sub)| Row::new(title).subtitle(sub)).collect();
-        let list = widgets::list(&mut c, t, f, y, &rows);
-        out.extend(list.rows.iter().enumerate().map(|(k, &rect)| Hit { rect, action: Action::OpenBackup(k) }));
-        list.bottom
-    };
-    let bottom = widgets::footnote(&mut c, t, f, bottom, l.pick(texts::restore::NOTE));
-    Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::RESTORE), top)
+    let (c, out) = grow_page(cx, |mut c| {
+        let mut out = Vec::new();
+        let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::restore::BACKUPS));
+        let bottom = if s.backups.is_empty() {
+            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::restore::NONE)).trail(Trail::None)]).bottom
+        } else {
+            let lines: Vec<(String, String)> = s
+                .backups
+                .iter()
+                .map(|b| match &b.held {
+                    Ok(h) => fmt::backup_row(l, h, place_name(l, b.place), s.zone()),
+                    Err(_) => (b.name.clone(), format!("{} · {}", l.pick(texts::common::UNREADABLE), place_name(l, b.place))),
+                })
+                .collect();
+            let rows: Vec<Row> = lines.iter().map(|(title, sub)| Row::new(title).subtitle(sub)).collect();
+            let list = widgets::list(&mut c, t, f, y, &rows);
+            out.extend(list.rows.iter().enumerate().map(|(k, &rect)| Hit { rect, action: Action::OpenBackup(k) }));
+            list.bottom
+        };
+        let bottom = widgets::footnote(&mut c, t, f, bottom, l.pick(texts::restore::NOTE));
+        (c, bottom, out)
+    });
+    Frame::new(t, c, out, l.pick(texts::page::RESTORE), top)
 }
 
 /// One backup: when and where it was made, and which of its parts to
@@ -2023,7 +2087,7 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                     y = widgets::footnote(&mut c, t, f, y, &texts::restore::other_version(l, was, now));
                 }
                 let (label, danger) = confirm_label(Confirm::Restore, cx.state);
-                let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+                let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
                 out.push(Hit { rect: track, action: Action::Confirm(Confirm::Restore) });
                 left_out(&mut c, t, f, l, track.y + track.h, &held.left_out)
             }
@@ -2035,7 +2099,7 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
     if s.asking_delete {
         let y = widgets::footnote(&mut c, t, f, delete.bottom, l.pick(texts::restore::ASK_DELETE));
         let (label, danger) = confirm_label(Confirm::DeleteBackup, cx.state);
-        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::DeleteBackup) });
         bottom = track.y + track.h;
     }
@@ -2355,7 +2419,7 @@ pub fn relabel(cx: &Ctx) -> Frame {
             y = widgets::footnote(&mut c, t, f, y, l.pick(note));
         }
         let (label, danger) = confirm_label(Confirm::Relabel, cx.state);
-        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::Relabel) });
         return Frame::new(t, c, out, title, top);
     };
@@ -2399,26 +2463,28 @@ pub fn relabel(cx: &Ctx) -> Frame {
 /// another, each with what it holds and its size.
 pub fn filesystems(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = long_page(cx);
-    let mut out = Vec::new();
     let top = t.m.content_top;
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
-    let bottom = match &s.filesystems {
-        None => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::filesystems::READING)).trail(Trail::None)]).bottom,
-        Some(Err(why)) => {
-            let y = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::UNREADABLE)).trail(Trail::None)]).bottom;
-            widgets::footnote(&mut c, t, f, y, why)
-        }
-        Some(Ok(rows)) if rows.is_empty() => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::filesystems::NONE)).trail(Trail::None)]).bottom,
-        Some(Ok(rows)) => {
-            let subs: Vec<String> = rows.iter().map(|r| format!("{} · {}", fs_held(l, r, &s.data), fmt::bytes(r.size))).collect();
-            let shown: Vec<Row> = rows.iter().zip(&subs).map(|(r, sub)| Row::new(&r.name).subtitle(sub)).collect();
-            let list = widgets::list(&mut c, t, f, y, &shown);
-            out.extend(hits(&list.rows, &(0..rows.len()).map(Action::OpenFilesystem).collect::<Vec<_>>()));
-            widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::filesystems::NOTE))
-        }
-    };
-    Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::FILESYSTEMS), top)
+    let (c, out) = grow_page(cx, |mut c| {
+        let mut out = Vec::new();
+        let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
+        let bottom = match &s.filesystems {
+            None => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::filesystems::READING)).trail(Trail::None)]).bottom,
+            Some(Err(why)) => {
+                let y = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::UNREADABLE)).trail(Trail::None)]).bottom;
+                widgets::footnote(&mut c, t, f, y, why)
+            }
+            Some(Ok(rows)) if rows.is_empty() => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::filesystems::NONE)).trail(Trail::None)]).bottom,
+            Some(Ok(rows)) => {
+                let subs: Vec<String> = rows.iter().map(|r| format!("{} · {}", fs_held(l, r, &s.data), fmt::bytes(r.size))).collect();
+                let shown: Vec<Row> = rows.iter().zip(&subs).map(|(r, sub)| Row::new(&r.name).subtitle(sub)).collect();
+                let list = widgets::list(&mut c, t, f, y, &shown);
+                out.extend(hits(&list.rows, &(0..rows.len()).map(Action::OpenFilesystem).collect::<Vec<_>>()));
+                widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::filesystems::NOTE))
+            }
+        };
+        (c, bottom, out)
+    });
+    Frame::new(t, c, out, l.pick(texts::page::FILESYSTEMS), top)
 }
 
 /// What a partition holds, as its row and page name it: the data
@@ -2436,47 +2502,56 @@ fn fs_held(l: Lang, row: &FsRow, data: &Data) -> String {
 /// what is chosen.
 pub fn filesystem(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = long_page(cx);
-    let mut out = Vec::new();
     let top = t.m.content_top;
-    let Some(Ok(rows)) = &s.filesystems else { unreachable!("a partition's page opens from the list read") };
-    let row = &rows[s.fs_chosen];
-    let data = row.name == DATA_PARTITION;
-    let facts = [
-        (l.pick(texts::filesystems::MOUNT_POINT), row.mount_point.clone()),
-        (l.pick(texts::filesystems::FILESYSTEM), fs_held(l, row, &s.data)),
-        (l.pick(texts::common::SIZE), fmt::bytes(row.size)),
-    ];
-    let y = widgets::info_card(&mut c, t, f, top, &facts);
-    let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
-    let chosen = |action: &FsAction| s.fs_action == *action;
-    let remakes: Vec<String> = row.others.iter().map(|fs| texts::filesystems::change_to(l, fs)).collect();
-    let made: Vec<String> = row.others.iter().map(|_| remade(row, s)).collect();
-    let repair = Row::new(l.pick(texts::filesystems::REPAIR))
-        .subtitle(l.pick(texts::filesystems::REPAIR_NOTE))
-        .trail(Trail::Check(chosen(&FsAction::Repair)));
-    let mut shown = vec![repair];
-    let mut actions = vec![Action::ChooseFs(FsChoice::Repair)];
-    for (k, fs) in row.others.iter().enumerate() {
-        shown.push(Row::new(&remakes[k]).subtitle(&made[k]).trail(Trail::Check(chosen(&FsAction::Remake(fs.clone())))));
-        actions.push(Action::ChooseFs(FsChoice::Remake(k)));
-    }
-    let list = widgets::list(&mut c, t, f, y, &shown);
-    out.extend(hits(&list.rows, &actions));
-    let mut y = list.bottom;
-    if row.others.is_empty() {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_CHANGE));
-    }
-    if data {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::DATA_CLOSES));
-    }
-    if !row.others.is_empty() {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_UNDO));
-    }
-    let (label, danger) = confirm_label(Confirm::Filesystem, s);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
-    out.push(Hit { rect: track, action: Action::Confirm(Confirm::Filesystem) });
-    Frame::new(t, fit(c, t, track.y + track.h), out, partition_title(l, &row.name), top)
+    let Some(row) = s.filesystems.as_ref().and_then(|r| r.as_ref().ok()).and_then(|rows| rows.get(s.fs_chosen)) else {
+        let mut c = page(cx);
+        let msg = match &s.filesystems {
+            Some(Err(why)) => why.as_str(),
+            _ => l.pick(texts::filesystems::NONE),
+        };
+        widgets::list(&mut c, t, f, top, &[Row::new(msg).trail(Trail::None)]);
+        return Frame::new(t, c, Vec::new(), l.pick(texts::page::FILESYSTEMS), top);
+    };
+    let (c, out) = grow_page(cx, |mut c| {
+        let mut out = Vec::new();
+        let data = row.name == DATA_PARTITION;
+        let facts = [
+            (l.pick(texts::filesystems::MOUNT_POINT), row.mount_point.clone()),
+            (l.pick(texts::filesystems::FILESYSTEM), fs_held(l, row, &s.data)),
+            (l.pick(texts::common::SIZE), fmt::bytes(row.size)),
+        ];
+        let y = widgets::info_card(&mut c, t, f, top, &facts);
+        let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
+        let chosen = |action: &FsAction| s.fs_action == *action;
+        let remakes: Vec<String> = row.others.iter().map(|fs| texts::filesystems::change_to(l, fs)).collect();
+        let made: Vec<String> = row.others.iter().map(|_| remade(row, s)).collect();
+        let repair = Row::new(l.pick(texts::filesystems::REPAIR))
+            .subtitle(l.pick(texts::filesystems::REPAIR_NOTE))
+            .trail(Trail::Check(chosen(&FsAction::Repair)));
+        let mut shown = vec![repair];
+        let mut actions = vec![Action::ChooseFs(FsChoice::Repair)];
+        for (k, fs) in row.others.iter().enumerate() {
+            shown.push(Row::new(&remakes[k]).subtitle(&made[k]).trail(Trail::Check(chosen(&FsAction::Remake(fs.clone())))));
+            actions.push(Action::ChooseFs(FsChoice::Remake(k)));
+        }
+        let list = widgets::list(&mut c, t, f, y, &shown);
+        out.extend(hits(&list.rows, &actions));
+        let mut y = list.bottom;
+        if row.others.is_empty() {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_CHANGE));
+        }
+        if data {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::DATA_CLOSES));
+        }
+        if !row.others.is_empty() {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_UNDO));
+        }
+        let (label, danger) = confirm_label(Confirm::Filesystem, s);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Filesystem) });
+        (c, track.y + track.h, out)
+    });
+    Frame::new(t, c, out, partition_title(l, &row.name), top)
 }
 
 /// The title of the page of a partition the filesystem page lists.
@@ -2676,12 +2751,12 @@ pub fn update(cx: &Ctx) -> Frame {
     }
     if s.update == Standing::Writing && s.can_retire {
         let (label, danger) = confirm_label(Confirm::RetireEmpty, cx.state);
-        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), &label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::RetireEmpty) });
         y = track.y + track.h + t.m.dp(28.0);
     } else if s.update == Standing::Waiting {
         let (label, danger) = confirm_label(Confirm::Merge, cx.state);
-        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), &label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::Merge) });
         y = widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::update::CANT_GO_BACK));
     }
@@ -2911,107 +2986,109 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
 pub fn wlan(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let w = s.wlan.as_ref().expect("the WLAN page shows on a phone whose WLAN is brought up");
-    let mut c = long_page(cx);
-    let mut out = Vec::new();
     let top = t.m.content_top;
     let on = !matches!(w.power, Power::Off | Power::Failed(_));
-    let switch = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::WLAN)).trail(Trail::Switch(on))]);
-    out.extend(hits(&switch.rows, &[Action::Toggle(Switch::Wlan)]));
-    let mut y = switch.bottom;
-    match &w.power {
-        Power::Off => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wlan::TURN_ON_NOTE)),
-        Power::Failed(why) => y = widgets::footnote(&mut c, t, f, y, &texts::wlan::cant_turn_on(l, why)),
-        Power::Starting => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wlan::TURNING_ON_WLAN)),
-        Power::On => {
-            let locked = |s: Security| !matches!(s, Security::Open | Security::Owe);
-            // The network chosen stands out in the accent, as the stock
-            // page shows the one it is on.
-            if let Some(j) = &w.joined {
-                let found = w.networks.iter().find(|n| n.ssid == j.ssid);
-                let (signal, bands) = match (&j.stage, found) {
-                    (Joining::Connected(link), found) => (Some(link.signal), found.map_or(Bands::of(link.frequency), |n| n.bands)),
-                    (_, Some(n)) => (Some(n.signal), n.bands),
-                    (_, None) => (None, Bands::default()),
-                };
-                let tag = fmt::band_tag(bands);
-                let mut row = Row::new(&j.name).fan(signal.map_or(0, fmt::signal_level)).subtitle(fmt::joining(l, &j.stage));
-                row = row.trail(Trail::Network { locked: locked(j.security) });
-                if let Some(tag) = &tag {
-                    row = row.tag(tag);
-                }
-                let joined = widgets::list_toned(&mut c, t, f, y + t.m.card_gap, &[row], &Tone::lit(t));
-                out.extend(hits(&joined.rows, &[Action::OpenJoined]));
-                out.push(Hit { rect: widgets::round_button(t, joined.rows[0]), action: Action::JoinedDetails });
-                y = joined.bottom;
-                if let Joining::Connected(link) = &j.stage
-                    && let Some(note) = link.reach.as_ref().and_then(|r| fmt::reach(l, r))
-                {
-                    y = widgets::footnote(&mut c, t, f, y, &note);
-                }
-            }
-            let others: Vec<(usize, &Network)> =
-                w.networks.iter().enumerate().filter(|(_, n)| w.joined.as_ref().is_none_or(|j| j.ssid != n.ssid)).collect();
-            let (below, rescan) = widgets::section_action(&mut c, t, f, y, l.pick(texts::wlan::NEARBY), l.pick(texts::wlan::REFRESH));
-            out.push(Hit { rect: rescan, action: Action::Rescan });
-            y = below;
-            if others.is_empty() {
-                y = widgets::footnote(&mut c, t, f, y - t.m.dp(10.0), l.pick(texts::wlan::LOOKING)) + t.m.card_gap;
-            }
-            let tags: Vec<Option<String>> = others.iter().map(|(_, n)| fmt::band_tag(n.bands)).collect();
-            let mut rows: Vec<Row> = others
-                .iter()
-                .zip(&tags)
-                .map(|((_, n), tag)| {
-                    let mut row = Row::new(&n.name).fan(fmt::signal_level(n.signal)).trail(Trail::Network { locked: locked(n.security) });
-                    // One joined before is joined again with what is kept
-                    // of it.
-                    if s.saved.of(n).is_some() {
-                        row = row.subtitle(l.pick(texts::wlan::SAVED));
+    let (c, out) = grow_page(cx, |mut c| {
+        let mut out = Vec::new();
+        let switch = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::WLAN)).trail(Trail::Switch(on))]);
+        out.extend(hits(&switch.rows, &[Action::Toggle(Switch::Wlan)]));
+        let mut y = switch.bottom;
+        match &w.power {
+            Power::Off => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wlan::TURN_ON_NOTE)),
+            Power::Failed(why) => y = widgets::footnote(&mut c, t, f, y, &texts::wlan::cant_turn_on(l, why)),
+            Power::Starting => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wlan::TURNING_ON_WLAN)),
+            Power::On => {
+                let locked = |s: Security| !matches!(s, Security::Open | Security::Owe);
+                // The network chosen stands out in the accent, as the stock
+                // page shows the one it is on.
+                if let Some(j) = &w.joined {
+                    let found = w.networks.iter().find(|n| n.ssid == j.ssid);
+                    let (signal, bands) = match (&j.stage, found) {
+                        (Joining::Connected(link), found) => (Some(link.signal), found.map_or(Bands::of(link.frequency), |n| n.bands)),
+                        (_, Some(n)) => (Some(n.signal), n.bands),
+                        (_, None) => (None, Bands::default()),
+                    };
+                    let tag = fmt::band_tag(bands);
+                    let mut row = Row::new(&j.name).fan(signal.map_or(0, fmt::signal_level)).subtitle(fmt::joining(l, &j.stage));
+                    row = row.trail(Trail::Network { locked: locked(j.security) });
+                    if let Some(tag) = &tag {
+                        row = row.tag(tag);
                     }
-                    match tag {
-                        Some(tag) => row.tag(tag),
-                        None => row,
+                    let joined = widgets::list_toned(&mut c, t, f, y + t.m.card_gap, &[row], &Tone::lit(t));
+                    out.extend(hits(&joined.rows, &[Action::OpenJoined]));
+                    out.push(Hit { rect: widgets::round_button(t, joined.rows[0]), action: Action::JoinedDetails });
+                    y = joined.bottom;
+                    if let Joining::Connected(link) = &j.stage
+                        && let Some(note) = link.reach.as_ref().and_then(|r| fmt::reach(l, r))
+                    {
+                        y = widgets::footnote(&mut c, t, f, y, &note);
                     }
-                })
-                .collect();
-            // The list ends with adding a network by hand, as the stock one
-            // does.
-            rows.push(Row::new(l.pick(texts::wlan::ADD_NETWORK)).tint(t.pal.accent).trail(Trail::None));
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            let mut picks: Vec<Action> = others.iter().map(|(k, _)| Action::JoinNetwork(*k)).collect();
-            picks.push(Action::AddNetwork);
-            out.extend(hits(&list.rows, &picks));
-            // The round buttons come after the rows they sit on, and a touch
-            // finds the last control under it.
-            for (rect, (k, _)) in list.rows.iter().zip(&others) {
-                out.push(Hit { rect: widgets::round_button(t, *rect), action: Action::NetworkDetails(*k) });
-            }
-            y = list.bottom;
-            // The networks kept that no scan finds come last, each to be
-            // looked at and forgotten.
-            let away: Vec<(usize, &Saved)> = s
-                .saved
-                .all()
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| w.joined.as_ref().is_none_or(|j| j.ssid != k.ssid) && !w.networks.iter().any(|n| n.ssid == k.ssid && k.fits(n.security)))
-                .collect();
-            if !away.is_empty() {
-                y = widgets::section(&mut c, t, f, y, l.pick(texts::wlan::SAVED_NETWORKS));
-                let names: Vec<String> = away.iter().map(|(_, k)| k.name()).collect();
-                let rows: Vec<Row> = away
+                }
+                let others: Vec<(usize, &Network)> =
+                    w.networks.iter().enumerate().filter(|(_, n)| w.joined.as_ref().is_none_or(|j| j.ssid != n.ssid)).collect();
+                let (below, rescan) = widgets::section_action(&mut c, t, f, y, l.pick(texts::wlan::NEARBY), l.pick(texts::wlan::REFRESH));
+                out.push(Hit { rect: rescan, action: Action::Rescan });
+                y = below;
+                if others.is_empty() {
+                    y = widgets::footnote(&mut c, t, f, y - t.m.dp(10.0), l.pick(texts::wlan::LOOKING)) + t.m.card_gap;
+                }
+                let tags: Vec<Option<String>> = others.iter().map(|(_, n)| fmt::band_tag(n.bands)).collect();
+                let mut rows: Vec<Row> = others
                     .iter()
-                    .zip(&names)
-                    .map(|((_, k), name)| Row::new(name).fan(0).subtitle(l.pick(texts::wlan::OUT_OF_RANGE)).trail(Trail::Network { locked: locked(k.security) }))
+                    .zip(&tags)
+                    .map(|((_, n), tag)| {
+                        let mut row = Row::new(&n.name).fan(fmt::signal_level(n.signal)).trail(Trail::Network { locked: locked(n.security) });
+                        // One joined before is joined again with what is kept
+                        // of it.
+                        if s.saved.of(n).is_some() {
+                            row = row.subtitle(l.pick(texts::wlan::SAVED));
+                        }
+                        match tag {
+                            Some(tag) => row.tag(tag),
+                            None => row,
+                        }
+                    })
                     .collect();
+                // The list ends with adding a network by hand, as the stock one
+                // does.
+                rows.push(Row::new(l.pick(texts::wlan::ADD_NETWORK)).tint(t.pal.accent).trail(Trail::None));
                 let list = widgets::list(&mut c, t, f, y, &rows);
-                let picks: Vec<Action> = away.iter().map(|(k, _)| Action::SavedDetails(*k)).collect();
+                let mut picks: Vec<Action> = others.iter().map(|(k, _)| Action::JoinNetwork(*k)).collect();
+                picks.push(Action::AddNetwork);
                 out.extend(hits(&list.rows, &picks));
+                // The round buttons come after the rows they sit on, and a touch
+                // finds the last control under it.
+                for (rect, (k, _)) in list.rows.iter().zip(&others) {
+                    out.push(Hit { rect: widgets::round_button(t, *rect), action: Action::NetworkDetails(*k) });
+                }
                 y = list.bottom;
+                // The networks kept that no scan finds come last, each to be
+                // looked at and forgotten.
+                let away: Vec<(usize, &Saved)> = s
+                    .saved
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| w.joined.as_ref().is_none_or(|j| j.ssid != k.ssid) && !w.networks.iter().any(|n| n.ssid == k.ssid && k.fits(n.security)))
+                    .collect();
+                if !away.is_empty() {
+                    y = widgets::section(&mut c, t, f, y, l.pick(texts::wlan::SAVED_NETWORKS));
+                    let names: Vec<String> = away.iter().map(|(_, k)| k.name()).collect();
+                    let rows: Vec<Row> = away
+                        .iter()
+                        .zip(&names)
+                        .map(|((_, k), name)| Row::new(name).fan(0).subtitle(l.pick(texts::wlan::OUT_OF_RANGE)).trail(Trail::Network { locked: locked(k.security) }))
+                        .collect();
+                    let list = widgets::list(&mut c, t, f, y, &rows);
+                    let picks: Vec<Action> = away.iter().map(|(k, _)| Action::SavedDetails(*k)).collect();
+                    out.extend(hits(&list.rows, &picks));
+                    y = list.bottom;
+                }
             }
         }
-    }
-    Frame::new(t, fit(c, t, y), out, l.pick(texts::page::WLAN), top)
+        (c, y, out)
+    });
+    Frame::new(t, c, out, l.pick(texts::page::WLAN), top)
 }
 
 /// The password of the network chosen: its name, what is typed, a switch
@@ -3042,7 +3119,10 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     let a = s.adding.as_ref().expect("the page adds a network");
     let mut c = page(cx);
     let mut out = Vec::new();
-    let top = m.content_top;
+    let kb_top = m.h as f32 - widgets::keyboard_height(t);
+    let needed = if a.security.password() { m.dp(340.0) } else { m.dp(170.0) };
+    let compact = kb_top - m.content_top < needed;
+    let top = if compact { widgets::bar_bottom(t) + m.dp(8.0) } else { m.content_top };
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::wlan::NETWORK_NAME));
     let name = widgets::text_field(&mut c, t, f, y, &a.name, false);
     let mut caret = name.caret;
@@ -3053,7 +3133,11 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     let security = widgets::list_toned(&mut c, t, f, name.bottom + m.card_gap, &protection, &tone);
     out.extend(hits(&security.rows, &[Action::ChooseSecurity]));
     if a.security.password() {
-        let y = widgets::section(&mut c, t, f, security.bottom, l.pick(texts::wlan::PASSWORD));
+        let y = if compact {
+            security.bottom + m.dp(8.0)
+        } else {
+            widgets::section(&mut c, t, f, security.bottom, l.pick(texts::wlan::PASSWORD))
+        };
         let password = widgets::text_field(&mut c, t, f, y, &s.password, !s.show_password);
         fields.push((Action::TypeInto(Field::Password), password.text));
         if a.field == Field::Password {
@@ -3066,7 +3150,7 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     out.extend(fields.iter().map(|(action, text)| Hit { rect: text.rect, action: *action }));
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
     if !a.choosing {
-        return Frame { caret: Some(caret), fields, ..Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top) };
+        return Frame { header: !compact, caret: Some(caret), fields, ..Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top) };
     }
     // A touch anywhere off the list closes it.
     out.clear();
@@ -3076,7 +3160,7 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     let held = ADDABLE.iter().position(|&p| s.held.contains(&Action::PickSecurity(p)));
     let list = widgets::choices(&mut c, t, f, security.rows[0], &names, chosen, held);
     out.extend(hits(&list, &ADDABLE.map(Action::PickSecurity)));
-    Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top)
+    Frame { header: !compact, ..Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top) }
 }
 
 /// A network's details, in the stock page's grid: for the one chosen, how
@@ -3321,7 +3405,7 @@ pub fn file_info(cx: &Ctx) -> Frame {
         };
         let y = widgets::footnote(&mut c, t, f, actions.bottom, &what);
         let (label, danger) = confirm_label(Confirm::DeleteEntry, cx.state);
-        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::DeleteEntry) });
         bottom = track.y + track.h;
     }
@@ -3426,18 +3510,22 @@ pub fn clash(cx: &Ctx) -> Frame {
             (said::there(l, into, name), said::MERGE_NOTE, replace, skip, said::KEEP_BOTH_NOTE)
         }
         names => {
+            const MAX_SHOWN: usize = 64;
             let replace = if folders { said::REPLACE_FOLDERS_NOTE_SEVERAL } else { said::REPLACE_NOTE_SEVERAL };
             let skip = match clip.op {
                 FileOp::Copy => said::SKIP_COPY_SEVERAL,
                 FileOp::Move => said::SKIP_MOVE_SEVERAL,
             };
-            let there = format!("{}\n\n{}", said::several(l, into), names.join("\n"));
+            let listed = if names.len() > MAX_SHOWN {
+                format!("{}\n… (+{})", names[..MAX_SHOWN].join("\n"), names.len() - MAX_SHOWN)
+            } else {
+                names.join("\n")
+            };
+            let there = format!("{}\n\n{listed}", said::several(l, into));
             (there, said::MERGE_NOTE_SEVERAL, replace, skip, said::KEEP_BOTH_NOTE_SEVERAL)
         }
     };
-    let mut c = long_page(cx);
     let top = t.m.content_top;
-    let y = widgets::paragraph(&mut c, t, f, top, &there);
     let mut choices = vec![
         (said::REPLACE, replace, ClashChoice::Replace),
         (said::SKIP, skip, ClashChoice::Skip),
@@ -3447,9 +3535,13 @@ pub fn clash(cx: &Ctx) -> Frame {
         choices.insert(0, (said::MERGE, merge, ClashChoice::Merge));
     }
     let rows: Vec<Row> = choices.iter().map(|(title, note, _)| Row::new(l.pick(*title)).subtitle(l.pick(*note))).collect();
-    let list = widgets::list(&mut c, t, f, y + t.m.dp(12.0), &rows);
-    let out = hits(&list.rows, &choices.iter().map(|(_, _, choice)| Action::Resolve(*choice)).collect::<Vec<_>>());
-    Frame::new(t, fit(c, t, list.bottom), out, l.pick(said::TITLE), top)
+    let acts: Vec<Action> = choices.iter().map(|(_, _, choice)| Action::Resolve(*choice)).collect();
+    let (c, out) = grow_page(cx, |mut c| {
+        let y = widgets::paragraph(&mut c, t, f, top, &there);
+        let list = widgets::list(&mut c, t, f, y + t.m.dp(12.0), &rows);
+        (c, list.bottom, hits(&list.rows, &acts))
+    });
+    Frame::new(t, c, out, l.pick(said::TITLE), top)
 }
 
 /// The entries ticked in the file manager, about to be deleted: how many
@@ -3464,7 +3556,7 @@ pub fn delete_entries(cx: &Ctx) -> Frame {
     let y = widgets::info_card(&mut c, t, f, top, &facts);
     let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::files::ASK_DELETE_TICKED));
     let (label, danger) = confirm_label(Confirm::DeleteEntries, s);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
     let out = vec![Hit { rect: track, action: Action::Confirm(Confirm::DeleteEntries) }];
     Frame::new(t, c, out, l.pick(texts::files::DELETE), top)
 }
@@ -3524,7 +3616,7 @@ pub fn file_job(cx: &Ctx) -> Frame {
                     FileTask::Move { .. } => (said::MOVED, said::NOT_MOVED),
                     FileTask::Delete { .. } => (said::DELETED, said::NOT_DELETED),
                 };
-                let rest = paths.len() as u64 - job.finished;
+                let rest = (paths.len() as u64).saturating_sub(job.finished);
                 let facts = [(l.pick(did), texts::files::line::items(l, job.finished)), (l.pick(left), texts::files::line::items(l, rest))];
                 y = widgets::info_card(&mut c, t, f, y + t.m.card_gap, &facts);
             }
@@ -3642,12 +3734,14 @@ pub fn unsaved(cx: &Ctx) -> Frame {
 /// The languages the pages speak, each named in itself, to speak another.
 pub fn language(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = long_page(cx);
     let top = t.m.content_top;
     let rows: Vec<Row> = Lang::ALL.iter().map(|&k| Row::new(k.name()).trail(Trail::Check(k == l))).collect();
-    let list = widgets::list(&mut c, t, f, top, &rows);
-    let out = hits(&list.rows, &Lang::ALL.map(Action::Language));
-    Frame::new(t, fit(c, t, list.bottom), out, l.pick(texts::page::LANGUAGE), top)
+    let acts = Lang::ALL.map(Action::Language);
+    let (c, out) = grow_page(cx, |mut c| {
+        let list = widgets::list(&mut c, t, f, top, &rows);
+        (c, list.bottom, hits(&list.rows, &acts))
+    });
+    Frame::new(t, c, out, l.pick(texts::page::LANGUAGE), top)
 }
 
 /// The time zone the status bar's clock and the times on the pages keep.
@@ -3695,16 +3789,18 @@ pub fn time_zone(cx: &Ctx) -> Frame {
 /// cities it is known by.
 pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = long_page(cx);
     let top = t.m.content_top;
     let mut zones: Vec<usize> = (0..TIME_ZONES.len()).filter(|&at| TIME_ZONES[at].region == Some(region)).collect();
     zones.sort_by_key(|&at| fmt::utc_offset_seconds(s.now, fmt::rules(at)));
     let lines: Vec<String> = zones.iter().map(|&at| format!("{} · {}", fmt::utc_offset(s.now, fmt::rules(at)), l.pick(TIME_ZONES[at].cities))).collect();
     let kept = s.zone_listed();
     let rows: Vec<Row> = zones.iter().zip(&lines).map(|(&at, line)| Row::new(l.pick(TIME_ZONES[at].name)).subtitle(line).trail(Trail::Check(kept == Some(at)))).collect();
-    let list = widgets::list(&mut c, t, f, top, &rows);
     let picks: Vec<Action> = zones.iter().map(|&at| Action::TimeZone(at)).collect();
-    Frame::new(t, fit(c, t, list.bottom), hits(&list.rows, &picks), l.pick(region.name()), top)
+    let (c, out) = grow_page(cx, |mut c| {
+        let list = widgets::list(&mut c, t, f, top, &rows);
+        (c, list.bottom, hits(&list.rows, &picks))
+    });
+    Frame::new(t, c, out, l.pick(region.name()), top)
 }
 
 /// Saving the logs, as a bug report asks for them.
@@ -3756,18 +3852,20 @@ You should have received a copy of the GNU Affero General Public License along w
 /// Skyward's own licence.
 pub fn license(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = long_page(cx);
     let top = t.m.content_top;
-    let y = widgets::info_card(&mut c, t, f, top, &[(l.pick(texts::license::TERMS_TITLE), l.pick(texts::license::TERMS).to_string())]);
-    let bottom = match l.pick(texts::license::ORIGINAL_ALONE) {
-        true => widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), LICENSE_ORIGINAL),
-        false => {
-            let y = widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), l.pick(texts::license::NOTICE));
-            let y = widgets::section(&mut c, t, f, y, l.pick(texts::license::ORIGINAL));
-            widgets::paragraph(&mut c, t, f, y - t.m.dp(16.0), LICENSE_ORIGINAL)
-        }
-    };
-    Frame::new(t, fit(c, t, bottom), Vec::new(), l.pick(texts::page::LICENSE), top)
+    let (c, ()) = grow_page(cx, |mut c| {
+        let y = widgets::info_card(&mut c, t, f, top, &[(l.pick(texts::license::TERMS_TITLE), l.pick(texts::license::TERMS).to_string())]);
+        let bottom = match l.pick(texts::license::ORIGINAL_ALONE) {
+            true => widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), LICENSE_ORIGINAL),
+            false => {
+                let y = widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), l.pick(texts::license::NOTICE));
+                let y = widgets::section(&mut c, t, f, y, l.pick(texts::license::ORIGINAL));
+                widgets::paragraph(&mut c, t, f, y - t.m.dp(16.0), LICENSE_ORIGINAL)
+            }
+        };
+        (c, bottom, ())
+    });
+    Frame::new(t, c, Vec::new(), l.pick(texts::page::LICENSE), top)
 }
 
 /// The monospaced typeface's licence, which names the copyright holders on
@@ -3777,26 +3875,32 @@ const MONO_LICENSE: &str = include_str!("../../../resources/fonts/KirkMono-OFL.t
 /// The typefaces, as they name themselves, and the terms each is used under.
 pub fn font_license(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = long_page(cx);
     let top = t.m.content_top;
     let (typeface, version, copyright) = (l.pick(texts::fonts::TYPEFACE), l.pick(texts::fonts::VERSION), l.pick(texts::fonts::COPYRIGHT));
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::fonts::INTERFACE_TEXT));
-    let y = widgets::info_card(&mut c, t, f, y, &[
+    let mut ui_rows = vec![
         (typeface, f.info.family.clone()),
         (version, f.info.version.clone()),
-        (copyright, f.info.copyright.clone().expect("MiSans names its copyright holder")),
-    ]);
-    let y = widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), l.pick(texts::fonts::MISANS));
-    let y = widgets::section(&mut c, t, f, y, l.pick(texts::fonts::TERMINAL_TEXT));
+    ];
+    if let Some(holder) = &f.info.copyright {
+        ui_rows.push((copyright, holder.clone()));
+    }
     let holders: Vec<&str> = MONO_LICENSE.lines().take_while(|l| l.starts_with("Copyright")).collect();
-    let y = widgets::info_card(&mut c, t, f, y, &[
+    let mono_rows = [
         (typeface, f.mono_info.family.clone()),
         (version, f.mono_info.version.clone()),
         (copyright, holders.join("\n")),
         (l.pick(texts::license::TERMS_TITLE), l.pick(texts::fonts::OFL).to_string()),
-    ]);
-    let bottom = widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), l.pick(texts::fonts::MONO));
-    Frame::new(t, fit(c, t, bottom), Vec::new(), l.pick(texts::page::FONTS), top)
+    ];
+    let (c, ()) = grow_page(cx, |mut c| {
+        let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::fonts::INTERFACE_TEXT));
+        let y = widgets::info_card(&mut c, t, f, y, &ui_rows);
+        let y = widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), l.pick(texts::fonts::MISANS));
+        let y = widgets::section(&mut c, t, f, y, l.pick(texts::fonts::TERMINAL_TEXT));
+        let y = widgets::info_card(&mut c, t, f, y, &mono_rows);
+        let bottom = widgets::paragraph(&mut c, t, f, y + t.m.dp(4.0), l.pick(texts::fonts::MONO));
+        (c, bottom, ())
+    });
+    Frame::new(t, c, Vec::new(), l.pick(texts::page::FONTS), top)
 }
 
 /// Which slot the phone starts from next, as the boot control holds it,
@@ -3845,7 +3949,7 @@ pub fn slot(cx: &Ctx) -> Frame {
     }
     let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::slot::SWITCH_NOTE));
     let (label, danger) = confirm_label(Confirm::Slot, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), &label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Slot) });
     Frame::new(t, c, out, title, top)
 }
@@ -3931,7 +4035,7 @@ pub fn systems(cx: &Ctx) -> Frame {
             (Who::Other, Some(note)) => y = widgets::footnote(&mut c, t, f, y, note),
             _ => {
                 let (label, danger) = confirm_label(Confirm::SwitchSystem, s);
-                let track = widgets::confirm(&mut c, t, f, y + t.m.dp(12.0), label, danger, s.confirm);
+                let track = widgets::confirm(&mut c, t, f, y + t.m.dp(12.0), &label, danger, s.confirm);
                 out.push(Hit { rect: track, action: Action::Confirm(Confirm::SwitchSystem) });
                 y = track.y + track.h;
             }
@@ -3966,7 +4070,7 @@ pub fn systems(cx: &Ctx) -> Frame {
             });
             let y2 = widgets::footnote(&mut c, t, f, y, ask);
             let (label, danger) = confirm_label(Confirm::RemoveSystem, s);
-            let track = widgets::confirm(&mut c, t, f, y2 + t.m.dp(24.0), label, danger, s.confirm);
+            let track = widgets::confirm(&mut c, t, f, y2 + t.m.dp(24.0), &label, danger, s.confirm);
             out.push(Hit { rect: track, action: Action::Confirm(Confirm::RemoveSystem) });
             y = track.y + track.h;
         }

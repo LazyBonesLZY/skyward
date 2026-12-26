@@ -97,6 +97,7 @@ pub enum Screen {
     Reboot,
     Wipe,
     FactoryReset,
+    FormatData,
     Mount,
     Install,
     Choose(Place),
@@ -125,6 +126,7 @@ pub enum Screen {
     TimeZone,
     TimeZones(Region),
     Logs,
+    KsuLkm,
     Update,
     SkywardUpdate,
     License,
@@ -152,6 +154,7 @@ pub enum Confirm {
     Reboot,
     Edl,
     Wipe,
+    FormatData,
     Flash,
     Backup,
     Restore,
@@ -163,6 +166,7 @@ pub enum Confirm {
     Install,
     InstallWipe,
     RunScript,
+    PatchKsu,
     Merge,
     RetireEmpty,
     Relabel,
@@ -676,9 +680,11 @@ fn row_wide(t: &Theme, r: Rect) -> bool {
 }
 
 fn row_part(r: Rect, canvas: &Canvas) -> (u32, u32, u32, u32) {
-    let (x0, y0) = (r.x.floor().max(0.0) as u32, r.y.floor().max(0.0) as u32);
-    let (x1, y1) = (((r.x + r.w).ceil() as u32).min(canvas.w), ((r.y + r.h).ceil() as u32).min(canvas.h));
-    (x0, y0, x1 - x0, y1 - y0)
+    let x0 = (r.x.floor().max(0.0) as u32).min(canvas.w);
+    let y0 = (r.y.floor().max(0.0) as u32).min(canvas.h);
+    let x1 = ((r.x + r.w).ceil().max(0.0) as u32).min(canvas.w);
+    let y1 = ((r.y + r.h).ceil().max(0.0) as u32).min(canvas.h);
+    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
 }
 
 fn keyboard_strip(t: &Theme, frame: &Frame) -> (Canvas, i32) {
@@ -1097,10 +1103,17 @@ impl App {
         }
         let max = self.max_scroll();
         let hard_bounce = self.theme().m.dp(HARD_BOUNCE_DP);
-        let mut s = self.top().1;
+        let prev_s = self.top().1;
+        let mut s = prev_s;
         if scroll::tick(&mut s, &mut self.fling, &mut self.bounce, &mut self.seek, self.frame.as_ref(), max, hard_bounce, now) {
             self.top_mut().1 = s;
-            self.update_install_follow();
+            if self.screen() == Screen::Installing {
+                if s < prev_s {
+                    self.install_follow_output = false;
+                } else if s > prev_s || (self.fling.is_none() && self.seek.is_none() && self.bounce.is_none()) {
+                    self.update_install_follow();
+                }
+            }
             self.dirty = true;
         }
         if let Some((glide, pitch, scrolled)) = self.glide {

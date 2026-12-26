@@ -54,7 +54,7 @@ pub fn gb(bytes: u64) -> String {
 /// is used, against the marketed size.
 pub fn storage_used(s: &Storage) -> Option<String> {
     let free = s.free?;
-    let used = capacity_gb(s.total) as f64 - free as f64 / 1e9;
+    let used = (capacity_gb(s.total) as f64 - free as f64 / 1e9).max(0.0);
     Some(format!("{used:.1}GB/{}", capacity(s.total)))
 }
 
@@ -627,7 +627,10 @@ const MONTHS: [Text; 12] = [
 /// A day of the calendar as the language writes it: `2026年5月8日`,
 /// `May 8, 2026`.
 fn day(l: Lang, year: i32, month: i32, d: i32) -> String {
-    texts::date::day(l, l.pick(MONTHS[(month - 1) as usize]), d, year)
+    match month.checked_sub(1).and_then(|m| usize::try_from(m).ok()).and_then(|i| MONTHS.get(i)) {
+        Some(&name) => texts::date::day(l, l.pick(name), d, year),
+        None => format!("{year}-{month:02}-{d:02}"),
+    }
 }
 
 /// `2026年4月1日`
@@ -1746,6 +1749,20 @@ mod tests {
         assert_eq!(users(Lang::Tr, &[0, 10]), "cihaz sahibi ve kullanıcı 10");
         assert_eq!(users(Lang::Ru, &[0, 10, 999]), "владелец, пользователь 10 и пользователь 999");
         assert_eq!(users(Lang::Fr, &[10]), texts::users::user(Lang::Fr, 10));
+    }
+
+    #[test]
+    fn storage_used_never_goes_negative() {
+        let s = Storage { total: 8 * 1024 * 1024 * 1024, free: Some(8_500_000_000) };
+        assert_eq!(storage_used(&s).as_deref(), Some("0.0GB/8GB"));
+    }
+
+    #[test]
+    fn out_of_range_patch_level_month_falls_back_cleanly() {
+        let zero = PatchLevel { year: 2026, month: 0, day: 1 };
+        let high = PatchLevel { year: 2026, month: 13, day: 5 };
+        assert_eq!(patch(Lang::En, &zero), "2026-00-01");
+        assert_eq!(patch(HANS, &high), "2026-13-05");
     }
 }
 

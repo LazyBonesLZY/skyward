@@ -459,7 +459,7 @@ impl App {
         let keypad = pane == Pane::Detail
             && self.screen() == Screen::Decrypt
             && matches!(self.state.data, Data::Locked { keys: Keys::Digits, .. });
-        let (r, radius) = focus::lit(&t, spot.stop, self.place_on(pane, &spot, offset)?, keypad);
+        let (r, radius) = focus::lit(&t, spot.group, spot.stop, self.place_on(pane, &spot, offset)?, keypad);
         let held = matches!(self.button, Some((_, Press::Power { .. } | Press::Slide { .. })));
         let alpha = if held || self.adjusting { LIGHT_HELD_ALPHA } else { LIGHT_ALPHA };
         Some((spot.group, r, radius, t.pal.accent.with_alpha(alpha)))

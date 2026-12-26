@@ -151,7 +151,7 @@ impl Canvas {
         let (top, bottom) = (rows.start.min(h), rows.end.clamp(rows.start.min(h), h));
         let (left, right) = (cols.start.min(w), cols.end.clamp(cols.start.min(w), w));
         let span = right - left;
-        let n = (span * (bottom - top) * 4) as usize;
+        let n = span as usize * (bottom - top) as usize * 4;
         let mut data = kept(n);
         data.clear();
         if n > 0 {
@@ -169,7 +169,7 @@ impl Canvas {
     /// what is not drawn yet is never shown.
     pub fn unfilled(w: u32, h: u32, rows: std::ops::Range<u32>) -> Self {
         let (top, bottom) = (rows.start.min(h), rows.end.clamp(rows.start.min(h), h));
-        let n = (w * (bottom - top) * 4) as usize;
+        let n = w as usize * (bottom - top) as usize * 4;
         let mut data = kept(n);
         if data.len() >= n {
             data.truncate(n);
@@ -258,8 +258,8 @@ impl Canvas {
         let copy_h = src.h.min(self.h - dst_y);
         let row_bytes = copy_w * 4;
         for row in 0..copy_h {
-            let from = (row * src.w) as usize * 4;
-            let to = (((dst_y + row) * self.w + dst_x) as usize) * 4;
+            let from = row as usize * src.w as usize * 4;
+            let to = ((dst_y + row) as usize * self.w as usize + dst_x as usize) * 4;
             self.data[to..to + row_bytes].copy_from_slice(&src.data[from..from + row_bytes]);
         }
     }
@@ -280,7 +280,7 @@ impl Canvas {
     /// Where the pixel (`x`, `y`) of a row and column held starts in `data`.
     #[inline]
     fn at(&self, x: i32, y: i32) -> usize {
-        (((y - self.top as i32) * self.span as i32 + x - self.left as i32) * 4) as usize
+        ((y - self.top as i32) as usize * self.span as usize + (x - self.left as i32) as usize) * 4
     }
 
     #[inline]
@@ -298,7 +298,7 @@ impl Canvas {
         assert!(self.whole(), "only a canvas holding all of itself is resized");
         self.h = h;
         self.bottom = h;
-        self.data.resize((self.w * h * 4) as usize, 0);
+        self.data.resize(self.w as usize * h as usize * 4, 0);
     }
 
     #[inline]
@@ -354,7 +354,7 @@ impl Canvas {
     /// column `x` it holds.
     pub fn paint_row(&mut self, y: u32, paint: impl Fn(usize) -> Rgba) {
         let start = self.at(self.left as i32, y as i32);
-        let row = &mut self.data[start..start + (self.span * 4) as usize];
+        let row = &mut self.data[start..start + self.span as usize * 4];
         for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let c = paint(self.left as usize + x);
             *p = [c.r, c.g, c.b, c.a];
@@ -376,10 +376,10 @@ impl Canvas {
     /// opaque canvas at `alpha` of its strength.
     pub fn lay(&mut self, layer: &Canvas, x: i32, y: i32, alpha: f32) {
         assert!(layer.whole(), "a layer laid holds all of itself");
-        if alpha <= 0.0 {
+        if alpha.is_nan() || alpha <= 0.0 {
             return;
         }
-        let strength = (alpha * 256.0).round() as u32;
+        let strength = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
         let lw = layer.w as i32;
         let (from, to) = self.columns(x, x + lw);
         let (x0, x1) = (from - x, to - x);
@@ -389,7 +389,7 @@ impl Canvas {
         let (first, last) = self.rows(y, y + layer.h as i32);
         for py in first..last {
             let ly = py - y;
-            let src = &layer.data[((ly * lw + x0) * 4) as usize..((ly * lw + x1) * 4) as usize];
+            let src = &layer.data[(ly as usize * lw as usize + x0 as usize) * 4..(ly as usize * lw as usize + x1 as usize) * 4];
             let start = self.at(x + x0, py);
             let dst = &mut self.data[start..start + src.len()];
             if src.as_chunks::<4>().0.iter().fold(255, |all, s| all & s[3]) == 255 {
@@ -419,10 +419,11 @@ impl Canvas {
     pub fn relay(&mut self, layer: &Canvas, now: &Canvas, x: i32, y: i32, level: f32) {
         assert_eq!((layer.w, layer.h), (now.w, now.h), "the two layers are one size");
         assert!(self.whole() && layer.whole() && now.whole(), "layers are laid again whole on a whole canvas");
-        if level <= 0.0 {
+        if level.is_nan() || level <= 0.0 {
             return;
         }
-        let (k, k8) = (level.min(1.0), (level.min(1.0) * 256.0).round() as i32);
+        let k = level.clamp(0.0, 1.0);
+        let k8 = (k * 256.0).round() as i32;
         let (lw, sw) = (layer.w as i32, self.w as i32);
         let (x0, x1) = ((-x).max(0), (sw - x).min(lw));
         for ly in 0..layer.h as i32 {
@@ -430,8 +431,8 @@ impl Canvas {
             if py < 0 || py >= self.h as i32 || x0 >= x1 {
                 continue;
             }
-            let (from, to) = (((ly * lw + x0) * 4) as usize, ((ly * lw + x1) * 4) as usize);
-            let start = ((py * sw + x + x0) * 4) as usize;
+            let (from, to) = ((ly as usize * lw as usize + x0 as usize) * 4, (ly as usize * lw as usize + x1 as usize) * 4);
+            let start = (py as usize * sw as usize + (x + x0) as usize) * 4;
             let dst = &mut self.data[start..start + to - from];
             let (was, is) = (layer.data[from..to].as_chunks::<4>().0, now.data[from..to].as_chunks::<4>().0);
             if was.iter().fold(255, |all, p| all & p[3]) == 255 {
@@ -529,6 +530,9 @@ impl Canvas {
         let (held, cols) = (self.held(), self.cols());
         assert!(cols.start <= x && x + w <= cols.end && held.start <= y && y + h <= held.end, "the part cropped lies in what is held");
         let mut out = Canvas::new(w, h);
+        if w == 0 || h == 0 {
+            return out;
+        }
         let part = w as usize * 4;
         for (k, dst) in out.data.chunks_exact_mut(part).enumerate() {
             let at = self.at(x as i32, (y as usize + k) as i32);
@@ -584,6 +588,9 @@ impl Canvas {
     pub fn runs(&self) -> Vec<Vec<Run>> {
         assert!(self.whole(), "runs are found on a whole canvas");
         let w = self.w as usize;
+        if w == 0 || self.h == 0 {
+            return vec![Vec::new(); self.h as usize];
+        }
         let cover = |a: u8| match a {
             0 => Cover::Clear,
             255 => Cover::Solid,
@@ -627,7 +634,7 @@ impl Canvas {
     pub fn crop_height(mut self, h: u32) -> Canvas {
         let h = h.min(self.h);
         let held = self.held();
-        self.data.truncate((self.span * (h.clamp(held.start, held.end) - held.start) * 4) as usize);
+        self.data.truncate(self.span as usize * (h.clamp(held.start, held.end) - held.start) as usize * 4);
         self.top = self.top.min(h);
         self.bottom = self.bottom.min(h);
         self.h = h;
@@ -1073,25 +1080,24 @@ impl Canvas {
         let (ell, ell_w) = face.glyph('…', scale);
         // A text that fits is drawn whole; one that does not ends in "…".
         let limit = max_w.filter(|&m| self.text_width(face, text, px) > m).map(|m| x + m);
-        let chars: Vec<char> = text.chars().collect();
         let mut pen = x;
         let mut prev: Option<GlyphId> = None;
-        for (i, &ch) in chars.iter().enumerate() {
+        for ch in text.chars() {
             let (id, aw) = face.glyph(ch, scale);
-            if let Some(p) = prev {
-                pen += sf.kern(p, id);
-            }
-            if let Some(lim) = limit {
-                let more = i + 1 < chars.len();
-                if pen + aw + if more { ell_w } else { 0.0 } > lim {
+            let kern = prev.map_or(0.0, |p| sf.kern(p, id));
+            if let Some(lim) = limit
+                && pen + kern + aw + ell_w > lim
+            {
+                if pen + ell_w <= lim {
                     self.glyph(face, ell, scale, pen, baseline, ink);
                     pen += ell_w;
-                    watched(|w| {
-                        w.cut.insert(text.to_string());
-                    });
-                    break;
                 }
+                watched(|w| {
+                    w.cut.insert(text.to_string());
+                });
+                break;
             }
+            pen += kern;
             self.glyph(face, id, scale, pen, baseline, ink);
             pen += aw;
             prev = Some(id);
@@ -1132,8 +1138,12 @@ impl Canvas {
     /// The size `text` is set at in a room `max_w` wide: `px`, or as much
     /// smaller as fits it there.
     pub fn fitting(&self, face: &Face, text: &str, px: f32, max_w: f32) -> f32 {
+        let px = px.max(1.0);
+        if !max_w.is_finite() || max_w <= 0.0 {
+            return 1.0;
+        }
         let w = self.text_width(face, text, px);
-        if w <= max_w {
+        if w <= max_w || w <= 0.0 {
             return px;
         }
         let part = max_w / w;
@@ -1141,7 +1151,7 @@ impl Canvas {
             let least = w.smaller.entry(text.to_string()).or_insert(part);
             *least = least.min(part);
         });
-        px * part
+        (px * part).max(1.0)
     }
 
     /// Glyph `id` with its pen position at (`x`, `baseline`), from its ink
@@ -1162,7 +1172,7 @@ impl Canvas {
         let (first, last) = self.rows(oy, oy + art.h as i32);
         for py in first..last {
             let gy = py - oy;
-            let covs = &art.cov[(gy * art.w as i32 + x0) as usize..(gy * art.w as i32 + x1) as usize];
+            let covs = &art.cov[gy as usize * art.w as usize + x0 as usize..gy as usize * art.w as usize + x1 as usize];
             let start = self.at(ox + x0, py);
             let row = self.data[start..start + covs.len() * 4].as_chunks_mut::<4>().0;
             for (k, (&c, p)) in covs.iter().zip(row).enumerate() {
@@ -1206,6 +1216,7 @@ impl Drop for Canvas {
 /// alpha kept: red and blue mixed in one multiply, then green.
 #[inline]
 fn mix(d: [u8; 4], s: [u8; 4], a: u32) -> [u8; 4] {
+    let a = a.min(256);
     let (dv, sv) = (u32::from_le_bytes(d), u32::from_le_bytes(s));
     let rb = (((sv & 0x00ff_00ff) * a + (dv & 0x00ff_00ff) * (256 - a) + 0x0080_0080) >> 8) & 0x00ff_00ff;
     let g = ((((sv >> 8) & 0xff) * a + ((dv >> 8) & 0xff) * (256 - a) + 0x80) >> 8) & 0xff;
@@ -1476,6 +1487,59 @@ mod tests {
         assert_eq!(dst.data[at(3, 1)..at(3, 1) + 4], [90, 120, 150, 255]);
         assert_eq!(dst.data[at(4, 2)..at(4, 2) + 4], [90, 120, 150, 255]);
         assert_eq!(dst.data[at(5, 2)], 0);
+    }
+
+    #[test]
+    fn zero_sized_crop_and_runs_do_not_panic() {
+        let src = graded(4);
+        let zero_w = src.crop(1, 1, 0, 2);
+        assert_eq!((zero_w.w, zero_w.h), (0, 2));
+        assert!(zero_w.data.is_empty());
+        let zero_h = src.crop(0, 0, 2, 0);
+        assert_eq!((zero_h.w, zero_h.h), (2, 0));
+        assert!(zero_h.data.is_empty());
+        assert_eq!(Canvas::new(0, 3).runs(), vec![Vec::new(); 3]);
+        assert!(Canvas::new(4, 0).runs().is_empty());
+    }
+
+    #[test]
+    fn lay_clamps_alpha_above_one() {
+        for layer_alpha in [255u8, 128u8] {
+            let layer = Canvas::filled(4, 4, Rgba { r: 20, g: 100, b: 220, a: layer_alpha });
+            let (mut expected, mut over) = (
+                Canvas::filled(4, 4, Rgba::rgb(240, 240, 240)),
+                Canvas::filled(4, 4, Rgba::rgb(240, 240, 240)),
+            );
+            expected.lay(&layer, 0, 0, 1.0);
+            over.lay(&layer, 0, 0, 1.75);
+            assert_eq!(over.data, expected.data);
+        }
+    }
+
+    #[test]
+    fn text_truncation_with_ellipsis_never_exceeds_max_width() {
+        let f = crate::font::bundled();
+        let mut c = Canvas::filled(400, 100, Rgba::rgb(255, 255, 255));
+        let px = 32.0;
+        let sample = "AVAW.example_long_text";
+        let full = c.text_width(&f.heading, sample, px);
+        for step in 0..=40 {
+            let max_w = full * step as f32 / 40.0;
+            let drawn = c.text(&f.heading, sample, 10.0, 50.0, px, Rgba::rgb(0, 0, 0), Some(max_w));
+            assert!(drawn <= max_w + 1e-3, "max_w={max_w}, drawn={drawn}");
+        }
+        assert_eq!(c.text(&f.heading, sample, 10.0, 50.0, px, Rgba::rgb(0, 0, 0), Some(0.0)), 0.0);
+        assert_eq!(c.text(&f.heading, sample, 10.0, 50.0, px, Rgba::rgb(0, 0, 0), Some(-5.0)), 0.0);
+    }
+
+    #[test]
+    fn fitting_guards_non_positive_max_width_and_stays_safe_to_draw() {
+        let f = crate::font::bundled();
+        let mut c = Canvas::filled(100, 100, Rgba::rgb(255, 255, 255));
+        assert!(c.fitting(&f.heading, "Hello", 40.0, 0.0) >= 1.0);
+        assert!(c.fitting(&f.heading, "Hello", 40.0, -20.0) >= 1.0);
+        assert!(c.fitting(&f.heading, "Hello", 40.0, f32::NAN) >= 1.0);
+        c.text_center_in(&f.heading, "Hello", 50.0, 50.0, 40.0, Rgba::rgb(0, 0, 0), 0.0);
     }
 }
 

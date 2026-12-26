@@ -117,8 +117,12 @@ pub fn find(spots: &[Spot], at: &Spot) -> Option<usize> {
 /// corners are: within a row of a list, as a list worked with the keys
 /// lights its rows, and over the whole of any other control, in its shape.
 /// `keypad` when the page types with the round keys of a screen lock's code.
-pub fn lit(t: &Theme, stop: Stop, r: Rect, keypad: bool) -> (Rect, f32) {
+pub fn lit(t: &Theme, group: Group, stop: Stop, r: Rect, keypad: bool) -> (Rect, f32) {
     let m = &t.m;
+    if group == Group::Dock {
+        let halo = m.dp(HALO_DP);
+        return (Rect::new(r.x - halo, r.y - halo, r.w + halo * 2.0, r.h + halo * 2.0), r.h / 2.0 + halo);
+    }
     match stop {
         Stop::Back => {
             let (cx, cy, radius) = widgets::back_disc(t);
@@ -131,6 +135,10 @@ pub fn lit(t: &Theme, stop: Stop, r: Rect, keypad: bool) -> (Rect, f32) {
         }
         Stop::Dot(_) => {
             let ((cx, cy), radius) = (r.centre(), m.dp(DOT_LIGHT_DP));
+            (Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius)
+        }
+        Stop::Hit(Action::JoinedDetails | Action::NetworkDetails(_)) => {
+            let ((cx, cy), radius) = (r.centre(), r.w.min(r.h) / 2.0 + m.dp(4.0));
             (Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius)
         }
         Stop::Hit(Action::Type(_)) if keypad => (r, r.w.min(r.h) / 2.0),
@@ -252,30 +260,44 @@ mod tests {
         let t = theme();
         let m = &t.m;
         let row = Rect::new(m.margin, 1000.0, 1440.0 - m.margin * 2.0, 200.0);
-        let (r, radius) = lit(&t, Stop::Hit(Action::Open(Screen::Wipe)), row, false);
+        let (r, radius) = lit(&t, Group::Page, Stop::Hit(Action::Open(Screen::Wipe)), row, false);
         assert!(r.x > row.x && r.y > row.y && r.x + r.w < row.x + row.w && r.y + r.h < row.y + row.h, "a row is lit within it");
         assert_eq!(radius, m.card_radius - m.dp(ROW_INSET_X_DP), "its corners following the card's");
         let track = Rect::new(m.margin, 2000.0, 1300.0, 196.0);
-        let (halo, round) = lit(&t, Stop::Hit(Action::Confirm(crate::app::Confirm::Wipe)), track, false);
+        let (halo, round) = lit(&t, Group::Page, Stop::Hit(Action::Confirm(crate::app::Confirm::Wipe)), track, false);
         assert!(halo.x < track.x && halo.y < track.y && halo.w > track.w && halo.h > track.h, "a track is lit as a halo round it");
         assert_eq!(round, halo.h / 2.0, "in its own capsule shape");
         let key = Rect::new(400.0, 2600.0, 266.0, 266.0);
-        assert_eq!(lit(&t, Stop::Hit(Action::Type(Cap::Char('5'))), key, true), (key, 133.0), "a round key of the code's keypad");
-        assert_eq!(lit(&t, Stop::Hit(Action::Type(Cap::Char('q'))), key, false), (key, m.dp(widgets::KEY_RADIUS_DP)), "a keyboard's key");
+        assert_eq!(lit(&t, Group::Page, Stop::Hit(Action::Type(Cap::Char('5'))), key, true), (key, 133.0), "a round key of the code's keypad");
+        assert_eq!(lit(&t, Group::Page, Stop::Hit(Action::Type(Cap::Char('q'))), key, false), (key, m.dp(widgets::KEY_RADIUS_DP)), "a keyboard's key");
         let (cx, cy, rr) = widgets::back_disc(&t);
-        let (disc, round) = lit(&t, Stop::Back, widgets::back_rect(&t), false);
+        let (disc, round) = lit(&t, Group::Fixed, Stop::Back, widgets::back_rect(&t), false);
         assert_eq!((disc.centre(), round), ((cx, cy), rr), "the `<` lit as the disc it sits on");
         let (bx, by, br) = widgets::button_disc(&t, 0);
-        let (disc, round) = lit(&t, Stop::Button(Action::TerminalHere), widgets::button_rect(&t, 0), false);
+        let (disc, round) = lit(&t, Group::Fixed, Stop::Button(Action::TerminalHere), widgets::button_rect(&t, 0), false);
         assert_eq!((disc.centre(), round), ((bx, by), br), "the bar's round button too");
         assert_eq!((bx + cx, by), (1440.0, cy), "across the screen from the `<`");
         let (sx, sy, sr) = widgets::button_disc(&t, 1);
-        let (disc, round) = lit(&t, Stop::Button(Action::OpenFolderMenu), widgets::button_rect(&t, 1), false);
+        let (disc, round) = lit(&t, Group::Fixed, Stop::Button(Action::OpenFolderMenu), widgets::button_rect(&t, 1), false);
         assert_eq!((disc.centre(), round), ((sx, sy), sr), "and the one to its left, on its own disc");
         assert!(sx + sr < bx - br, "the two discs stand apart");
         let choice = Rect::new(900.0, 400.0, 500.0, 150.0);
-        let (light, _) = lit(&t, Stop::Hit(Action::NewFolder), choice, false);
+        let (light, _) = lit(&t, Group::Menu, Stop::Hit(Action::NewFolder), choice, false);
         assert_eq!(light.centre(), choice.centre(), "a choice of the list a button opens, as a row");
         assert!(light.x > choice.x && light.y > choice.y && light.w < choice.w && light.h < choice.h, "within the choice");
+    }
+
+    #[test]
+    fn dock_capsules_and_wlan_round_buttons_use_matching_halo_shapes() {
+        let t = theme();
+        let pill = Rect::new(100.0, 2900.0, 500.0, 140.0);
+        let (halo, round) = lit(&t, Group::Dock, Stop::Hit(Action::Back), pill, false);
+        assert!(halo.x < pill.x && halo.w > pill.w && halo.h > pill.h, "dock buttons get a capsule halo");
+        assert_eq!(round, halo.h / 2.0);
+        let dot = Rect::new(1200.0, 600.0, 90.0, 90.0);
+        let (circle, radius) = lit(&t, Group::Page, Stop::Hit(Action::NetworkDetails(0)), dot, false);
+        assert_eq!(circle.centre(), dot.centre());
+        assert_eq!(circle.w, circle.h);
+        assert_eq!(radius, circle.w / 2.0);
     }
 }

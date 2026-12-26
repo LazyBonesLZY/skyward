@@ -24,53 +24,63 @@ pub struct Slots {
 }
 
 impl Slots {
-    /// As many slots as the panel has, no finger in any.
+    /// As many slots as the panel has (at least one), no finger in any.
     pub fn new(count: usize) -> Slots {
-        Slots { slots: vec![Slot { contact: -1, told: -1, at: (0, 0), moved: false }; count], current: 0 }
+        Slots { slots: vec![Slot { contact: -1, told: -1, at: (0, 0), moved: false }; count.max(1)], current: 0 }
     }
 
     pub fn count(&self) -> usize {
         self.slots.len()
     }
 
-    /// The values arriving from now on belong to `slot`.
+    /// The values arriving from now on belong to `slot`. Out-of-bounds
+    /// slot numbers are accepted and ignored by subsequent updates so a
+    /// misbehaving touch driver cannot panic or corrupt a valid slot.
     pub fn select(&mut self, slot: usize) {
-        assert!(slot < self.slots.len(), "the panel has {} slots, not a slot {slot}", self.slots.len());
         self.current = slot;
     }
 
     /// The contact in the slot the values belong to: negative once its
     /// finger has lifted.
     pub fn contact(&mut self, id: i32) {
-        self.slots[self.current].contact = id;
+        if let Some(slot) = self.slots.get_mut(self.current) {
+            slot.contact = id;
+        }
     }
 
     pub fn x(&mut self, x: i32) {
-        let slot = &mut self.slots[self.current];
-        slot.at.0 = x;
-        slot.moved = true;
+        if let Some(slot) = self.slots.get_mut(self.current) {
+            slot.at.0 = x;
+            slot.moved = true;
+        }
     }
 
     pub fn y(&mut self, y: i32) {
-        let slot = &mut self.slots[self.current];
-        slot.at.1 = y;
-        slot.moved = true;
+        if let Some(slot) = self.slots.get_mut(self.current) {
+            slot.at.1 = y;
+            slot.moved = true;
+        }
     }
 
     /// Take every slot as the panel holds it now: the slot its values
     /// belong to, and each slot's contact and where that is.
     pub fn restore(&mut self, current: usize, contacts: &[i32], xs: &[i32], ys: &[i32]) {
         self.select(current);
-        for (k, slot) in self.slots.iter_mut().enumerate() {
+        let n = self.slots.len().min(contacts.len()).min(xs.len()).min(ys.len());
+        for (k, slot) in self.slots[..n].iter_mut().enumerate() {
             slot.contact = contacts[k];
             slot.at = (xs[k], ys[k]);
             slot.moved = true;
+        }
+        for slot in &mut self.slots[n..] {
+            slot.contact = -1;
+            slot.moved = false;
         }
     }
 
     /// Where the contact in `slot` is, in the panel's own units.
     pub fn at(&self, slot: usize) -> (i32, i32) {
-        self.slots[slot].at
+        self.slots.get(slot).map_or((0, 0), |s| s.at)
     }
 
     /// What the fingers did since the last report, each where `place` puts
@@ -198,5 +208,50 @@ mod tests {
         assert_eq!(slots.at(2), (50, 60));
         assert_eq!(slots.lift_all(), [Touch::Up(1), Touch::Up(2)], "a panel gone lifts the fingers it followed");
         assert!(slots.lift_all().is_empty());
+    }
+
+    #[test]
+    fn zero_slot_panel_still_holds_one_slot() {
+        let mut slots = Slots::new(0);
+        assert_eq!(slots.count(), 1);
+        slots.contact(10);
+        slots.x(40);
+        slots.y(80);
+        assert_eq!(slots.at(0), (40, 80));
+        assert_eq!(slots.report(halved), [Touch::Down(0, 20.0, 40.0)]);
+    }
+
+    #[test]
+    fn out_of_range_slot_updates_are_ignored_without_corrupting_valid_slots() {
+        let mut slots = Slots::new(2);
+        slots.select(1);
+        slots.contact(7);
+        slots.x(100);
+        slots.y(200);
+        assert_eq!(slots.report(halved), [Touch::Down(1, 50.0, 100.0)]);
+        // A bogus slot must neither panic nor lift/move slot 1.
+        slots.select(99);
+        slots.contact(-1);
+        slots.x(999);
+        slots.y(999);
+        assert!(slots.report(halved).is_empty());
+        assert_eq!(slots.at(1), (100, 200));
+        assert_eq!(slots.at(99), (0, 0));
+    }
+
+    #[test]
+    fn restore_handles_short_slices_and_out_of_range_current() {
+        let mut slots = Slots::new(3);
+        slots.select(2);
+        slots.contact(5);
+        slots.x(20);
+        slots.y(30);
+        assert_eq!(slots.report(halved), [Touch::Down(2, 10.0, 15.0)]);
+        // Short slices update only the prefix and cleanly lift remaining slots.
+        slots.restore(99, &[12], &[60, 80], &[100]);
+        assert_eq!(slots.report(halved), [Touch::Up(2), Touch::Down(0, 30.0, 50.0)]);
+        // While current is out of bounds, stray events do not corrupt slot 0.
+        slots.contact(-1);
+        assert!(slots.report(halved).is_empty());
     }
 }

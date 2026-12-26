@@ -145,12 +145,17 @@ impl GlowClock {
 
     /// Let wall time run on to `now`.
     pub fn advance(&mut self, now: u64) {
-        let mut left = now.saturating_sub(self.last) as f32 / 1000.0;
+        // Bound a single jump so waking after a long screen-off idle cannot
+        // spin through millions of spring steps or stall on f32 precision.
+        let elapsed_ms = now.saturating_sub(self.last).min(10_000);
         self.last = now;
+        if elapsed_ms == 0 {
+            return;
+        }
         // Step at most 4 ms at a time so the springs stay true.
-        while left > 0.0 {
-            let dt = left.min(0.004);
-            left -= dt;
+        let steps = elapsed_ms.div_ceil(4);
+        let dt = elapsed_ms as f32 / (steps as f32 * 1000.0);
+        for _ in 0..steps {
             self.step(dt);
         }
     }
@@ -501,9 +506,10 @@ pub fn ink_wordmark(out: &mut Canvas, field: &Field, look: &Ink, sprite: &Sprite
     assert!(out.whole(), "the wordmark is inked on a whole screen");
     let w = out.w as usize;
     let Some((x0, y0, x1, y1)) = sprite.bounds(0.0, 0.0, scale, w, out.h as usize) else { return };
-    if alpha <= 0.0 {
+    if alpha.is_nan() || alpha <= 0.0 {
         return;
     }
+    let alpha = alpha.clamp(0.0, 1.0);
     // The ink at the grid points around the lettering, filled in between
     // as the field is.
     let cell = field.cell;
@@ -709,5 +715,18 @@ mod tests {
         assert!(gone.rgb.iter().all(|c| c.iter().all(|&v| (v - 243.0).abs() < 1e-3)));
         let top = full.rgb[full.cols * 10 + full.cols / 2];
         assert!(top.iter().any(|&v| (v - 243.0).abs() > 10.0), "colour at the top: {top:?}");
+    }
+
+    #[test]
+    fn advancing_across_a_long_idle_gap_terminates_with_finite_state() {
+        let mut clock = GlowClock::new(&LIGHT, 0);
+        clock.advance(200_000_000);
+        assert!(clock.time().is_finite());
+        assert!(clock.clock.is_finite());
+        assert!(clock.speed.x.is_finite() && clock.blend.x.is_finite());
+        assert!(clock.colors().iter().flatten().all(|v| v.is_finite()));
+        let before = clock.time();
+        clock.advance(200_000_016);
+        assert!(clock.time().is_finite() && clock.time() != before);
     }
 }

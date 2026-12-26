@@ -928,13 +928,20 @@ fn mask(c: &mut Canvas, h: f32, stops: &[(f32, f32)], color: Rgba, level: f32, s
         // one multiply, then its green; its alpha kept.
         let lit: [(u32, u32, u32); 4] = k.map(|k| ((ink[0] | ink[2] << 16) * k + 0x0080_0080, ink[1] * k + 0x80, 256 - k));
         let start = y as usize * row_len;
-        for quad in c.data[start..start + row_len].as_chunks_mut::<16>().0 {
-            for (px, &(lit_rb, lit_g, keep)) in quad.as_chunks_mut::<4>().0.iter_mut().zip(&lit) {
-                let v = u32::from_le_bytes(*px);
-                let rb = ((lit_rb + (v & 0x00ff_00ff) * keep) >> 8) & 0x00ff_00ff;
-                let g = ((lit_g + ((v >> 8) & 0xff) * keep) >> 8) & 0xff;
-                *px = (rb | (g << 8) | (v & 0xff00_0000)).to_le_bytes();
+        let (quads, rem) = c.data[start..start + row_len].as_chunks_mut::<16>();
+        let blend = |px: &mut [u8; 4], (lit_rb, lit_g, keep): (u32, u32, u32)| {
+            let v = u32::from_le_bytes(*px);
+            let rb = ((lit_rb + (v & 0x00ff_00ff) * keep) >> 8) & 0x00ff_00ff;
+            let g = ((lit_g + ((v >> 8) & 0xff) * keep) >> 8) & 0xff;
+            *px = (rb | (g << 8) | (v & 0xff00_0000)).to_le_bytes();
+        };
+        for quad in quads {
+            for (px, &terms) in quad.as_chunks_mut::<4>().0.iter_mut().zip(&lit) {
+                blend(px, terms);
             }
+        }
+        for (px, &terms) in rem.as_chunks_mut::<4>().0.iter_mut().zip(&lit) {
+            blend(px, terms);
         }
     }
 }
@@ -1006,9 +1013,10 @@ pub fn toast(c: &mut Canvas, t: &Theme, f: &Fonts, text: &str, over: Option<f32>
     let lines = wrap(c, &f.heading, text, px, m.w as f32 - m.margin * 2.0 - side * 2.0);
     let widest = lines.iter().map(|line| c.text_width(&f.heading, line, px)).fold(0.0, f32::max);
     let (w, h) = (widest + side * 2.0, line_h + m.sub_pitch * lines.len().saturating_sub(1) as f32);
+    let top_floor = m.status_cy * 2.0;
     let y = match over {
-        Some(top) => top - m.dp(TOAST_OVER_DP) - h,
-        None => m.h as f32 - m.dp(120.0),
+        Some(top) => (top - m.dp(TOAST_OVER_DP) - h).max(top_floor),
+        None => (m.h as f32 - m.dp(76.0) - h).max(top_floor),
     };
     let x = (m.w as f32 - w) / 2.0;
     c.fill_round_rect(x, y, w, h, line_h / 2.0, Rgba::rgb(30, 30, 30).with_alpha(235));
@@ -1134,9 +1142,10 @@ impl TextBox {
     pub fn creep(&self, line: &mut Line, back: bool) {
         let (from, to) = self.span(line);
         if back {
-            line.place(from - 1, from - 1);
+            let prev = from.saturating_sub(1);
+            line.place(prev, prev);
         } else {
-            line.place(to + 1, from);
+            line.place(to.saturating_add(1), from);
         }
     }
 }
@@ -1506,14 +1515,38 @@ pub enum DockButton {
 /// them for the gesture area; a `caption` is a line centred over them.
 /// Returns the bar and where each button is on it.
 pub fn dock_bar(t: &Theme, f: &Fonts, bg: Rgba, caption: Option<&str>, buttons: &[(&str, DockButton)]) -> (Canvas, Vec<Rect>) {
+    dock_bar_tinted(t, f, bg, caption, t.pal.value, buttons)
+}
+
+/// [`dock_bar`] with a chosen colour for the caption line.
+pub fn dock_bar_tinted(
+    t: &Theme,
+    f: &Fonts,
+    bg: Rgba,
+    caption: Option<&str>,
+    caption_ink: Rgba,
+    buttons: &[(&str, DockButton)],
+) -> (Canvas, Vec<Rect>) {
     let m = &t.m;
     let (h, mut pad, gap) = (m.dp(48.0), m.dp(12.0), m.dp(12.0));
     let line = if caption.is_some() { m.sub_pitch + m.dp(4.0) } else { 0.0 };
     let mut c = Canvas::new(m.w, (pad + line + h + m.dp(KEYBOARD_BOTTOM_DP)).ceil() as u32);
     c.clear(bg);
     if let Some(caption) = caption {
-        c.text_center_in(&f.value, caption, m.w as f32 / 2.0, pad + m.sub_pitch / 2.0, m.sub_px, t.pal.value, m.w as f32 - m.margin * 2.0);
+        let max_w = (m.w as f32 - m.margin * 2.0).max(1.0);
+        let cy = pad + m.sub_pitch / 2.0;
+        let full_w = c.text_width(&f.value, caption, m.sub_px);
+        if full_w > max_w * 1.35 {
+            let px = (m.sub_px * 0.85).max(1.0);
+            let drawn_w = c.text_width(&f.value, caption, px).min(max_w);
+            c.text_vc(&f.value, caption, (m.w as f32 - drawn_w) / 2.0, cy, px, caption_ink, Some(max_w));
+        } else {
+            c.text_center_in(&f.value, caption, m.w as f32 / 2.0, cy, m.sub_px, caption_ink, max_w);
+        }
         pad += line;
+    }
+    if buttons.is_empty() {
+        return (c, Vec::new());
     }
     let n = buttons.len() as f32;
     let w = (m.w as f32 - m.margin * 2.0 - gap * (n - 1.0)) / n;
@@ -1527,7 +1560,7 @@ pub fn dock_bar(t: &Theme, f: &Fonts, bg: Rgba, caption: Option<&str>, buttons: 
             DockButton::Faint => (t.pal.search, t.pal.placeholder),
         };
         c.fill_round_rect(x, pad, w, h, h / 2.0, fill);
-        c.text_center_in(&f.heading, label, x + w / 2.0, pad + h / 2.0, m.row_title_px, ink, w - h / 2.0);
+        c.text_center_in(&f.heading, label, x + w / 2.0, pad + h / 2.0, m.row_title_px, ink, (w - h / 2.0).max(1.0));
         rects.push(Rect::new(x, pad, w, h));
     }
     (c, rects)
@@ -1920,9 +1953,21 @@ const CHOICES_SHADOW: f32 = 10.7;
 #[allow(clippy::too_many_arguments)]
 pub fn choices(c: &mut Canvas, t: &Theme, f: &Fonts, row: Rect, names: &[&str], chosen: Option<usize>, held: Option<usize>) -> Vec<Rect> {
     let m = &t.m;
-    let w = m.dp(CHOICES_W);
-    let (x, y) = (row.x + row.w - m.dp(CHOICES_RIGHT) - w, row.y + m.dp(CHOICES_DROP));
-    choice_card(c, t, f, Rect::new(x, y, w, choices_height(t, names.len())), names, chosen, held)
+    let max_w = (m.w as f32 - m.margin * 2.0).max(0.0);
+    let w = m.dp(CHOICES_W).min(max_w);
+    let h = choices_height(t, names.len());
+    let lo_x = m.margin;
+    let hi_x = (m.w as f32 - m.margin - w).max(lo_x);
+    let x = (row.x + row.w - m.dp(CHOICES_RIGHT) - w).clamp(lo_x, hi_x);
+    let canvas_h = c.h as f32;
+    let drop_y = row.y + m.dp(CHOICES_DROP);
+    let y = if drop_y + h <= canvas_h {
+        drop_y.max(0.0)
+    } else {
+        let flip_y = row.y + row.h - m.dp(CHOICES_DROP) - h;
+        flip_y.clamp(0.0, (canvas_h - h).max(0.0))
+    };
+    choice_card(c, t, f, Rect::new(x, y, w, h), names, chosen, held)
 }
 
 // A list open under a round button of the bar, in dp: how far under the
@@ -1971,10 +2016,12 @@ fn choice_card(c: &mut Canvas, t: &Theme, f: &Fonts, at: Rect, names: &[&str], c
         Some(b) if fy >= b.y && fy < b.y + b.h => darker,
         _ => popup,
     });
+    let right_pad = if chosen.is_some() { m.dp(TICK_RIGHT + 10.0) } else { m.dp(CHOICE_TEXT_X) };
+    let text_max = (w - m.dp(CHOICE_TEXT_X) - right_pad).max(0.0);
     for (i, (name, at)) in names.iter().zip(&rects).enumerate() {
         let cy = at.y + at.h / 2.0;
         let ink = if chosen == Some(i) { t.pal.accent } else { t.pal.text };
-        c.text_vc(&f.heading, name, x + m.dp(CHOICE_TEXT_X), cy, m.dp(CHOICE_PX), ink, Some(w - m.dp(CHOICE_TEXT_X) * 2.0));
+        c.text_vc(&f.heading, name, x + m.dp(CHOICE_TEXT_X), cy, m.dp(CHOICE_PX), ink, Some(text_max));
         if chosen == Some(i) {
             tick(c, t, x + w - m.dp(TICK_RIGHT), cy, t.pal.accent);
         }
@@ -2029,6 +2076,21 @@ fn draw_active_pill(c: &mut Canvas, t: &Theme, card_x: f32, row_y: f32, card_w: 
     let m = &t.m;
     let r = (m.card_radius - m.dp(4.0)).max(0.0);
     c.fill_round_rect(card_x + m.dp(4.0), row_y + m.dp(3.0), card_w - m.dp(8.0), row_h - m.dp(6.0), r, active_tint(t));
+}
+
+/// How many leading `rows` of a [`list`] fit completely within `max_h`.
+pub fn list_fit_count(c: &Canvas, t: &Theme, f: &Fonts, rows: &[Row], max_h: f32) -> usize {
+    let mut used = 0.0;
+    let mut fit = 0;
+    for r in rows {
+        let h = layout(c, t, f, r).h;
+        if used + h > max_h {
+            break;
+        }
+        used += h;
+        fit += 1;
+    }
+    fit
 }
 
 /// A flat settings card holding `rows`.
@@ -2101,8 +2163,9 @@ pub fn device_card_active(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, title:
     let block = (tb - tt) + m.sub_gap + (sb - st);
     let ink_top = cy - block / 2.0;
     let header_ink = if active == Some(0) { t.pal.accent } else { t.pal.text };
-    c.text_top(&f.heading, title, tx, ink_top, m.account_title_px, header_ink, None);
-    c.text_top(&f.body, sub, tx, ink_top + (tb - tt) + m.sub_gap, m.sub_px, t.pal.subtitle, None);
+    let max_w = (right - m.chevron_inset - m.chevron_w - m.value_gap - tx).max(0.0);
+    c.text_top(&f.heading, title, tx, ink_top, m.account_title_px, header_ink, Some(max_w));
+    c.text_top(&f.body, sub, tx, ink_top + (tb - tt) + m.sub_gap, m.sub_px, t.pal.subtitle, Some(max_w));
     chevron(c, t, right - m.chevron_inset, cy, t.pal.chevron);
 
     let tone = Tone::page(t);
@@ -2199,7 +2262,9 @@ pub fn slider_card(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, caption: Capt
         }
     }
     // The caption is set like the account name, in the softer text colour.
-    c.text_vc(&f.heading, label, card_x + m.dp(53.7), lcy, m.account_title_px, t.pal.info, None);
+    let label_x = card_x + m.dp(53.7);
+    let label_max = (right - m.inner - label_x).max(0.0);
+    c.text_vc(&f.heading, label, label_x, lcy, m.account_title_px, t.pal.info, Some(label_max));
     let track = Rect::new(card_x + m.inner, slider_top, right - card_x - m.inner * 2.0, m.slider_h);
     slider(c, t, track.x, track.y, track.w, value);
     let mut below_rect = None;
@@ -2403,11 +2468,30 @@ pub fn keypad(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, pressed: 
 /// The code typed so far, as a dot for each character. Nothing is drawn
 /// for a code not started.
 pub fn code_dots(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, typed: usize) {
+    if typed == 0 {
+        return;
+    }
     let m = &t.m;
-    let pitch = m.dp(26.0);
-    let left = cx - (typed.saturating_sub(1) as f32) * pitch / 2.0;
-    for i in 0..typed {
-        c.fill_circle(left + i as f32 * pitch, cy, m.dp(7.0), t.pal.accent);
+    let base_pitch = m.dp(26.0);
+    let base_r = m.dp(7.0);
+    let max_half = (cx - m.margin).min(m.w as f32 - m.margin - cx).max(0.0);
+    let avail = max_half * 2.0;
+    let min_pitch = m.dp(10.0).max(1.0);
+    let max_dots = if avail > base_r * 2.0 {
+        ((avail - base_r) / min_pitch).floor() as usize + 1
+    } else {
+        1
+    };
+    let shown = typed.min(max_dots.max(1));
+    let pitch = if shown > 1 {
+        ((avail - base_r * 2.0).max(0.0) / (shown - 1) as f32).min(base_pitch)
+    } else {
+        0.0
+    };
+    let r = if shown > 1 { base_r.min(pitch * 0.4).min(max_half) } else { base_r.min(max_half) };
+    let left = cx - (shown - 1) as f32 * pitch / 2.0;
+    for i in 0..shown {
+        c.fill_circle(left + i as f32 * pitch, cy, r, t.pal.accent);
     }
 }
 
@@ -2735,16 +2819,26 @@ pub fn facts(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, rows: &[Fact], tone
         rects.push(Rect::new(card_x, top + row_h * i as f32, right - card_x, row_h));
         let cy = top + row_h * (i as f32 + 0.5);
         let tx = card_x + m.inner;
-        let tw = c.text_vc(&f.heading, r.title, tx, cy, m.row_title_px, tone.text, None);
         let value_right = if r.link {
             chevron(c, t, right - m.chevron_inset, cy, tone.chevron);
             right - m.chevron_inset - m.chevron_w - m.value_gap
         } else {
             right - m.inner
         };
-        let room = value_right - (tx + tw + m.dp(16.0));
-        let w = c.text_width(&f.value, &r.value, m.sub_px).min(room);
-        c.text_vc(&f.value, &r.value, value_right - w, cy, m.sub_px, tone.value, Some(room));
+        let avail = (value_right - tx).max(0.0);
+        let gap = m.dp(16.0);
+        let title_max = if r.value.is_empty() {
+            avail
+        } else {
+            let val_w = c.text_width(&f.value, &r.value, m.sub_px);
+            (avail - val_w.min(avail * 0.4) - gap).max(avail * 0.5).min(avail)
+        };
+        let tw = c.text_vc(&f.heading, r.title, tx, cy, m.row_title_px, tone.text, Some(title_max));
+        let room = (value_right - (tx + tw + gap)).max(0.0);
+        if room > 0.0 && !r.value.is_empty() {
+            let w = c.text_width(&f.value, &r.value, m.sub_px).min(room);
+            c.text_vc(&f.value, &r.value, value_right - w, cy, m.sub_px, tone.value, Some(room));
+        }
     }
     Block { bottom: top + h, rows: rects }
 }
@@ -3837,7 +3931,7 @@ mod tests {
         toast(&mut c, &t, &f, long, None);
         let two = dark(&c);
         assert!(two.0 >= t.m.margin && two.2 <= 1200.0 - t.m.margin, "between the screen's margins: {two:?}");
-        assert!(two.3 - two.1 > one.3 - one.1 && two.1 == one.1, "taller, from the same top: {one:?} {two:?}");
+        assert!(two.3 - two.1 > one.3 - one.1 && (two.3 - one.3).abs() <= 1.0 && two.1 < one.1, "taller, to the same bottom: {one:?} {two:?}");
         // Over a keyboard or a strip it ends above that, however many lines
         // it takes.
         let above = |text: &str| {
@@ -3882,5 +3976,64 @@ mod tests {
             let small: Vec<(String, f32)> = crate::canvas::take_watched().smaller.into_iter().filter(|(_, part)| *part < 0.7).collect();
             assert!(small.is_empty(), "too long for their place in {l:?}: {small:?}");
         }
+    }
+
+    #[test]
+    fn mask_covers_trailing_pixels_on_odd_widths() {
+        for w in [13u32, 14, 15] {
+            let mut c = Canvas::filled(w, 12, Rgba::rgb(255, 255, 255));
+            mask(&mut c, 12.0, &[(0.0, 1.0), (1.0, 1.0)], Rgba::rgb(0, 0, 0), 1.0, 0..0);
+            for y in 0..12 {
+                for x in 0..w {
+                    let px = c.data[(y as usize * w as usize + x as usize) * 4];
+                    assert!(px < 20, "w={w} ({x},{y}) left unmasked: {px}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn facts_with_long_title_never_overflows_card_right_edge() {
+        let t = Theme::light(400, 300, 1.0);
+        let f = crate::font::bundled();
+        let mut c = Canvas::filled(400, 300, t.pal.bg);
+        let rows = [
+            Fact { title: "An extraordinarily long localized summary label that exceeds card width", value: "Value123456".into(), link: false },
+            Fact { title: "Another extraordinarily long localized summary label with chevron link", value: "LinkedValue".into(), link: true },
+        ];
+        facts(&mut c, &t, &f, 20.0, &rows, &Tone::page(&t));
+        // Nothing inked past the card's right edge.
+        let right = (t.m.w as f32 - t.m.margin) as u32;
+        for y in 20..140u32 {
+            for x in right..t.m.w {
+                let p = &c.data[(y as usize * t.m.w as usize + x as usize) * 4..];
+                assert_eq!(p[0], t.pal.bg.r, "ink overflowed past card edge at ({x},{y}): {:?}", &p[..4]);
+            }
+        }
+    }
+
+    #[test]
+    fn tall_toast_wraps_upward_without_clipping_off_bottom() {
+        let t = Theme::light(600, 400, 1.5);
+        let f = crate::font::bundled();
+        let mut c = Canvas::filled(600, 400, t.pal.bg);
+        let text = "This is a very long recovery notification message that wraps across multiple lines to verify upward growth";
+        toast(&mut c, &t, &f, text, None);
+        let box_ = ink_box(&c, Rect::new(0.0, 0.0, 600.0, 400.0), |p| p[0] < 80);
+        assert!(box_.1 >= t.m.status_cy * 2.0 - 1.0, "stays below status bar: {box_:?}");
+        assert!(box_.3 <= 400.0 - t.m.dp(76.0) + 2.0, "anchored above bottom: {box_:?}");
+    }
+
+    #[test]
+    fn text_box_creep_at_start_does_not_underflow() {
+        let f = crate::font::bundled();
+        let mut line = Line::from("abc");
+        line.place(0, 0);
+        let field = text_box(&f, &line);
+        field.creep(&mut line, true);
+        assert_eq!((line.caret(), line.first()), (0, 0));
+        line.place(3, 0);
+        field.creep(&mut line, false);
+        assert_eq!(line.caret(), 3);
     }
 }

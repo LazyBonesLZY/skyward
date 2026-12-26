@@ -270,6 +270,15 @@ pub mod kms {
         len: usize,
     }
 
+    impl Drop for Buf {
+        fn drop(&mut self) {
+            if !self.map.is_null() && self.map != libc::MAP_FAILED.cast() && self.len > 0 {
+                unsafe { libc::munmap(self.map.cast(), self.len) };
+                self.map = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// A KMS object's properties by name, with their current values.
     struct Props(HashMap<String, (property::Handle, u64)>);
 
@@ -834,14 +843,6 @@ pub mod kms {
         }
     }
 
-    impl Drop for KmsSurface {
-        fn drop(&mut self) {
-            for buf in &self.bufs {
-                unsafe { libc::munmap(buf.map.cast(), buf.len) };
-            }
-        }
-    }
-
     impl Surface for KmsSurface {
         fn size(&self) -> (u32, u32) {
             (self.w, self.h)
@@ -909,8 +910,8 @@ pub mod kms {
 
         fn settle(&mut self) -> Result<()> {
             if self.flipping {
-                flipped(&self.card).context("flip")?;
                 self.flipping = false;
+                flipped(&self.card).context("flip")?;
             }
             Ok(())
         }

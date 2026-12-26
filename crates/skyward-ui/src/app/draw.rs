@@ -75,9 +75,13 @@ impl App {
             self.height = frame.height(&t);
             self.frame = Some(frame);
             self.clamp_scroll();
-            if std::mem::take(&mut self.install_scroll_pending)
-                && screen == Screen::Installing
+            let dragging_scroll = matches!(self.drag, Drag::Scroll { .. });
+            let flinging_up = self.fling.is_some_and(|fl| fl.at(u64::MAX).0 < self.top().1);
+            if screen == Screen::Installing
                 && self.install_follow_output
+                && !dragging_scroll
+                && !flinging_up
+                && std::mem::take(&mut self.install_scroll_pending)
             {
                 let (dock_h, rows_end) = {
                     let fr = self.frame.as_ref().expect("rendered above");
@@ -235,10 +239,17 @@ impl App {
 
     /// The charging screen, `level` of the way over the page drawn on `out`.
     fn compose_charging(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, level: f32, now: u64) {
-        let battery = info.battery.as_ref().expect("a cable went in on a phone whose battery is read");
+        let Some(battery) = info.battery.as_ref() else {
+            self.end_charging();
+            return;
+        };
         let (t, lang) = (self.full_theme(), self.state.lang);
         if !self.charge_art.as_ref().is_some_and(|a| a.shows(lang, battery)) {
-            self.charge_art = Some(charge::Art::new(f, &t.m, lang, battery).expect("the screens' face takes the charging screen's weight"));
+            let Ok(art) = charge::Art::new(f, &t.m, lang, battery) else {
+                self.end_charging();
+                return;
+            };
+            self.charge_art = Some(art);
         }
         let since = self.charging.as_ref().map_or(now, |c| c.since);
         let dither = match &mut self.split {
@@ -410,12 +421,14 @@ impl App {
         if let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
             let page = &self.frame.as_ref().expect("rendered above").canvas;
             let (x, y, rw, rh) = row_part(press.rect, page);
-            let pressed = t.pressed();
-            let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
-            let cx = Ctx { t: &pressed, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
-            let down = pages::render(screen, &cx).canvas;
-            assert_eq!((down.w, down.h), (page.w, page.h), "a page held down is laid out as it was");
-            self.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
+            if rw > 0 && rh > 0 {
+                let pressed = t.pressed();
+                let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
+                let cx = Ctx { t: &pressed, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
+                let down = pages::render(screen, &cx).canvas;
+                assert_eq!((down.w, down.h), (page.w, page.h), "a page held down is laid out as it was");
+                self.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
+            }
         }
         let view = View {
             scroll,
@@ -619,7 +632,7 @@ impl App {
             shine(out, Group::Strip);
         }
         if let Some(d) = &frame.dock {
-            out.put(&d.canvas, (out.h - d.canvas.h) as i32);
+            out.put(&d.canvas, out.h as i32 - d.canvas.h as i32);
             shine(out, Group::Dock);
         }
         if frame.back {
@@ -767,6 +780,8 @@ impl App {
         self.glow = None;
         self.row_press = None;
         self.row_art = None;
+        self.drag = Drag::Idle;
+        self.field = None;
         let hero = self.screen() == Screen::About;
         self.title = title_fade(hero);
         self.bar = bar_fade(hero);
@@ -829,6 +844,7 @@ mod tests {
             Screen::Reboot,
             Screen::Wipe,
             Screen::FactoryReset,
+            Screen::FormatData,
             Screen::Mount,
             Screen::Install,
             Screen::Choose(Place::Storage),
@@ -844,6 +860,7 @@ mod tests {
             Screen::TimeZone,
             Screen::TimeZones(Region::Asia),
             Screen::Logs,
+            Screen::KsuLkm,
             Screen::Update,
             Screen::SkywardUpdate,
             Screen::License,
@@ -1051,5 +1068,106 @@ mod tests {
         app.compose(&mut screen, &f, &i, "12:00", 4500);
         assert!(app.morph.is_none());
         assert_eq!(top(&screen), Some(home.ceil()));
+    }
+
+    #[test]
+    fn stale_drag_press_is_cleared_on_async_page_change_and_unplug_dismisses_charging() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.file_job_started(FileTask::Copy { paths: vec!["/a".into()], into: "/b".into() });
+        assert_eq!(app.screen(), Screen::FileJob);
+        let stop_xy = app
+            .frame(&f, &i)
+            .hits
+            .iter()
+            .find(|h| h.action == Action::StopJob)
+            .expect("FileJob offers Stop")
+            .rect
+            .centre();
+        app.touch(Touch::Down(0, stop_xy.0, stop_xy.1), &f, 200);
+        assert!(matches!(app.drag, Drag::Press { action: Some(Action::StopJob), .. }));
+        // Job ends asynchronously while finger is still down.
+        app.file_job_ended(JobEnd::Done, 300);
+        assert_eq!(app.screen(), Screen::Home);
+        assert!(app.state.job.is_none());
+        // Lifting the finger must not fire the stale StopJob action or panic.
+        assert!(app.touch(Touch::Up(0), &f, 400).is_empty());
+
+        // Plugging in starts charging; unplugging dismisses it; missing battery does not panic.
+        let mut screen = Canvas::new(W, H);
+        let with_bat = DeviceInfo { battery: Some(battery_at(70, Charge::Charging)), ..info() };
+        app.plugged(1000, true);
+        assert!(app.charging.is_some());
+        app.compose(&mut screen, &f, &with_bat, "12:00", 1200);
+        app.plugged(1300, false);
+        assert!(app.charging.as_ref().is_none_or(|c| !c.shown.on), "unplug starts dismissing charging screen");
+        // Battery disappears while charging is fading out -> compose does not panic.
+        app.compose(&mut screen, &f, &i, "12:00", 1350);
+        assert!(app.charging.is_none(), "missing battery clears charging overlay safely");
+    }
+
+    #[test]
+    fn long_page_grows_for_many_fstab_partitions_and_caps_clash_list() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Backup, W, H, PPD);
+        app.state.fstab_partitions = (0..30)
+            .map(|k| FstabBackupPart {
+                name: format!("part_{k}"),
+                mount_point: format!("/vendor/very/long/mount/point/partition_{k}"),
+                filesystem: "ext4".into(),
+                device: format!("/dev/block/by-name/part_{k}"),
+                logical: false,
+                is_userdata: false,
+                size: 64 * 1024 * 1024,
+                selected: false,
+            })
+            .collect();
+        app.refresh();
+        let fr = app.frame(&f, &i);
+        let confirm = fr
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Confirm(Confirm::Backup))
+            .expect("Backup page keeps its confirm track")
+            .rect;
+        assert!(confirm.y + confirm.h <= fr.canvas.h as f32, "grown canvas contains the bottom confirm track");
+
+        // Clash page with 120 clashing files keeps all Resolve buttons inside the canvas.
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.clash = Some(Clash {
+            clip: Clip { op: FileOp::Copy, paths: (0..120).map(|k| format!("/src/file_{k}.bin")).collect() },
+            into: "/dst".into(),
+            taken: (0..120).map(|k| format!("file_{k}.bin")).collect(),
+            folders: true,
+        });
+        app.open(Screen::Clash);
+        let fr = app.frame(&f, &i);
+        let resolves: Vec<Rect> = fr
+            .hits
+            .iter()
+            .filter(|h| matches!(h.action, Action::Resolve(_)))
+            .map(|h| h.rect)
+            .collect();
+        assert_eq!(resolves.len(), 4, "Merge, Replace, Skip, KeepBoth all present");
+        assert!(resolves.iter().all(|r| r.y + r.h <= fr.canvas.h as f32), "all Clash buttons lie inside canvas");
+    }
+
+    #[test]
+    fn filesystem_missing_row_and_long_decrypt_error_render_safely() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Filesystem, W, H, PPD);
+        app.state.filesystems = Some(Ok(Vec::new()));
+        app.state.fs_chosen = 3;
+        app.refresh();
+        let _ = app.frame(&f, &i);
+
+        let mut app = App::new(Screen::Decrypt, W, H, PPD);
+        app.state.data = Data::Failed("very long decrypt failure detail ".repeat(80));
+        app.refresh();
+        let fr = app.frame(&f, &i);
+        let again = fr.hits.iter().find(|h| h.action == Action::OpenData).expect("Try again button").rect;
+        let skip = fr.hits.iter().find(|h| h.action == Action::Skip).expect("Not now button").rect;
+        assert!(again.y + again.h <= skip.y, "Try again sits above Not now");
+        assert!(skip.y + skip.h <= fr.canvas.h as f32, "Not now stays inside canvas");
     }
 }

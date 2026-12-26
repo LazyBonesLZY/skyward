@@ -8,12 +8,6 @@ pub enum Missing {
     Details,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CustomScreen {
-    FormatData,
-    KsuLkm,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FstabBackupPart {
     pub name: String,
@@ -71,7 +65,7 @@ pub struct State {
     pub keep_recovery: bool,
     pub auto_install_ksu: bool,
     pub auto_ksu_note: Option<String>,
-    pub custom_screen: Option<CustomScreen>,
+    pub auto_ksu_failed: bool,
     pub fstab_partitions: Vec<FstabBackupPart>,
     pub ksu_slot_b: bool,
     pub ksu_builtin_ready: bool,
@@ -80,6 +74,8 @@ pub struct State {
     pub ksu_slot_a_installed: Option<bool>,
     pub ksu_slot_b_installed: Option<bool>,
     pub ksu_detected_lkm: Option<String>,
+    pub ksu_patching: bool,
+    pub ksu_result: Option<Result<String, String>>,
     pub pending_requests: Vec<RuntimeRequest>,
     pub reflash: Option<Reflash>,
     pub mounts: Result<Vec<MountRow>, String>,
@@ -193,7 +189,7 @@ impl Default for State {
             keep_recovery: true,
             auto_install_ksu: true,
             auto_ksu_note: None,
-            custom_screen: None,
+            auto_ksu_failed: false,
             fstab_partitions: Vec::new(),
             ksu_slot_b: false,
             ksu_builtin_ready: false,
@@ -202,6 +198,8 @@ impl Default for State {
             ksu_slot_a_installed: None,
             ksu_slot_b_installed: None,
             ksu_detected_lkm: None,
+            ksu_patching: false,
+            ksu_result: None,
             pending_requests: Vec::new(),
             reflash: None,
             mounts: Ok(Vec::new()),

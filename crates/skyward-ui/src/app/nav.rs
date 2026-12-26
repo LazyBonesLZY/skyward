@@ -147,6 +147,16 @@ impl App {
         let l = self.state.lang;
         match screen {
             Screen::Mount => self.state.mount_failure = None,
+            Screen::KsuLkm => {
+                if self.state.ksu_patching {
+                    self.say(
+                        l.among("正在修补引导分区，请等待完成", "正在修補引導分區，請等待完成", "Patching boot partition; please wait"),
+                        now,
+                    );
+                    return false;
+                }
+                self.state.ksu_result = None;
+            }
             // A slot picked and not switched to is put down.
             Screen::Slot => self.state.next_slot = None,
             // So is a system; the page stays while the boot partitions are
@@ -361,6 +371,12 @@ impl App {
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
+            Screen::KsuLkm => {
+                if let Some(slot) = self.state.next_slot {
+                    self.state.ksu_slot_b = slot == skyward_vab::Slot::B;
+                }
+                vec![Effect::ReadSlots]
+            }
             Screen::Systems => vec![Effect::ReadSystems],
             Screen::Restore => vec![self.find_backups()],
             // The wipe pages tell what wiping takes of the backups kept in

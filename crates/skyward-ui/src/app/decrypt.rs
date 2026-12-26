@@ -89,7 +89,7 @@ pub enum TurnedDown {
 impl TurnedDown {
     /// No further try is taken for `left` milliseconds from `now`.
     fn wait(left: u64, now: u64) -> TurnedDown {
-        TurnedDown::Wait { until: now + left, left: left.div_ceil(1000) }
+        TurnedDown::Wait { until: now.saturating_add(left), left: left.div_ceil(1000) }
     }
 }
 
@@ -141,7 +141,7 @@ impl App {
             }
         };
         self.state.turned_down = Some(refused);
-        self.pattern_wipe = (!self.state.pattern.is_empty()).then_some(now + WRONG_PATTERN_MS);
+        self.pattern_wipe = (!self.state.pattern.is_empty()).then_some(now.saturating_add(WRONG_PATTERN_MS));
         self.refresh();
     }
 
@@ -217,7 +217,9 @@ impl App {
     /// shorter.
     pub(super) fn lock_deadline(&self) -> Option<u64> {
         let counted = match self.state.turned_down {
-            Some(TurnedDown::Wait { until, left }) if self.display_on && self.screen() == Screen::Decrypt => Some(until.saturating_sub((left - 1) * 1000)),
+            Some(TurnedDown::Wait { until, left }) if self.display_on && self.screen() == Screen::Decrypt => {
+                Some(until.saturating_sub(left.saturating_sub(1).saturating_mul(1000)))
+            }
             _ => None,
         };
         [self.pattern_wipe, counted].into_iter().flatten().min()

@@ -119,7 +119,14 @@ impl Settings {
     }
 
     pub fn text(&self) -> String {
-        serde_json::to_string_pretty(self).expect("settings always make JSON") + "\n"
+        let mut clean = self.clone();
+        if !clean.brightness.is_finite() {
+            clean.brightness = State::default().brightness;
+        }
+        if !clean.vibration.is_finite() {
+            clean.vibration = State::default().vibration;
+        }
+        serde_json::to_string_pretty(&clean).expect("sanitized settings always make JSON") + "\n"
     }
 
     pub fn chosen(&self) -> Option<Lang> {

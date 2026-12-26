@@ -9,11 +9,12 @@
 use crate::canvas::Canvas;
 use crate::color::Rgba;
 use crate::theme::Theme;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use svgtypes::{SimplePathSegment, SimplifyingPathParser};
 use tiny_skia::{BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     /// An arrow pointing up, as the stock Settings' updater shows it.
     Install,
@@ -390,7 +391,7 @@ pub fn tile(c: &mut Canvas, t: &Theme, x: f32, y: f32, color: Rgba, icon: Icon) 
 }
 
 /// What is drawn from outlines: a tile, or a glyph.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Art {
     Tile,
     Glyph(Icon),
@@ -403,16 +404,19 @@ struct Coverage {
     alpha: Vec<u8>,
 }
 
-/// A drawing as it was made: what, at what size, and what it covers.
-struct Made {
-    art: Art,
-    size: f32,
-    cover: Arc<Coverage>,
-}
+/// So many rasterized drawings at the most are kept; past that, they are
+/// drawn anew.
+const DRAWN_KEPT: usize = 256;
+
+type DrawnCache = HashMap<(Art, u32), Arc<Coverage>>;
 
 /// Each drawing made, which the pages ask for over and over, the same few
 /// at the same few sizes.
-static DRAWN: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+static DRAWN: OnceLock<Mutex<DrawnCache>> = OnceLock::new();
+
+fn drawn_cache() -> &'static Mutex<DrawnCache> {
+    DRAWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Draw `art` in `ink`, its box `size` across centred on (`cx`, `cy`) and
 /// set on whole pixels, as the stock views are laid out; only what falls in
@@ -441,16 +445,20 @@ fn draw(c: &mut Canvas, art: Art, cx: f32, cy: f32, size: f32, ink: Rgba) {
 /// What `art` covers of its box `size` across, made the first time it is
 /// asked for at that size.
 fn coverage(art: Art, size: f32) -> Arc<Coverage> {
-    let found = DRAWN.lock().expect("no one panics holding the drawings").iter().find(|m| m.art == art && m.size == size).map(|m| m.cover.clone());
-    if let Some(cover) = found {
-        return cover;
+    let key = (art, size.to_bits());
+    if let Some(cover) = drawn_cache().lock().expect("no one panics holding the drawings").get(&key) {
+        return cover.clone();
     }
     let (parts, scale) = match art {
         Art::Tile => (TILE, 1.0),
         Art::Glyph(icon) => outline(icon),
     };
     let cover = Arc::new(rasterize(parts, scale, size));
-    DRAWN.lock().expect("no one panics holding the drawings").push(Made { art, size, cover: cover.clone() });
+    let mut cache = drawn_cache().lock().expect("no one panics holding the drawings");
+    if cache.len() >= DRAWN_KEPT {
+        cache.clear();
+    }
+    cache.insert(key, cover.clone());
     cover
 }
 
