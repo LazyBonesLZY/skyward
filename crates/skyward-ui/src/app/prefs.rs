@@ -829,6 +829,15 @@ mod tests {
             app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Confirm(Confirm::PatchKsu)),
             "slider hidden when built-in LKM is absent"
         );
+        // An external .ko alone does not unlock the built-in LKM slider or queue a patch request.
+        app.state.ksu_detected_lkm = Some("/sdcard/Download/kernelsu.ko".into());
+        app.refresh();
+        assert!(
+            app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Confirm(Confirm::PatchKsu)),
+            "slider stays hidden when only an external LKM is detected"
+        );
+        app.confirmed(Confirm::PatchKsu, 550);
+        assert!(app.take_requests().is_empty(), "PatchKsu refuses to queue when built-in LKM is absent");
         app.state.ksu_builtin_ready = true;
         app.refresh();
         assert!(

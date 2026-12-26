@@ -103,7 +103,7 @@ pub(crate) fn ksu_lkm_page(cx: &Ctx) -> Frame {
     let top = t.m.content_top;
     let title = l.among("修补 KernelSU (内置 6.6)", "修補 KernelSU (內建 6.6)", "Patch KernelSU (Built-in 6.6)");
     let target_part = if s.ksu_slot_b { &s.ksu_part_b } else { &s.ksu_part_a };
-    let lkm_available = s.ksu_builtin_ready || s.ksu_detected_lkm.is_some();
+    let lkm_available = s.ksu_builtin_ready;
 
     let (c, out) = crate::orig_pages::grow_page(cx, |mut c| {
         let mut out = Vec::new();
@@ -199,15 +199,13 @@ pub(crate) fn ksu_lkm_page(cx: &Ctx) -> Frame {
                     "Built-in Linux 6.6 bundle ready (/skyward/lkm/kernelsu.ko + ksuinit), no file selection needed",
                 ),
             )
-        } else if let Some(det) = s.ksu_detected_lkm.as_deref() {
-            (GREEN, det)
         } else {
             (
                 ORANGE,
                 l.among(
-                    "未检测到 /skyward/lkm/kernelsu.ko",
-                    "未偵測到 /skyward/lkm/kernelsu.ko",
-                    "Built-in /skyward/lkm/kernelsu.ko not found",
+                    "未检测到内置 /skyward/lkm/kernelsu.ko + ksuinit",
+                    "未偵測到內建 /skyward/lkm/kernelsu.ko + ksuinit",
+                    "Built-in /skyward/lkm/kernelsu.ko + ksuinit not found",
                 ),
             )
         };

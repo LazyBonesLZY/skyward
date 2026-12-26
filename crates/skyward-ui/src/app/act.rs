@@ -901,7 +901,7 @@ impl App {
                         l.among("正在修补引导分区，请等待完成", "正在修補引導分區，請等待完成", "Patching boot partition; please wait"),
                         now,
                     );
-                } else if !self.state.ksu_builtin_ready && self.state.ksu_detected_lkm.is_none() {
+                } else if !self.state.ksu_builtin_ready {
                     self.say(
                         l.among("未检测到内置 KernelSU 模块", "未偵測到內建 KernelSU 模組", "Built-in KernelSU module not found"),
                         now,
