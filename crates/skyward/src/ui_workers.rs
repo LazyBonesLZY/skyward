@@ -1,8 +1,8 @@
 use super::*;
 use crate::relabel;
 use crate::runtime_logic::{
-    format_manual_ksu_result, select_auto_ksu_slots, should_restore_usb_gadget, summarize_auto_ksu,
-    ActiveWorkers, AutoKsuSlotResult, TextLocale,
+    format_manual_ksu_result, select_auto_ksu_slots, should_rebind_usb_gadget, summarize_auto_ksu,
+    ActiveWorkers, AutoKsuSlotResult, TextLocale, UsbGadgetAction,
 };
 use skyward_crypto::refused::Refused;
 use skyward_install::ksu::EnsureKsuOutcome;
@@ -901,18 +901,78 @@ impl Pages<'_> {
         Ok(())
     }
 
-    pub(super) fn check_usb_host_edge(&mut self) {
+    fn usb_gadget_status(&self) -> (bool, bool) {
+        let Some(controller) = skyward_sys::prop("sys.usb.controller")
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+        else {
+            return (false, false);
+        };
+        let udc_exists = Path::new("/sys/class/udc").join(&controller).exists();
+        let gadget_bound = fs::read_to_string("/config/usb_gadget/g1/UDC")
+            .ok()
+            .is_some_and(|u| {
+                let t = u.trim();
+                !t.is_empty() && t == controller
+            });
+        (udc_exists, gadget_bound)
+    }
+
+    fn ensure_marble_udc_ready(&self) {
+        if self.cfg.device.codename != "marble"
+            || self.usb_host_active()
+            || skyward_sys::usb::resting() == "none"
+        {
+            return;
+        }
+        let (udc_exists, _) = self.usb_gadget_status();
+        if !udc_exists
+            && let Err(e) = crate::ensure_marble_peripheral_udc(Duration::from_secs(2))
+        {
+            let _ = skyward_sys::kmsg(&format!("Marble peripheral UDC bring-up deferred: {e:#}"));
+        }
+    }
+
+    pub(super) fn check_usb_host_edge(&mut self, now: u64) {
         let is_host = self.usb_host_active();
-        if should_restore_usb_gadget(&mut self.was_usb_host, is_host, self.fastboot, self.sideloading) {
-            self.restore_peripheral_usb();
+        let (udc_exists, gadget_bound) = self.usb_gadget_status();
+        let resting_enabled = skyward_sys::usb::resting() != "none"
+            && !matches!(
+                skyward_sys::prop("sys.usb.config").as_deref(),
+                Some("sideload" | "fastboot")
+            );
+        match should_rebind_usb_gadget(
+            &mut self.was_usb_host,
+            is_host,
+            self.fastboot,
+            self.sideloading,
+            resting_enabled,
+            udc_exists,
+            gadget_bound,
+            now,
+            &mut self.usb_rebind_at,
+        ) {
+            UsbGadgetAction::None => {}
+            UsbGadgetAction::RestoreAfterHost => {
+                let _ = skyward_sys::kmsg("USB OTG host mode exited; restoring peripheral gadget");
+                self.restore_peripheral_usb();
+            }
+            UsbGadgetAction::RebindUnbound => {
+                let _ = skyward_sys::kmsg("USB UDC present with unbound gadget; rebinding peripheral gadget");
+                self.restore_peripheral_usb();
+            }
         }
     }
 
     fn restore_peripheral_usb(&self) {
         skyward_sys::usb::set_adb(self.app.state.adb);
         skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
+        self.ensure_marble_udc_ready();
+        if self.usb_host_active() {
+            return;
+        }
         if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
-            let _ = skyward_sys::kmsg(&format!("USB gadget restore after OTG unplug: {e:#}"));
+            let _ = skyward_sys::kmsg(&format!("USB gadget restore failed: {e:#}"));
         }
     }
 }
@@ -1575,6 +1635,7 @@ impl Pages<'_> {
         skyward_sys::usb::set_adb(self.app.state.adb);
         skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
         if !self.usb_host_active() {
+            self.ensure_marble_udc_ready();
             skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
         }
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
@@ -1598,11 +1659,14 @@ impl Pages<'_> {
             (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
                 Ok(t) => {
                     self.transfer = Some(t);
-                    if rests
-                        && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
-                    {
-                        skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-                        self.app.report(&format!("{e:#}"), now);
+                    if rests {
+                        self.ensure_marble_udc_ready();
+                        if !self.usb_host_active()
+                            && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
+                        {
+                            skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
+                            self.app.report(&format!("{e:#}"), now);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1633,11 +1697,14 @@ impl Pages<'_> {
         if !self.fastboot && !self.sideloading {
             skyward_sys::usb::set_adb(self.app.state.adb);
             skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
-            if !self.usb_host_active()
-                && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
-            {
-                let _ = skyward_sys::kmsg(&format!("post-decrypt USB switch failed: {e:#}"));
-                self.app.report(&format!("{e:#}"), now);
+            if !self.usb_host_active() {
+                self.ensure_marble_udc_ready();
+                if !self.usb_host_active()
+                    && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
+                {
+                    let _ = skyward_sys::kmsg(&format!("post-decrypt USB switch failed: {e:#}"));
+                    self.app.report(&format!("{e:#}"), now);
+                }
             }
         }
         Ok(())
@@ -1831,13 +1898,16 @@ impl Pages<'_> {
     fn adb(&mut self, on: bool, now: u64) -> Result<()> {
         skyward_sys::usb::set_adb(on);
         skyward_sys::kmsg(if on { "adb is turned on" } else { "adb is turned off" })?;
-        if !self.fastboot
-            && !self.sideloading
-            && !self.usb_host_active()
-            && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
-        {
-            skyward_sys::kmsg(&format!("the port did not go over to adb turned {}: {e:#}", if on { "on" } else { "off" }))?;
-            self.app.report(&format!("{e:#}"), now);
+        if !self.fastboot && !self.sideloading && !self.usb_host_active() {
+            if on {
+                self.ensure_marble_udc_ready();
+            }
+            if !self.usb_host_active()
+                && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
+            {
+                skyward_sys::kmsg(&format!("the port did not go over to adb turned {}: {e:#}", if on { "on" } else { "off" }))?;
+                self.app.report(&format!("{e:#}"), now);
+            }
         }
         Ok(())
     }

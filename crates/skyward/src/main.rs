@@ -744,9 +744,20 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
     if cfg.device.codename == "marble" {
-        boot_marble_adsp();
+        boot_marble_adsp(cfg, false);
+        if !marble_usb_in_host_mode() {
+            match ensure_marble_peripheral_udc(std::time::Duration::from_secs(2)) {
+                Ok(ctrl) => {
+                    let _ = skyward_sys::kmsg(&format!("Marble peripheral UDC ready: {ctrl}"));
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("Marble early peripheral UDC deferred: {e:#}"));
+                }
+            }
+        }
         let bg_cfg = cfg.clone();
         let _ = std::thread::Builder::new().name("marble-peripherals".into()).spawn(move || {
+            boot_marble_adsp(&bg_cfg, true);
             if !Path::new("/sys/module/qti_battery_charger_main").exists()
                 && let Err(e) = load_modules(&bg_cfg, &["qti_battery_charger_main".into()])
             {
@@ -918,17 +929,19 @@ const NOBODY: u32 = u32::MAX;
 const FIRMWARE_FALLBACK: &str = "/proc/sys/kernel/firmware_config/force_sysfs_fallback";
 
 #[cfg(target_os = "android")]
+const FIRMWARE_CLASS_PATH: &str = "/sys/module/firmware_class/parameters/path";
+
+#[cfg(target_os = "android")]
 const FIRMWARE_SHOWN: &str = "/firmware";
 
 #[cfg(target_os = "android")]
 fn mount_firmware(partition: &str) -> Result<()> {
-    let shown = Path::new(FIRMWARE_SHOWN);
-    if skyward_block::mount::is_mount_point(shown)? {
-        return Ok(());
-    }
     let at = skyward_block::fstab::mount(partition)?;
-    std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
-    skyward_block::mount::bind(&at, shown)?;
+    let shown = Path::new(FIRMWARE_SHOWN);
+    if !skyward_block::mount::is_mount_point(shown)? {
+        std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
+        skyward_block::mount::bind(&at, shown)?;
+    }
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
 }
 
@@ -1115,9 +1128,13 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot, start_usb: bool) -> Resu
                 let _ = std::fs::write(FIRMWARE_FALLBACK, "1");
                 if let Err(e) = load_modules(cfg, &cfg.modules.load) { let _ = skyward_sys::kmsg(&format!("driver fallback: {e:#}")); }
                 let _ = skyward_sys::ueventd::apply();
-                boot_marble_adsp();
+                boot_marble_adsp(cfg, false);
+                if !marble_usb_in_host_mode() {
+                    let _ = ensure_marble_peripheral_udc(std::time::Duration::from_secs(2));
+                }
                 let bg_cfg = cfg.clone();
                 let _ = std::thread::Builder::new().name("marble-fallback-peripherals".into()).spawn(move || {
+                    boot_marble_adsp(&bg_cfg, true);
                     marble_motor(&bg_cfg);
                     let _ = skyward_sys::ueventd::apply();
                     if start_usb {
@@ -1208,7 +1225,7 @@ fn prepare_marble_fastboot(cfg: &DeviceConfig) -> Result<()> {
     skyward_sys::ueventd::apply()?;
     let timeout = std::time::Duration::from_secs(5);
     skyward_sys::wait_file(Path::new("/dev/dri/card0"), timeout).context("wait for the Marble Fastbootd display")?;
-    wait_marble_udc(timeout, true)?;
+    wait_marble_udc(timeout, true, true)?;
     anyhow::ensure!(
         Path::new("/config/usb_gadget/g1/functions/ffs.fastboot").is_dir(),
         "init did not create the Fastboot function"
@@ -1216,22 +1233,155 @@ fn prepare_marble_fastboot(cfg: &DeviceConfig) -> Result<()> {
     skyward_sys::kmsg("Marble Fastbootd display and USB controller are ready")
 }
 
+#[cfg(any(target_os = "android", test))]
+fn sanitize_adsp_fw_name(raw: &[u8]) -> Option<String> {
+    let trimmed = std::str::from_utf8(raw).ok()?.trim_end_matches('\0').trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn find_dt_property(dir: &Path, prop_name: &str, max_depth: usize) -> Option<Vec<u8>> {
+    let candidate = dir.join(prop_name);
+    if candidate.is_file()
+        && let Ok(bytes) = std::fs::read(&candidate)
+    {
+        return Some(bytes);
+    }
+    if max_depth == 0 {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            (ft.is_dir() && !ft.is_symlink()).then(|| e.path())
+        })
+        .collect();
+    subdirs.sort();
+    for sub in subdirs {
+        if let Some(found) = find_dt_property(&sub, prop_name, max_depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Discover Marble's ADSP firmware filename from Device Tree `adsp-fw-name`
+/// (Marble's `DTBO[2]` sets `adsp-fw-name = "adsp2.mdt"` on `adsp_loader`),
+/// falling back to `"adsp2.mdt"` when present in the mounted firmware dirs.
+#[cfg(any(target_os = "android", test))]
+fn discover_marble_adsp_fw_name(dt_root: &Path, fw_dirs: &[&Path]) -> Option<String> {
+    for rel in [
+        "soc/qcom,msm-adsp-loader/adsp-fw-name",
+        "soc/qcom,adsp-loader/adsp-fw-name",
+        "soc/adsp_loader/adsp-fw-name",
+        "soc/adsp-loader/adsp-fw-name",
+    ] {
+        let p = dt_root.join(rel);
+        if let Ok(bytes) = std::fs::read(&p)
+            && let Some(name) = sanitize_adsp_fw_name(&bytes)
+        {
+            return Some(name);
+        }
+    }
+    let soc = dt_root.join("soc");
+    if soc.is_dir()
+        && let Some(bytes) = find_dt_property(&soc, "adsp-fw-name", 3)
+        && let Some(name) = sanitize_adsp_fw_name(&bytes)
+    {
+        return Some(name);
+    }
+    if let Some(bytes) = find_dt_property(dt_root, "adsp-fw-name", 3)
+        && let Some(name) = sanitize_adsp_fw_name(&bytes)
+    {
+        return Some(name);
+    }
+    for dir in fw_dirs {
+        if dir.join("adsp2.mdt").is_file() {
+            return Some("adsp2.mdt".to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "android")]
+fn ensure_marble_firmware_search_path(cfg: &DeviceConfig) {
+    let _ = std::fs::write(FIRMWARE_FALLBACK, "1");
+    let has_image = Path::new("/vendor/firmware_mnt/image").is_dir()
+        || Path::new("/firmware/image").is_dir();
+    if !has_image
+        && let Some(firmware) = &cfg.firmware
+        && let Err(e) = mount_firmware(&firmware.partition)
+    {
+        let _ = skyward_sys::kmsg(&format!(
+            "Marble firmware mount ({}) deferred: {e:#}",
+            firmware.partition
+        ));
+    }
+    stage_touch_firmware();
+    let preferred = [
+        "/vendor/firmware_mnt/image",
+        "/firmware/image",
+        "/vendor/firmware",
+    ]
+    .into_iter()
+    .find(|dir| Path::new(dir).is_dir());
+    if let Some(dir) = preferred
+        && Path::new(FIRMWARE_CLASS_PATH).exists()
+    {
+        let current = std::fs::read_to_string(FIRMWARE_CLASS_PATH).unwrap_or_default();
+        if current.trim() != dir {
+            match std::fs::write(FIRMWARE_CLASS_PATH, dir) {
+                Ok(()) => {
+                    let _ = skyward_sys::kmsg(&format!("firmware_class.path set to {dir}"));
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("firmware_class.path not set to {dir}: {e}"));
+                }
+            }
+        }
+    }
+}
+
 /// Start Marble's ADSP PAS remoteproc so `qti_pmic_glink`, `ucsi_qti_glink`,
 /// and `qti_battery_charger_main` come online to negotiate Type-C CC OTG host
 /// role and supply 5V VBUS boost to USB OTG drives.
 #[cfg(target_os = "android")]
-fn boot_marble_adsp() {
-    let legacy_boot = Path::new("/sys/kernel/boot_adsp/boot");
-    if legacy_boot.exists() {
-        let _ = std::fs::write(legacy_boot, "1");
+fn boot_marble_adsp(cfg: &DeviceConfig, retry_only_offline: bool) {
+    let mut fw_search_ready = false;
+    if !retry_only_offline {
+        ensure_marble_firmware_search_path(cfg);
+        fw_search_ready = true;
+        let legacy_boot = Path::new("/sys/kernel/boot_adsp/boot");
+        if legacy_boot.exists() {
+            let _ = std::fs::write(legacy_boot, "1");
+        }
     }
     let Ok(entries) = std::fs::read_dir("/sys/class/remoteproc") else {
         return;
     };
+    let fw_dirs = [
+        Path::new("/vendor/firmware_mnt/image"),
+        Path::new("/firmware/image"),
+        Path::new("/vendor/firmware"),
+        Path::new("/system/etc/firmware"),
+    ];
+    let mut desired_fw: Option<Option<String>> = None;
     for entry in entries.flatten() {
         let rproc = entry.path();
         let name = std::fs::read_to_string(rproc.join("name")).unwrap_or_default();
-        let fw = std::fs::read_to_string(rproc.join("firmware")).unwrap_or_default();
+        let fw_path = rproc.join("firmware");
+        let mut fw = std::fs::read_to_string(&fw_path).unwrap_or_default();
         if !name.to_ascii_lowercase().contains("adsp") && !fw.to_ascii_lowercase().contains("adsp") {
             continue;
         }
@@ -1239,12 +1389,48 @@ fn boot_marble_adsp() {
         let state = std::fs::read_to_string(&state_path).unwrap_or_default();
         let trimmed = state.trim();
         if matches!(trimmed, "running" | "attached") {
-            let _ = skyward_sys::kmsg(&format!(
-                "Marble ADSP remoteproc {} ({}) already {trimmed}",
-                rproc.display(),
-                name.trim()
-            ));
+            if !retry_only_offline {
+                let _ = skyward_sys::kmsg(&format!(
+                    "Marble ADSP remoteproc {} ({}, fw={}) already {trimmed}",
+                    rproc.display(),
+                    name.trim(),
+                    fw.trim()
+                ));
+            }
             continue;
+        }
+        if retry_only_offline && trimmed != "offline" {
+            continue;
+        }
+        if !fw_search_ready {
+            ensure_marble_firmware_search_path(cfg);
+            fw_search_ready = true;
+        }
+        let target_fw = desired_fw
+            .get_or_insert_with(|| discover_marble_adsp_fw_name(Path::new("/proc/device-tree"), &fw_dirs))
+            .as_deref();
+        if let Some(target_fw) = target_fw
+            && fw.trim() != target_fw
+        {
+            match std::fs::write(&fw_path, target_fw) {
+                Ok(()) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "Marble ADSP remoteproc {} ({}) firmware {} -> {target_fw}",
+                        rproc.display(),
+                        name.trim(),
+                        fw.trim()
+                    ));
+                    fw = std::fs::read_to_string(&fw_path).unwrap_or_else(|_| target_fw.to_string());
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "Marble ADSP remoteproc {} ({}) firmware set to {target_fw} failed (was {}): {e}",
+                        rproc.display(),
+                        name.trim(),
+                        fw.trim()
+                    ));
+                }
+            }
         }
         match std::fs::write(&state_path, "start") {
             Ok(()) => {
@@ -1259,9 +1445,10 @@ fn boot_marble_adsp() {
             }
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!(
-                    "Marble ADSP remoteproc {} ({}) start failed (was {trimmed}): {e}",
+                    "Marble ADSP remoteproc {} ({}, fw={}) start failed (was {trimmed}): {e}",
                     rproc.display(),
-                    name.trim()
+                    name.trim(),
+                    fw.trim()
                 ));
             }
         }
@@ -1353,25 +1540,47 @@ pub(crate) fn marble_usb_in_host_mode() -> bool {
 }
 
 #[cfg(target_os = "android")]
-fn wait_marble_udc(timeout: std::time::Duration, force_peripheral: bool) -> Result<String> {
-    let controller = skyward_sys::prop("sys.usb.controller").context("init set no USB controller")?;
+fn wait_marble_udc(
+    timeout: std::time::Duration,
+    force_peripheral: bool,
+    allow_host_override: bool,
+) -> Result<String> {
+    let controller = skyward_sys::prop("sys.usb.controller")
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .context("init set no USB controller")?;
     let udc = Path::new("/sys/class/udc").join(&controller);
-    // Writing `peripheral` to Qualcomm `dwc3-msm`'s `mode` node sets
-    // `override_mode = USB_DR_MODE_PERIPHERAL`, which makes `dwc3-msm` ignore
-    // all UCSI `USB_ROLE_HOST` notifications for the rest of the boot. Only
-    // force `peripheral` in dedicated Fastbootd mode; keep normal recovery in
-    // pure dual-role (DRD) mode so USB OTG works both cold-plugged and hot-plugged.
+    // On Marble 6.6, `dwc3-msm` registers a `usb-role-switch` for UCSI and
+    // therefore probes in `DRD_STATE_IDLE` without creating `/sys/class/udc`.
+    // Its `mode` sysfs store calls `dwc3_msm_set_role()` directly with no
+    // sticky `override_mode`, so switching out of idle into `peripheral`
+    // exposes the UDC for ADB/MTP while still allowing UCSI `USB_ROLE_HOST`
+    // transitions for OTG drives.
     if !udc.exists() && force_peripheral {
+        if !allow_host_override && marble_usb_in_host_mode() {
+            anyhow::bail!("USB port is in OTG host role; skipping peripheral mode switch");
+        }
         let platform = skyward_sys::prop("ro.boot.usb.dwc3_msm").unwrap_or_else(|| "a600000.ssusb".into());
         let mode = Path::new("/sys/bus/platform/devices").join(platform).join("mode");
         skyward_sys::wait_file(&mode, timeout).context("wait for the Qualcomm USB role switch")?;
         if !udc.exists() {
+            if !allow_host_override && marble_usb_in_host_mode() {
+                anyhow::bail!("USB port entered OTG host role before peripheral mode switch");
+            }
             std::fs::write(&mode, "idle").context("take the USB controller out of its early boot role")?;
             std::fs::write(&mode, "peripheral").context("switch the USB controller to peripheral mode")?;
         }
     }
     skyward_sys::wait_file(&udc, timeout)?;
     Ok(controller)
+}
+
+/// Ensure Marble's peripheral UDC (`/sys/class/udc/${sys.usb.controller}`)
+/// exists when the port is not currently in OTG host role.
+#[cfg(target_os = "android")]
+pub(crate) fn ensure_marble_peripheral_udc(timeout: std::time::Duration) -> Result<String> {
+    anyhow::ensure!(!marble_usb_in_host_mode(), "USB port is in OTG host role");
+    wait_marble_udc(timeout, true, false)
 }
 
 #[cfg(target_os = "android")]
@@ -1388,7 +1597,7 @@ fn start_marble_usb() -> Result<()> {
         skyward_sys::kmsg("Marble USB port is in OTG host role; skipping peripheral gadget bind")?;
         return Ok(());
     }
-    let controller = wait_marble_udc(timeout, false)?;
+    let controller = wait_marble_udc(timeout, true, false)?;
     if marble_usb_in_host_mode() {
         skyward_sys::kmsg("Marble USB port entered OTG host role during UDC wait; leaving host active")?;
         return Ok(());
@@ -1398,10 +1607,18 @@ fn start_marble_usb() -> Result<()> {
     }
     let gadget = Path::new("/config/usb_gadget/g1");
     anyhow::ensure!(gadget.join("functions/ffs.adb").is_dir(), "init did not create the ADB function");
-    // Avoid bouncing USB if Pages::begin() already bound the resting gadget.
+    // Avoid bouncing USB if Pages::begin() already bound the resting gadget;
+    // require a non-empty `g1/UDC` matching `controller` because `init` sets
+    // `sys.usb.state` even when writing `UDC` failed with `-ENODEV`.
     let resting = skyward_sys::usb::resting();
-    let already_bound = std::fs::read_to_string(gadget.join("UDC"))
-        .is_ok_and(|u| u.trim() == controller)
+    if resting == "none" {
+        return Ok(());
+    }
+    let bound_udc = std::fs::read_to_string(gadget.join("UDC"))
+        .ok()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    let already_bound = bound_udc.as_deref() == Some(controller.as_str())
         && skyward_sys::prop("sys.usb.state").as_deref() == Some(resting);
     if already_bound {
         return Ok(());
@@ -1419,7 +1636,7 @@ fn keep_marble_boot_log() {
         let mut report = String::new();
         for line in log.lines().filter(|line| {
             ["init:", "servicemanager", "skyward-service:", "Marble active linker", "CANNOT LINK EXECUTABLE", "cannot locate symbol", "keymint-service-qti", "ssgtzd",
-             "dwc3", "xhci", "ucsi", "pmic_glink", "remoteproc", "adsp", "battery_charger", "nb7vpq", "eusb", "hsphy", "994000.i2c", "rpmh-regulator", "spmi-gpio",
+             "dwc3", "xhci", "ucsi", "pmic_glink", "glink", "qrtr", "pd_mapper", "pdr", "remoteproc", "adsp", "battery_charger", "nb7vpq", "eusb", "hsphy", "994000.i2c", "rpmh-regulator", "spmi-gpio",
              "configfs-gadget", "functionfs", "adbd"]
                 .iter().any(|needle| line.contains(needle))
         }) {
@@ -1614,6 +1831,64 @@ mod marble_fastboot_tests {
 
         std::fs::create_dir_all(sys.join("class/typec/port0-partner")).unwrap();
         assert!(read_usb_host_mode(sys, "a600000.ssusb"), "attached Type-C partner with [host] triggers host mode");
+    }
+
+    #[test]
+    fn adsp_fw_name_discovery_prefers_dt_trims_nul_and_falls_back_to_adsp2() {
+        let dir = tempfile::tempdir().unwrap();
+        let dt = dir.path().join("dt");
+        let fw = dir.path().join("fw");
+        std::fs::create_dir_all(&dt).unwrap();
+        std::fs::create_dir_all(&fw).unwrap();
+
+        // Empty DT + empty firmware dir yields None.
+        assert_eq!(discover_marble_adsp_fw_name(&dt, &[fw.as_path()]), None);
+
+        // Fallback to adsp2.mdt when present under firmware dirs.
+        std::fs::write(fw.join("adsp2.mdt"), b"mdt").unwrap();
+        assert_eq!(discover_marble_adsp_fw_name(&dt, &[fw.as_path()]), Some("adsp2.mdt".into()));
+
+        // Nested DT property under /proc/device-tree/soc/... overrides fallback and strips trailing NULs.
+        let nested = dt.join("soc/qcom,custom-adsp-loader");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("adsp-fw-name"), b"adsp_custom.mdt\0\0").unwrap();
+        assert_eq!(discover_marble_adsp_fw_name(&dt, &[fw.as_path()]), Some("adsp_custom.mdt".into()));
+
+        // Direct DT path takes priority and rejects traversal/slash values.
+        let direct = dt.join("soc/qcom,msm-adsp-loader");
+        std::fs::create_dir_all(&direct).unwrap();
+        std::fs::write(direct.join("adsp-fw-name"), b"../evil.mdt\0").unwrap();
+        assert_eq!(discover_marble_adsp_fw_name(&dt, &[fw.as_path()]), Some("adsp_custom.mdt".into()));
+        std::fs::write(direct.join("adsp-fw-name"), b"adsp2.mdt\0").unwrap();
+        assert_eq!(discover_marble_adsp_fw_name(&dt, &[fw.as_path()]), Some("adsp2.mdt".into()));
+    }
+
+    #[test]
+    fn marble_66_loads_qrtr_and_pd_mapper_before_adsp_and_pmic_glink() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/marble.toml")).unwrap();
+        let run6_load: Vec<&str> = include_str!("../../../profiles/run6/modules.load")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(cfg.modules.load, run6_load, "devices/marble.toml and profiles/run6/modules.load must stay in sync");
+
+        let pos = |name: &str| {
+            cfg.modules
+                .load
+                .iter()
+                .position(|m| m == name)
+                .unwrap_or_else(|| panic!("missing {name} in Marble 6.6 load list"))
+        };
+        assert!(pos("qrtr") < pos("qrtr-smd"));
+        for required in ["qrtr", "qrtr-smd", "qcom_pd_mapper"] {
+            assert!(pos(required) < pos("pdr_interface"), "{required} must load before pdr_interface");
+            assert!(pos(required) < pos("qcom_q6v5_pas"), "{required} must load before qcom_q6v5_pas");
+            assert!(pos(required) < pos("qti_pmic_glink"), "{required} must load before qti_pmic_glink");
+        }
+        for wlan in ["qrtr-mhi", "cnss2", "qca_cld3_kiwi_v2"] {
+            assert!(!cfg.modules.load.iter().any(|m| m == wlan), "WLAN module {wlan} must stay excluded");
+        }
     }
 
     #[test]

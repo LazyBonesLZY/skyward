@@ -377,6 +377,9 @@ jobs:
             "lib/modules/6.6/goodix_ts.ko" \
             "lib/modules/6.6/dwc3-msm.ko" \
             "lib/modules/6.6/qcom_q6v5_pas.ko" \
+            "lib/modules/6.6/qrtr.ko" \
+            "lib/modules/6.6/qrtr-smd.ko" \
+            "lib/modules/6.6/qcom_pd_mapper.ko" \
             "lib/modules/6.6/ucsi_qti_glink.ko" \
             "lib/modules/6.6/nb7vpq904m.ko" \
             "lib/modules/6.6/qti_battery_charger_main.ko" \
@@ -401,7 +404,7 @@ jobs:
           fi
           tools/skyward-pack cat "out/$name.img" init.recovery.qcom.rc > out/init.recovery.qcom.rc
           if grep -Eq "write[[:space:]]+.*(ssusb|dwc3|dwc3_msm).*/mode" out/init.recovery.qcom.rc; then
-            echo "::error::init.recovery.qcom.rc still locks dwc3-msm mode (breaks USB OTG DRD)"
+            echo "::error::init.recovery.qcom.rc still writes dwc3-msm mode (skyward must own USB DRD role bring-up)"
             exit 1
           fi
           grep -Fq "policy0/scaling_governor performance" out/init.recovery.qcom.rc || {

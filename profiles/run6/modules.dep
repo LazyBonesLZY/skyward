@@ -25,6 +25,9 @@ qcom_glink_smem.ko: qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_
 rproc_qcom_common.ko: qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
 qmi_helpers.ko: 
 qcom_pdr_msg.ko: qmi_helpers.ko
+qrtr.ko: qcom_ipc_logging.ko minidump.ko debug_symbol.ko gh_rm_drv.ko gh_dbl.ko gh_msgq.ko gh_arm_drv.ko smem.ko
+qrtr-smd.ko: qrtr.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko debug_symbol.ko gh_rm_drv.ko gh_dbl.ko gh_msgq.ko gh_arm_drv.ko smem.ko
+qcom_pd_mapper.ko: qcom_pdr_msg.ko qmi_helpers.ko
 pdr_interface.ko: rproc_qcom_common.ko qcom_smd.ko qcom_glink_smem.ko qcom_glink.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko qcom_pdr_msg.ko qmi_helpers.ko
 smp2p.ko: qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko
 smp2p_sleepstate.ko: smp2p.ko qcom_ipc_logging.ko minidump.ko smem.ko debug_symbol.ko gh_rm_drv.ko gh_msgq.ko gh_dbl.ko gh_arm_drv.ko

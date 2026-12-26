@@ -615,10 +615,10 @@ fn strip_blocking_qcom_waits(rc: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rc.len());
     for line in rc.split_inclusive(|b| *b == b'\n') {
         let text = std::str::from_utf8(line).unwrap_or("");
-        // Strip 10-second unbooted ADSP/battery wait stalls AND stock
-        // `write .../{ssusb,dwc3}/mode peripheral` rules that permanently lock
-        // Qualcomm `dwc3-msm` into `override_mode = USB_DR_MODE_PERIPHERAL`
-        // and block UCSI `USB_ROLE_HOST` OTG switching.
+        // Strip 10-second unbooted ADSP/battery wait stalls AND early init
+        // `write .../{ssusb,dwc3}/mode` rules so `skyward` owns Qualcomm USB
+        // DRD role bring-up after checking whether an OTG host device is
+        // already attached (avoiding an early init race on cold-plugged OTG).
         if should_strip_qcom_rc_line(text) {
             continue;
         }
@@ -675,7 +675,8 @@ fn format_qcom_tuning_block(tuning: &[u8]) -> Vec<u8> {
 
 /// Preserve stock Qualcomm recovery `init.recovery.qcom.rc` rules (such as
 /// `/dev/block/bootdevice` symlink) while stripping blocking ADSP/battery
-/// `wait` stalls and DRD-locking `*/mode` writes, and idempotently writing
+/// `wait` stalls and early `*/mode` writes (deferred to `skyward` so USB DRD
+/// bring-up never races cold-plugged OTG), and idempotently writing
 /// Skyward's delimited CPU, UFS, and block-queue performance boost.
 fn merge_qcom_rc(rd: &mut Ramdisk, tuning: &[u8]) -> Result<()> {
     let block = format_qcom_tuning_block(tuning);

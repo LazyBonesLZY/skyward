@@ -44,6 +44,9 @@ qcom_glink_smem
 rproc_qcom_common
 qmi_helpers
 qcom_pdr_msg
+qrtr
+qrtr-smd
+qcom_pd_mapper
 pdr_interface
 mdt_loader
 qcom_pil_info

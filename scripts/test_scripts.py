@@ -8,6 +8,7 @@ import io
 import os
 import struct
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -234,6 +235,34 @@ class TestStageMarble66Modules(unittest.TestCase):
                 stager.stage_modules(kmods, run6, out)
             release, count, _ = stager.stage_modules(kmods, run6, out, allow_unsigned=True)
             self.assertEqual((release, count), ("6.6.144-4k-marble", 4))
+
+    def test_repo_marble_66_profiles_include_qrtr_and_pd_mapper_before_adsp(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        cfg = tomllib.loads((repo / "devices" / "marble.toml").read_text(encoding="utf-8"))
+        toml_load = cfg["modules"]["load"]
+        run6_load = [
+            line.strip()
+            for line in (repo / "profiles" / "run6" / "modules.load").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(toml_load, run6_load)
+        run6_deps = stager.parse_dep_file(repo / "profiles" / "run6" / "modules.dep")
+
+        for mod in ("qrtr", "qrtr-smd", "qcom_pd_mapper"):
+            self.assertIn(mod, run6_load)
+            self.assertIn(f"{mod}.ko", run6_deps)
+            self.assertLess(run6_load.index(mod), run6_load.index("pdr_interface"))
+            self.assertLess(run6_load.index(mod), run6_load.index("qcom_q6v5_pas"))
+            self.assertLess(run6_load.index(mod), run6_load.index("qti_pmic_glink"))
+        self.assertLess(run6_load.index("qrtr"), run6_load.index("qrtr-smd"))
+        self.assertIn("qrtr.ko", run6_deps["qrtr-smd.ko"])
+        self.assertIn("qcom_glink.ko", run6_deps["qrtr-smd.ko"])
+        self.assertIn("qcom_pdr_msg.ko", run6_deps["qcom_pd_mapper.ko"])
+        self.assertIn("qmi_helpers.ko", run6_deps["qcom_pd_mapper.ko"])
+
+        for wlan in ("qrtr-mhi", "cnss2", "qca_cld3_kiwi_v2"):
+            self.assertNotIn(wlan, run6_load)
+            self.assertNotIn(f"{wlan}.ko", run6_deps)
 
 
 if __name__ == "__main__":

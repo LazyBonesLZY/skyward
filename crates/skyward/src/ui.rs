@@ -1111,6 +1111,7 @@ struct Pages<'a> {
     transfer: Option<Transfer>,
     sideloading: bool,
     was_usb_host: bool,
+    usb_rebind_at: Option<u64>,
     misc: PathBuf,
     kept: bool,
     leave: Target,
@@ -1350,6 +1351,7 @@ impl<'a> Pages<'a> {
             transfer,
             sideloading: false,
             was_usb_host: false,
+            usb_rebind_at: None,
             misc: bcb::misc(),
             kept: request.work.lasts(),
             leave: if request.shutdown_after { Target::PowerOff } else { Target::System },
@@ -1491,9 +1493,17 @@ impl<'a> Pages<'a> {
             skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
             if self.was_usb_host {
                 let _ = skyward_sys::kmsg("USB host/OTG active at UI startup; deferring peripheral gadget switch");
-            } else if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
-                skyward_sys::kmsg(&format!("the port did not switch to {}: {e:#}", skyward_sys::usb::resting()))?;
-                self.app.report(&format!("{e:#}"), monotonic_ms());
+            } else {
+                let resting = skyward_sys::usb::resting();
+                if self.cfg.device.codename == "marble" && resting != "none" {
+                    let _ = crate::ensure_marble_peripheral_udc(Duration::from_secs(2));
+                }
+                if !self.usb_host_active()
+                    && let Err(e) = skyward_sys::usb::switch(resting, USB_TIMEOUT)
+                {
+                    skyward_sys::kmsg(&format!("the port did not switch to {resting}: {e:#}"))?;
+                    self.app.report(&format!("{e:#}"), monotonic_ms());
+                }
             }
         }
         if !self.fastboot {
@@ -1618,7 +1628,7 @@ impl<'a> Pages<'a> {
             check_usb_edge = true;
         }
         if check_usb_edge {
-            self.check_usb_host_edge();
+            self.check_usb_host_edge(now);
         }
         self.installer_told(now)?;
         self.eraser_told(now)?;

@@ -23,6 +23,22 @@ pub enum TextLocale {
     En,
 }
 
+/// Minimum interval between automatic gadget rebinds when UDC is present but
+/// `/config/usb_gadget/g1/UDC` is empty (`""`), preventing gadget switch spam.
+pub const USB_REBIND_COOLDOWN_MS: u64 = 2_500;
+
+/// Action to take after inspecting USB host/UDC/gadget state in the UI loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbGadgetAction {
+    None,
+    /// Exited USB OTG host mode (`true -> false`): ensure peripheral UDC exists
+    /// and restore the resting ADB/MTP gadget.
+    RestoreAfterHost,
+    /// Peripheral UDC exists while resting in recovery, but configfs
+    /// `/config/usb_gadget/g1/UDC` is currently unbound (`""`).
+    RebindUnbound,
+}
+
 /// Update `was_host` with `is_host` and report whether recovery should restore
 /// its peripheral MTP/ADB gadget binding (only on a `true -> false` edge when
 /// neither fastbootd nor sideload/rescue owns USB).
@@ -30,6 +46,43 @@ pub fn should_restore_usb_gadget(was_host: &mut bool, is_host: bool, fastboot: b
     let dropped_to_peripheral = *was_host && !is_host;
     *was_host = is_host;
     dropped_to_peripheral && !fastboot && !sideloading
+}
+
+/// Decide whether the recovery UI loop should restore/rebind the peripheral
+/// USB gadget:
+/// - Immediately on an OTG host exit edge (`was_host: true -> false`), when
+///   `resting_enabled` is true and neither fastbootd nor sideload owns USB.
+/// - Rate-limited (at most once per [`USB_REBIND_COOLDOWN_MS`]) when UDC
+///   already exists (`udc_exists`) while configfs `g1/UDC` is unbound
+///   (`!gadget_bound`), recovering from early `-ENODEV` or late UCSI UDC bringup.
+#[allow(clippy::too_many_arguments)]
+pub fn should_rebind_usb_gadget(
+    was_host: &mut bool,
+    is_host: bool,
+    fastboot: bool,
+    sideloading: bool,
+    resting_enabled: bool,
+    udc_exists: bool,
+    gadget_bound: bool,
+    now_ms: u64,
+    last_rebind_ms: &mut Option<u64>,
+) -> UsbGadgetAction {
+    let exited_host = should_restore_usb_gadget(was_host, is_host, fastboot, sideloading);
+    if exited_host {
+        if resting_enabled {
+            *last_rebind_ms = Some(now_ms);
+            return UsbGadgetAction::RestoreAfterHost;
+        }
+        return UsbGadgetAction::None;
+    }
+    if is_host || fastboot || sideloading || !resting_enabled || !udc_exists || gadget_bound {
+        return UsbGadgetAction::None;
+    }
+    if last_rebind_ms.is_some_and(|prev| now_ms.saturating_sub(prev) < USB_REBIND_COOLDOWN_MS) {
+        return UsbGadgetAction::None;
+    }
+    *last_rebind_ms = Some(now_ms);
+    UsbGadgetAction::RebindUnbound
 }
 
 /// Snapshot of active background workers that touch storage, `/metadata`, or
@@ -218,6 +271,85 @@ mod tests {
         assert!(!should_restore_usb_gadget(&mut was_host, false, true, false));
         was_host = true;
         assert!(!should_restore_usb_gadget(&mut was_host, false, false, true));
+    }
+
+    #[test]
+    fn usb_gadget_rebind_recovers_late_udc_with_cooldown_and_restores_after_otg() {
+        let mut was_host = false;
+        let mut last_rebind = None;
+
+        // No UDC yet: do not attempt rebind.
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, false, false, true, false, false, 1000, &mut last_rebind),
+            UsbGadgetAction::None
+        );
+
+        // UDC appears while gadget UDC is still empty: rebind once, then cool down.
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, false, false, true, true, false, 1500, &mut last_rebind),
+            UsbGadgetAction::RebindUnbound
+        );
+        assert_eq!(last_rebind, Some(1500));
+        assert_eq!(
+            should_rebind_usb_gadget(
+                &mut was_host,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                1500 + USB_REBIND_COOLDOWN_MS - 1,
+                &mut last_rebind,
+            ),
+            UsbGadgetAction::None
+        );
+        assert_eq!(
+            should_rebind_usb_gadget(
+                &mut was_host,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                1500 + USB_REBIND_COOLDOWN_MS,
+                &mut last_rebind,
+            ),
+            UsbGadgetAction::RebindUnbound
+        );
+
+        // Once bound, no further rebinds occur.
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, false, false, true, true, true, 9000, &mut last_rebind),
+            UsbGadgetAction::None
+        );
+
+        // Entering host mode suppresses rebind; exiting host mode immediately restores
+        // even if within the cooldown window and even if UDC hasn't recreated yet.
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, true, false, false, true, false, false, 9100, &mut last_rebind),
+            UsbGadgetAction::None
+        );
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, false, false, true, false, false, 9200, &mut last_rebind),
+            UsbGadgetAction::RestoreAfterHost
+        );
+        assert_eq!(last_rebind, Some(9200));
+
+        // Disabled resting config, fastboot, and sideload suppress all actions.
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, false, false, false, true, false, 20_000, &mut last_rebind),
+            UsbGadgetAction::None
+        );
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, true, false, true, true, false, 20_000, &mut last_rebind),
+            UsbGadgetAction::None
+        );
+        assert_eq!(
+            should_rebind_usb_gadget(&mut was_host, false, false, true, true, true, false, 20_000, &mut last_rebind),
+            UsbGadgetAction::None
+        );
     }
 
     #[test]
