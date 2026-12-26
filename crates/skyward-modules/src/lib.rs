@@ -162,8 +162,14 @@ impl ModuleGraph {
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let rd = fs::read_dir(dir).ok()?;
     for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
         let p = e.path();
-        if p.is_dir() {
+        if ft.is_dir() {
+            if has_module_metadata(&p) {
+                continue;
+            }
             if let Some(f) = find_file(&p, name) {
                 return Some(f);
             }
@@ -301,18 +307,64 @@ fn module_aliases(canonical: &str) -> &'static [&'static str] {
     }
 }
 
+/// Metadata files that mark a directory as an independent module tree (such as
+/// `/lib/modules/6.6` or `/lib/modules/5.10` nested under `/lib/modules`).
+const MODULE_ROOT_MARKERS: [&str; 3] = ["modules.dep", "modules.skyward", "modules.load"];
+
+fn has_module_metadata(dir: &Path) -> bool {
+    MODULE_ROOT_MARKERS.iter().any(|marker| dir.join(marker).is_file())
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(comps.last(), Some(Component::Normal(_))) {
+                    comps.pop();
+                } else if !matches!(comps.last(), Some(Component::RootDir)) {
+                    comps.push(comp);
+                }
+            }
+            other => comps.push(other),
+        }
+    }
+    comps.into_iter().collect()
+}
+
+fn is_excluded_subdir(path: &Path, excluded_dirs: &BTreeSet<PathBuf>) -> bool {
+    if has_module_metadata(path) {
+        return true;
+    }
+    if excluded_dirs.contains(&normalize_path(path)) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && excluded_dirs.contains(&canon)
+    {
+        return true;
+    }
+    false
+}
+
 /// Recursively discover `.ko` files under `dir` (accepting symlinks to regular
 /// `.ko` files, resolving them to their canonical file paths so `insmod` can
 /// open them with `O_NOFOLLOW`, while never recursing through symlinked
-/// directories).
-fn walk_ko(dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+/// directories, independent module trees carrying their own metadata files, or
+/// subdirectories explicitly listed as separate entries in `dirs`).
+fn walk_ko(dir: &Path, excluded_dirs: &BTreeSet<PathBuf>, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let ft = entry.file_type()?;
         let path = entry.path();
         if ft.is_dir() {
-            walk_ko(&path, out)?;
+            if is_excluded_subdir(&path, excluded_dirs) {
+                continue;
+            }
+            walk_ko(&path, excluded_dirs, out)?;
             continue;
         }
         let Ok(name) = entry.file_name().into_string() else {
@@ -334,6 +386,13 @@ fn walk_ko(dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
 /// Resolve every edge against the first provider, including dependencies of a
 /// module that lives in another partition. Never retry a rejected signature.
 pub fn priority_plan(dirs: &[PathBuf], names: &[String], present: &BTreeSet<String>) -> Result<Vec<PathBuf>> {
+    let mut dir_roots = BTreeSet::new();
+    for d in dirs {
+        dir_roots.insert(normalize_path(d));
+        if let Ok(canon) = fs::canonicalize(d) {
+            dir_roots.insert(canon);
+        }
+    }
     let mut map = BTreeMap::new();
     let mut graph = ModuleGraph::default();
     for dir in dirs {
@@ -354,7 +413,7 @@ pub fn priority_plan(dirs: &[PathBuf], names: &[String], present: &BTreeSet<Stri
             BTreeMap::new()
         };
         let mut kos = Vec::new();
-        walk_ko(dir, &mut kos)?;
+        walk_ko(dir, &dir_roots, &mut kos)?;
         for (name, path) in kos {
             let Some(key) = modprobe::canonical(&name) else {
                 continue;
@@ -455,4 +514,112 @@ cnss2.ko:
     let present = BTreeSet::from(["mhi".to_string(), "qrtr".to_string()]);
     let plan = priority_plan(std::slice::from_ref(&dir), &ask, &present).unwrap();
     assert_eq!(plan, [dir.join("cnss2.ko"), dir.join("qca_cld3_qca6490.ko")]);
+}
+
+#[test]
+fn marble_nested_66_fallback_preserves_live_precedence_and_modules_dep() {
+    let temp = tempfile::tempdir().unwrap();
+    let vendor_boot_tmp = temp.path().join("tmp/vendor_modules/lib/modules/6.6.165");
+    let lib_modules = temp.path().join("lib/modules");
+    let static_66 = lib_modules.join("6.6");
+    let vendor_dlkm = temp.path().join("vendor_dlkm/lib/modules");
+    fs::create_dir_all(&vendor_boot_tmp).unwrap();
+    fs::create_dir_all(&static_66).unwrap();
+    fs::create_dir_all(&vendor_dlkm).unwrap();
+
+    // Exact Marble 6.6 layout: /lib/modules has NO modules.dep of its own, and
+    // holds nested /lib/modules/6.6/ with its own modules.dep + modules.skyward.
+    for ko in ["mtd.ko", "mtdoops.ko", "pm8941-pwrkey.ko", "msm_drm.ko"] {
+        fs::write(static_66.join(ko), []).unwrap();
+    }
+    fs::write(
+        static_66.join("modules.dep"),
+        "pm8941-pwrkey.ko: mtdoops.ko\nmtdoops.ko: mtd.ko\nmtd.ko:\nmsm_drm.ko:\n",
+    )
+    .unwrap();
+    fs::write(static_66.join("modules.skyward"), "pm8941-pwrkey.ko\nmsm_drm.ko\n").unwrap();
+
+    // Live vendor_dlkm provides msm_drm.ko (should win over nested /lib/modules/6.6).
+    fs::write(vendor_dlkm.join("msm_drm.ko"), []).unwrap();
+    fs::write(vendor_dlkm.join("modules.dep"), "msm_drm.ko:\n").unwrap();
+
+    let dirs = vec![
+        vendor_boot_tmp.clone(),
+        lib_modules.clone(),
+        vendor_dlkm.clone(),
+        static_66.clone(),
+    ];
+
+    // (i) Live vendor_dlkm takes precedence over nested /lib/modules/6.6.
+    // (ii) Falling back to /lib/modules/6.6 honors its modules.dep chain
+    //      (mtd.ko -> mtdoops.ko -> pm8941-pwrkey.ko).
+    let plan = priority_plan(
+        &dirs,
+        &["pm8941-pwrkey".to_string(), "msm_drm".to_string()],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan,
+        vec![
+            static_66.join("mtd.ko"),
+            static_66.join("mtdoops.ko"),
+            static_66.join("pm8941-pwrkey.ko"),
+            vendor_dlkm.join("msm_drm.ko"),
+        ]
+    );
+
+    // (iii) Live-only slice (as used by fastboot_drivers()) must NOT pick up
+    //       modules from nested /lib/modules/6.6 when scanning /lib/modules.
+    let live_only = &dirs[..3];
+    assert!(
+        priority_plan(live_only, &["pm8941-pwrkey".to_string()], &BTreeSet::new()).is_err(),
+        "live-only scan of /lib/modules must not descend into /lib/modules/6.6"
+    );
+    assert_eq!(
+        priority_plan(live_only, &["msm_drm".to_string()], &BTreeSet::new()).unwrap(),
+        vec![vendor_dlkm.join("msm_drm.ko")]
+    );
+}
+
+#[test]
+fn walk_ko_skips_subdir_listed_in_dirs_even_without_metadata_and_keeps_kernel_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib_modules = temp.path().join("lib/modules");
+    let kernel_drivers = lib_modules.join("kernel/drivers/gpu/drm");
+    let bare_nested = lib_modules.join("fallback");
+    let vendor_dlkm = temp.path().join("vendor_dlkm");
+    fs::create_dir_all(&kernel_drivers).unwrap();
+    fs::create_dir_all(&bare_nested).unwrap();
+    fs::create_dir_all(&vendor_dlkm).unwrap();
+
+    // Parent /lib/modules owns kernel/drivers/gpu/drm/msm_drm.ko via its modules.dep.
+    fs::write(kernel_drivers.join("msm_drm.ko"), []).unwrap();
+    fs::write(lib_modules.join("modules.dep"), "kernel/drivers/gpu/drm/msm_drm.ko:\n").unwrap();
+
+    // Nested directory with NO metadata files, listed AFTER vendor_dlkm in `dirs`.
+    fs::write(bare_nested.join("touch.ko"), []).unwrap();
+    fs::write(vendor_dlkm.join("touch.ko"), []).unwrap();
+
+    let dirs = vec![lib_modules.clone(), vendor_dlkm.clone(), bare_nested.clone()];
+    let plan = priority_plan(
+        &dirs,
+        &["msm_drm".to_string(), "touch".to_string()],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan,
+        vec![kernel_drivers.join("msm_drm.ko"), vendor_dlkm.join("touch.ko")]
+    );
+
+    // Also verify a subdirectory marked only with modules.load is skipped by parent scan.
+    let load_only_nested = lib_modules.join("5.10");
+    fs::create_dir_all(&load_only_nested).unwrap();
+    fs::write(load_only_nested.join("modules.load"), "old_mod.ko\n").unwrap();
+    fs::write(load_only_nested.join("old_mod.ko"), []).unwrap();
+    assert!(
+        priority_plan(std::slice::from_ref(&lib_modules), &["old_mod".to_string()], &BTreeSet::new()).is_err(),
+        "subdir with modules.load must not be absorbed into parent dir scan"
+    );
 }

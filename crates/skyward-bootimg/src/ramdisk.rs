@@ -405,10 +405,15 @@ pub fn unlz4_legacy(input: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 4usize;
     while pos < input.len() {
-        let word_bytes = input
-            .get(pos..pos + 4)
-            .with_context(|| format!("truncated LZ4 legacy block length at offset {pos}"))?;
-        let word = u32::from_le_bytes(word_bytes.try_into().unwrap());
+        let rest = &input[pos..];
+        if rest.len() < 4 {
+            ensure!(
+                rest.iter().all(|&b| b == 0),
+                "truncated LZ4 legacy block length at offset {pos}"
+            );
+            break;
+        }
+        let word = u32::from_le_bytes(rest[..4].try_into().unwrap());
         pos += 4;
         if word == LZ4_LEGACY_MAGIC {
             continue;
@@ -665,6 +670,29 @@ mod tests {
         let decoded_cpio = Ramdisk::decode_cpio(&joined_cpio).unwrap();
         assert_eq!(decoded_cpio.find("lib/modules/ufs.ko").unwrap().data, b"mod");
         assert_eq!(decoded_cpio.find("init").unwrap().data, b"init-bin");
+    }
+
+    #[test]
+    fn unlz4_legacy_tolerates_short_trailing_nul_padding_only() {
+        let payload = b"skyward-ramdisk-payload";
+        let packed = lz4_legacy(payload);
+        for pad in 1..=3 {
+            let mut padded = packed.clone();
+            padded.extend(std::iter::repeat_n(0u8, pad));
+            assert_eq!(
+                unlz4_legacy(&padded).unwrap(),
+                payload,
+                "{pad} trailing NUL byte(s) must stop cleanly"
+            );
+        }
+        for bad in [&[1u8][..], &[0u8, 1][..], &[0u8, 0, 0xff][..]] {
+            let mut truncated = packed.clone();
+            truncated.extend_from_slice(bad);
+            assert!(
+                unlz4_legacy(&truncated).is_err(),
+                "non-NUL trailing bytes {bad:?} must still fail"
+            );
+        }
     }
 
     #[test]

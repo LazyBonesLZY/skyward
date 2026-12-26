@@ -88,6 +88,75 @@ fn uri_escape_path(path: &Path) -> String {
     out
 }
 
+/// Candidate writable scratch directories for SQLite WAL/journal snapshots.
+///
+/// On Android recovery, `std::env::temp_dir()` defaults to `/data/local/tmp`,
+/// which is read-only when `/data` is mounted read-only; prefer `/tmp` (tmpfs)
+/// and fall back to `/dev`.
+fn snapshot_temp_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        vec![PathBuf::from("/tmp"), PathBuf::from("/dev")]
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        vec![std::env::temp_dir()]
+    }
+}
+
+fn open_snapshot_sqlite(database: &Path, roots: &[PathBuf]) -> Result<(rusqlite::Connection, ScratchDb)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let base_name = database.file_name().context("database path has no filename")?;
+    let mut last_err = None;
+    for root in roots {
+        let dir = root.join(format!(
+            "skyward-sqlite-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let attempt = (|| -> Result<(rusqlite::Connection, ScratchDb)> {
+            std::fs::create_dir_all(&dir).with_context(|| format!("make {}", dir.display()))?;
+            let guard = ScratchDb { dir: dir.clone() };
+            let dst = dir.join(base_name);
+            std::fs::copy(database, &dst)
+                .with_context(|| format!("copy {} for read-only WAL/journal replay", database.display()))?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let src = companion_path(database, suffix);
+                if src.exists() {
+                    let mut name = base_name.to_os_string();
+                    name.push(suffix);
+                    if let Err(err) = std::fs::copy(&src, dir.join(name))
+                        && suffix != "-shm"
+                    {
+                        return Err(err).with_context(|| format!("copy {} for read-only WAL/journal replay", src.display()));
+                    }
+                }
+            }
+            // Make the copied files writable so SQLite can replay WAL/hot
+            // journals strictly inside the private temporary directory without
+            // touching the original read-only mount.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            let db = rusqlite::Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .with_context(|| format!("open snapshot of {}", database.display()))?;
+            let _ = db
+                .query_row("SELECT count(*) FROM sqlite_master", (), |row| row.get::<_, i64>(0))
+                .with_context(|| format!("probe snapshot of {}", database.display()))?;
+            Ok((db, guard))
+        })();
+        match attempt {
+            Ok(ok) => return Ok(ok),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no writable snapshot directory for {}", database.display())))
+}
+
 /// Open `database` for reading without ignoring uncheckpointed `-wal` or
 /// `-journal` files:
 /// 1. Try normal `SQLITE_OPEN_READ_ONLY` (works on writable mounts and reads
@@ -95,11 +164,17 @@ fn uri_escape_path(path: &Path) -> String {
 /// 2. If that fails (e.g. read-only `/data` mount where SQLite cannot create
 ///    `-shm` or replay a hot journal):
 ///    - When a non-empty `-wal` or `-journal` exists, copy the database and
-///      its companion files into a temporary directory in `TMPDIR`, open the
-///      copy so SQLite sees all committed WAL/journal frames, and delete the
-///      temporary directory when [`ScratchDb`] drops.
-///    - Otherwise fall back to `immutable=1`.
+///      its companion files into a writable scratch directory (`/tmp` then
+///      `/dev` on Android), open the copy so SQLite sees all committed
+///      WAL/journal frames, and delete the scratch directory when
+///      [`ScratchDb`] drops.
+///    - If no active journal exists, or if creating/opening the snapshot fails,
+///      fall back cleanly to `immutable=1`.
 pub(crate) fn open_readonly_sqlite(database: &Path) -> Result<(rusqlite::Connection, Option<ScratchDb>)> {
+    open_readonly_sqlite_with_roots(database, &snapshot_temp_roots())
+}
+
+fn open_readonly_sqlite_with_roots(database: &Path, roots: &[PathBuf]) -> Result<(rusqlite::Connection, Option<ScratchDb>)> {
     std::fs::metadata(database).with_context(|| format!("open {}", database.display()))?;
     let try_direct = || -> rusqlite::Result<rusqlite::Connection> {
         let db = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -109,38 +184,9 @@ pub(crate) fn open_readonly_sqlite(database: &Path) -> Result<(rusqlite::Connect
     if let Ok(db) = try_direct() {
         return Ok((db, None));
     }
-    if has_active_journal(database) {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "skyward-sqlite-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).with_context(|| format!("make {}", dir.display()))?;
-        let guard = ScratchDb { dir: dir.clone() };
-        let base_name = database.file_name().context("database path has no filename")?;
-        let dst = dir.join(base_name);
-        std::fs::copy(database, &dst).with_context(|| format!("copy {} for read-only WAL/journal replay", database.display()))?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let src = companion_path(database, suffix);
-            if src.exists() {
-                let mut name = base_name.to_os_string();
-                name.push(suffix);
-                let _ = std::fs::copy(&src, dir.join(name));
-            }
-        }
-        // Make the copied files writable so SQLite can replay WAL/hot journals
-        // strictly inside the private temporary directory without touching the
-        // original read-only mount.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        let db = rusqlite::Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .with_context(|| format!("open snapshot of {}", database.display()))?;
+    if has_active_journal(database)
+        && let Ok((db, guard)) = open_snapshot_sqlite(database, roots)
+    {
         return Ok((db, Some(guard)));
     }
     let at = format!("file:{}?immutable=1", uri_escape_path(database));
@@ -206,6 +252,65 @@ mod tests {
             assert_eq!(v, "2", "uncheckpointed WAL row must be read even from read-only directory");
 
             // Restore permissions for cleanup.
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(companion_path(&ro_db, "-wal"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_dir_failure_falls_back_to_next_root_and_then_immutable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("skyward-wal-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.sqlite");
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE kv (k TEXT, v TEXT);
+                 INSERT INTO kv VALUES ('old', '1');",
+            )
+            .unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            db.execute("INSERT INTO kv VALUES ('wal_only', '2')", ()).unwrap();
+            let hold = rusqlite::Connection::open(&db_path).unwrap();
+            let _ = hold.query_row("SELECT count(*) FROM kv", (), |r| r.get::<_, i64>(0)).unwrap();
+            drop(db);
+
+            let ro_dir = dir.join("ro");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_db = ro_dir.join("test.sqlite");
+            std::fs::copy(&db_path, &ro_db).unwrap();
+            std::fs::copy(companion_path(&db_path, "-wal"), companion_path(&ro_db, "-wal")).unwrap();
+            drop(hold);
+            std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(companion_path(&ro_db, "-wal"), std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            // A regular file cannot have subdirectories created inside it (fails even as root).
+            let blocked_root = dir.join("not-a-dir");
+            std::fs::write(&blocked_root, b"file").unwrap();
+            let fallback_root = dir.join("alt-tmp");
+            std::fs::create_dir_all(&fallback_root).unwrap();
+
+            // First root fails, second root succeeds and replays WAL.
+            let (conn, guard) = open_readonly_sqlite_with_roots(&ro_db, &[blocked_root.clone(), fallback_root]).unwrap();
+            assert!(guard.is_some());
+            let v: String = conn.query_row("SELECT v FROM kv WHERE k = 'wal_only'", (), |r| r.get(0)).unwrap();
+            assert_eq!(v, "2");
+            drop(conn);
+            drop(guard);
+
+            // All snapshot roots fail -> cleanly falls back to immutable=1 instead of erroring.
+            let (conn, guard) = open_readonly_sqlite_with_roots(&ro_db, &[blocked_root]).unwrap();
+            assert!(guard.is_none());
+            let old: String = conn.query_row("SELECT v FROM kv WHERE k = 'old'", (), |r| r.get(0)).unwrap();
+            assert_eq!(old, "1");
+
             std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o644)).unwrap();
             std::fs::set_permissions(companion_path(&ro_db, "-wal"), std::fs::Permissions::from_mode(0o644)).unwrap();
