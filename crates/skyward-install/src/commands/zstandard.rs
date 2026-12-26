@@ -320,6 +320,7 @@ fn decompress(request: &Request, input: &Input, io: &mut Io) -> Result<(), Strin
         }
     };
     if let (true, Some(path)) = (request.remove, input_path) {
+        out.sync_all().map_err(|e| format!("sync {}: {e}", into.display()))?;
         fs::remove_file(path).map_err(|e| format!("remove {name}: {e}"))?;
     }
     tell(request, io, &name, decompressed);

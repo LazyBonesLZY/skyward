@@ -14,8 +14,13 @@ pub struct BootImage {
 }
 
 fn section(bytes: &[u8], at: usize, len: u32, what: &str) -> Result<Vec<u8>> {
-    let end = at + len as usize;
-    bytes.get(at..end).map(<[u8]>::to_vec).ok_or_else(|| anyhow!("{what} runs past the end of the image"))
+    let end = at
+        .checked_add(len as usize)
+        .ok_or_else(|| anyhow!("{what} length overflows address space"))?;
+    bytes
+        .get(at..end)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| anyhow!("{what} runs past the end of the image"))
 }
 
 impl BootImage {

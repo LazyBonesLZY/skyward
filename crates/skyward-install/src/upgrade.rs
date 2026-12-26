@@ -11,16 +11,27 @@ use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 const PARTITION: &str = "recovery";
+const MAX_RECOVERY_IMAGE: u64 = 256 << 20;
 
 /// The image the zip at `path` holds, its only entry, read whole.
 pub fn unzip(path: &Path) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).with_context(|| format!("read {} as a zip", path.display()))?;
     ensure!(zip.len() == 1, "{} holds {} entries, and a release's zip holds its image alone", path.display(), zip.len());
-    let mut entry = zip.by_index(0).context("open the image in the zip")?;
+    let entry = zip.by_index(0).context("open the image in the zip")?;
     ensure!(entry.name().ends_with(".img"), "the zip holds {}, which is not an image", entry.name());
-    let mut image = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut image).context("unzip the image")?;
+    ensure!(
+        entry.size() <= MAX_RECOVERY_IMAGE,
+        "the zip entry {} ({} bytes) exceeds the {MAX_RECOVERY_IMAGE}-byte recovery image limit",
+        entry.name(),
+        entry.size()
+    );
+    let mut image = Vec::with_capacity((entry.size() as usize).min(1 << 20));
+    entry.take(MAX_RECOVERY_IMAGE + 1).read_to_end(&mut image).context("unzip the image")?;
+    ensure!(
+        image.len() as u64 <= MAX_RECOVERY_IMAGE,
+        "the unzipped recovery image exceeds the {MAX_RECOVERY_IMAGE}-byte limit"
+    );
     Ok(image)
 }
 
@@ -59,7 +70,32 @@ pub fn slots(dir: &Path, next: Slot) -> Result<Vec<Slot>> {
 /// in `dir`, and read each back; `progress` hears the bytes so far, of all.
 pub fn write(dir: &Path, image: &[u8], slots: &[Slot], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, PARTITION, slot)).collect();
-    image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress)
+    #[cfg(target_os = "android")]
+    let mut unmarked = Vec::new();
+    #[cfg(target_os = "android")]
+    let readied = (|| -> Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+        for device in &devices {
+            let is_block = std::fs::metadata(device)
+                .with_context(|| format!("stat {}", device.display()))?
+                .file_type()
+                .is_block_device();
+            if is_block && skyward_block::read_only(device)? {
+                skyward_block::set_read_only(device, false)?;
+                unmarked.push(device);
+            }
+        }
+        Ok(())
+    })();
+    #[cfg(not(target_os = "android"))]
+    let readied: Result<()> = Ok(());
+
+    let res = readied.and_then(|()| image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress));
+    #[cfg(target_os = "android")]
+    for device in unmarked {
+        let _ = skyward_block::set_read_only(device, true);
+    }
+    res
 }
 
 #[cfg(test)]

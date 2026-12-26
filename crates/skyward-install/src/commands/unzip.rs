@@ -123,7 +123,7 @@ struct Request {
 impl Request {
     /// Whether the file `name` is one to work on.
     fn takes(&self, name: &str) -> bool {
-        let Ok(name) = CString::new(name) else { return self.includes.is_empty() };
+        let Ok(name) = CString::new(name) else { return false };
         !self.excludes.iter().any(|pattern| matches(pattern, &name))
             && (self.includes.is_empty() || self.includes.iter().any(|pattern| matches(pattern, &name)))
     }
@@ -271,8 +271,8 @@ fn unzip(request: &Request, io: &mut Io) -> Result<i32, String> {
         } else {
             take_out(&mut entry, &name, request, &mut overwrite, io)?;
         }
-        totals.size += entry.size();
-        totals.compressed += entry.compressed_size();
+        totals.size = totals.size.saturating_add(entry.size());
+        totals.compressed = totals.compressed.saturating_add(entry.compressed_size());
         totals.files += 1;
     }
     footer(request, &totals, bad, io)?;
@@ -433,7 +433,15 @@ fn take_out<R: Read>(entry: &mut ZipFile<'_, R>, name: &str, request: &Request, 
             if !replace {
                 return Ok(());
             }
-            OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&path).map_err(|e| format!("couldn't create file {shown}: {e}"))?
+            // Unlink any existing file or symlink first so replacing never
+            // follows a pre-existing symlink and always applies the new mode.
+            std::fs::remove_file(&path).map_err(|e| format!("couldn't remove existing file {shown}: {e}"))?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&path)
+                .map_err(|e| format!("couldn't create file {shown}: {e}"))?
         }
         Err(e) => return Err(format!("couldn't create file {shown}: {e}")),
     };
@@ -828,5 +836,23 @@ mod tests {
         let command = zipinfo(&["-1".into(), "rom.zip".into()]);
         assert_eq!(command.get_program(), ZIPINFO);
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["-1", "rom.zip"]);
+    }
+
+    #[test]
+    fn nul_names_are_rejected_and_overwrite_replaces_symlinks_without_following() {
+        assert!(!request(&["rom.zip"]).takes("bad\0name"));
+        assert!(!request(&["rom.zip", "-x", "*.txt"]).takes("bad\0.txt"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, b"untouched").unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&secret, out.join("a.txt")).unwrap();
+        let archive = written(dir.path(), "rom.zip", &[stored("a.txt", b"replaced")]);
+        assert_eq!(ran(&["-qo", "{zip}", "-d", "{dir}/out"], &archive, dir.path(), b"").0, DONE);
+        assert_eq!(fs::read(&secret).unwrap(), b"untouched");
+        assert!(!fs::symlink_metadata(out.join("a.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"replaced");
     }
 }

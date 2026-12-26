@@ -120,16 +120,38 @@ impl Manifest {
             path.display(),
             manifest.format
         );
+        for item in &manifest.items {
+            store::validate_filename(&item.name)
+                .with_context(|| format!("{} names unsafe item {:?}", path.display(), item.name))?;
+            for file in &item.stored.files {
+                store::validate_filename(file)
+                    .with_context(|| format!("{} names unsafe chunk {:?}", path.display(), file))?;
+            }
+        }
         Ok(manifest)
     }
 
-    /// Write it into the backup's `folder`, given what `ownership` says.
+    /// Write it atomically into the backup's `folder`, given what `ownership` says.
     pub fn write(&self, folder: &Path, ownership: Ownership) -> Result<()> {
         let path = folder.join(MANIFEST);
+        let tmp = folder.join(format!(".{MANIFEST}.tmp"));
         let text = toml::to_string(self).context("write the manifest")?;
-        let mut file = skyward_files::make_file(&path, ownership)?;
-        file.write_all(text.as_bytes()).with_context(|| format!("write {}", path.display()))?;
-        file.sync_all().with_context(|| format!("write {}", path.display()))
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = skyward_files::make_file(&tmp, ownership)?;
+        if let Err(e) = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("write {}", tmp.display()))
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
+        std::fs::rename(&tmp, &path).with_context(|| format!("put {} in place", path.display()))?;
+        std::fs::File::open(folder)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("sync {}", folder.display()))
     }
 
     /// Call the backup in `folder` `name` and note `note` of it, either
@@ -258,5 +280,21 @@ mod tests {
         assert_eq!(label("two\nlines\tand  spaces").as_deref(), Some("two lines and spaces"));
         assert_eq!(label("升级前").as_deref(), Some("升级前"));
         assert_eq!((label(""), label(" \n ")), (None, None));
+    }
+
+    #[test]
+    fn manifest_rejects_path_traversal_in_item_and_chunk_names() {
+        let at = std::env::temp_dir().join(format!("skyward-manifest-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        for bad in ["../escape.000", "/etc/passwd", "sub/chunk.000", "..", ""] {
+            let text = UNNAMED.replace("boot.img.000", bad);
+            std::fs::write(at.join(MANIFEST), text).unwrap();
+            assert!(Manifest::read(&at).is_err(), "chunk {bad:?} must be rejected");
+        }
+        let bad_item = UNNAMED.replace("name = \"boot\"", "name = \"../boot\"");
+        std::fs::write(at.join(MANIFEST), bad_item).unwrap();
+        assert!(Manifest::read(&at).is_err());
+        std::fs::remove_dir_all(&at).unwrap();
     }
 }

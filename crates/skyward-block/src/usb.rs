@@ -77,7 +77,7 @@ fn drives_in(listed: &Path) -> Result<Vec<Drive>> {
                 continue;
             }
             let Some(size) = sectors(&dir)? else { continue };
-            parts.push((name(&dir)?, size * 512));
+            parts.push((name(&dir)?, size.saturating_mul(512)));
         }
         parts.sort();
         found.push(Drive { disk: name(&link)?, parts });

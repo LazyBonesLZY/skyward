@@ -120,7 +120,11 @@ pub fn space(path: &Path) -> io::Result<Space> {
     // The counts are 32 bits on some hosts and 64 on the phone.
     #[allow(clippy::useless_conversion)]
     let (blocks, free, available, size) = (u64::from(s.f_blocks), u64::from(s.f_bfree), u64::from(s.f_bavail), u64::from(s.f_frsize));
-    Ok(Space { total: blocks * size, free: free * size, available: available * size })
+    Ok(Space {
+        total: blocks.saturating_mul(size),
+        free: free.saturating_mul(size),
+        available: available.saturating_mul(size),
+    })
 }
 
 /// Whether the filesystem visible at `path` is mounted read-only.
@@ -447,17 +451,32 @@ mod sys {
     }
 
     fn unpark(parked: Parked) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut record = |res: Result<()>| {
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        };
         for (home, at) in &parked.moved {
-            move_mount(at, home)?;
-            fs::remove_dir(at).with_context(|| format!("remove {}", at.display()))?;
+            let moved = move_mount(at, home);
+            let ok = moved.is_ok();
+            record(moved);
+            if ok {
+                record(fs::remove_dir(at).with_context(|| format!("remove {}", at.display())));
+            }
         }
         if let Some(directory) = &parked.directory {
-            fs::remove_dir(directory).with_context(|| format!("remove {}", directory.display()))?;
+            record(fs::remove_dir(directory).with_context(|| format!("remove {}", directory.display())));
         }
         for p in &parked.privatized {
-            remount(p, libc::MS_SHARED, "shared")?;
+            record(remount(p, libc::MS_SHARED, "shared"));
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Mount `device` read-only over `target` and keep the mounts below it on
@@ -474,8 +493,10 @@ mod sys {
         };
         if let Some((home, _)) = parked.moved.iter().find(|(home, _)| !home.is_dir()) {
             let home = home.clone();
-            umount(target)?;
-            unpark(parked)?;
+            let unmounted = umount(target);
+            let unparked = unpark(parked);
+            unmounted?;
+            unparked?;
             bail!("{} has no {} to keep the mount there", device.display(), home.display());
         }
         unpark(parked)?;

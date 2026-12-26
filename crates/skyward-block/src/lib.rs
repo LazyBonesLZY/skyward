@@ -107,21 +107,23 @@ pub fn slot_suffix() -> Result<Option<String>> {
 }
 
 fn find_kv(haystack: &str, key: &str) -> Option<String> {
-    // Kernel cmdline form: whitespace-separated `key=value` tokens.
-    for tok in haystack.split_whitespace() {
-        if let Some(val) = tok.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
-            let val = val.trim_matches('"').trim_end_matches(',');
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    // bootconfig form: one `key = "value"` per line.
+    // bootconfig form: one `key = "value"` (or `key = value`) per line.
     for line in haystack.lines() {
         if let Some((k, v)) = line.split_once('=')
             && k.trim() == key
         {
-            let val = v.trim().trim_matches('"').trim_end_matches(',').trim_matches('"');
+            let trimmed = v.trim().trim_end_matches([',', ';']).trim();
+            let quoted = trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2;
+            let val = if quoted { &trimmed[1..trimmed.len() - 1] } else { trimmed };
+            if !val.is_empty() && (quoted || !val.contains(char::is_whitespace)) {
+                return Some(val.to_string());
+            }
+        }
+    }
+    // Kernel cmdline form: whitespace-separated `key=value` tokens.
+    for tok in haystack.split_whitespace() {
+        if let Some(val) = tok.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
+            let val = val.trim_end_matches([',', ';']).trim_matches('"');
             if !val.is_empty() {
                 return Some(val.to_string());
             }

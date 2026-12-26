@@ -17,9 +17,10 @@ mod android {
     const CONFIGURE: u32 = 0x4C0A;
     const CLEAR_FD: u32 = 0x4C01;
 
-    /// The device only ever reads. It stays pointed at the file until the
-    /// recovery ends, which is as long as anything mounted from it lasts.
+    /// The device only ever reads, and detaches itself once whatever is
+    /// mounted from it is unmounted.
     const READ_ONLY: u32 = 1;
+    const AUTOCLEAR: u32 = 4;
 
     /// Every field is a plain number or a run of bytes, so the request is
     /// made by zeroing it and filling in what matters.
@@ -48,6 +49,11 @@ mod android {
         reserved: [u64; 8],
     }
 
+    const _: () = {
+        assert!(std::mem::size_of::<Info>() == 232);
+        assert!(std::mem::size_of::<Config>() == 304);
+    };
+
     /// Open `file` from `offset` for `length` bytes as a block device, and
     /// give its path. The device goes away once whatever is mounted from it
     /// is unmounted.
@@ -59,26 +65,34 @@ mod android {
 
     /// Attach an open file. The loop device keeps its own reference to it.
     pub fn attach_file(backing: &File, offset: u64, length: u64) -> Result<PathBuf> {
+        const MAX_ATTEMPTS: usize = 8;
         let control = File::open(CONTROL).with_context(|| format!("open {CONTROL}"))?;
-        let number = unsafe { libc::ioctl(control.as_raw_fd(), GET_FREE as libc::Ioctl) };
-        if number < 0 {
-            return Err(std::io::Error::last_os_error()).context("ask for a free loop device");
+        for attempt in 0..MAX_ATTEMPTS {
+            let number = unsafe { libc::ioctl(control.as_raw_fd(), GET_FREE as libc::Ioctl) };
+            if number < 0 {
+                return Err(std::io::Error::last_os_error()).context("ask for a free loop device");
+            }
+            let path = free_device(number as u32)?;
+            let device = File::options()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("open {}", path.display()))?;
+            let mut config: Config = unsafe { std::mem::zeroed() };
+            config.fd = backing.as_raw_fd() as u32;
+            config.info.offset = offset;
+            config.info.size_limit = length;
+            config.info.flags = READ_ONLY | AUTOCLEAR;
+            if unsafe { libc::ioctl(device.as_raw_fd(), CONFIGURE as libc::Ioctl, &mut config) } == 0 {
+                return Ok(path);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EBUSY) && attempt + 1 < MAX_ATTEMPTS {
+                continue;
+            }
+            return Err(err).with_context(|| format!("configure loop device {}", path.display()));
         }
-        let path = free_device(number as u32)?;
-        let device = File::options()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        let mut config: Config = unsafe { std::mem::zeroed() };
-        config.fd = backing.as_raw_fd() as u32;
-        config.info.offset = offset;
-        config.info.size_limit = length;
-        config.info.flags = READ_ONLY;
-        if unsafe { libc::ioctl(device.as_raw_fd(), CONFIGURE as libc::Ioctl, &mut config) } < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("configure loop device {}", path.display()));
-        }
-        Ok(path)
+        unreachable!("loop terminates via return")
     }
 
     /// Release a loop device after a failed mount.

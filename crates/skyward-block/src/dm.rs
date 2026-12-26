@@ -149,7 +149,10 @@ const DM_LIST_VERSIONS: u32 = request(13);
 
 impl DmIoctl {
     fn new(name: &str) -> Result<DmIoctl> {
-        ensure!(!name.is_empty() && name.len() < DM_NAME_LEN, "device-mapper name {name:?}");
+        ensure!(
+            !name.is_empty() && name.len() < DM_NAME_LEN && !name.contains('\0'),
+            "device-mapper name {name:?}"
+        );
         let mut io = DmIoctl::new_zeroed();
         io.version = DM_VERSION;
         io.data_size = size_of::<DmIoctl>() as u32;
@@ -158,30 +161,45 @@ impl DmIoctl {
     }
 }
 
+fn valid_dm_token(value: &str) -> bool {
+    !value.is_empty() && !value.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+}
+
 /// The DM_TABLE_LOAD argument: the ioctl header, then each target's spec and
 /// NUL-terminated parameters, padded to 8 bytes.
 fn table_load(name: &str, targets: &[Target], readonly: bool) -> Result<Vec<u8>> {
     ensure!(!targets.is_empty(), "{name} has no targets");
     let mut body = Vec::new();
-    let mut start = 0;
+    let mut start = 0u64;
     for t in targets {
+        if let Target::DefaultKey { device, cipher, key, .. } = t {
+            ensure!(
+                valid_dm_token(device) && valid_dm_token(cipher) && valid_dm_token(key),
+                "invalid default-key parameter for {name}"
+            );
+        }
         let params = t.params();
         let len = (size_of::<DmTargetSpec>() + params.len() + 1).next_multiple_of(8);
+        let next = u32::try_from(len).map_err(|_| anyhow!("target parameters for {name} exceed u32"))?;
         let mut spec = DmTargetSpec::new_zeroed();
         spec.sector_start = start;
         spec.length = t.sectors();
-        spec.next = len as u32;
+        spec.next = next;
         spec.target_type[..t.kind().len()].copy_from_slice(t.kind().as_bytes());
         let at = body.len();
         body.extend_from_slice(spec.as_bytes());
         body.extend_from_slice(params.as_bytes());
         body.resize(at + len, 0);
-        start += t.sectors();
+        start = start.checked_add(t.sectors()).ok_or_else(|| anyhow!("{name} target sectors overflow u64"))?;
     }
     let mut io = DmIoctl::new(name)?;
     io.data_start = size_of::<DmIoctl>() as u32;
-    io.data_size = (size_of::<DmIoctl>() + body.len()) as u32;
-    io.target_count = targets.len() as u32;
+    let total_size = size_of::<DmIoctl>()
+        .checked_add(body.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow!("{name} table exceeds u32 ioctl size"))?;
+    io.data_size = total_size;
+    io.target_count = u32::try_from(targets.len()).map_err(|_| anyhow!("{name} has too many targets"))?;
     if readonly {
         io.flags |= DM_READONLY_FLAG;
     }
@@ -200,13 +218,24 @@ fn c_name(field: &[u8]) -> String {
 /// bytes after the first one.
 fn lines(buf: &[u8], io: &DmIoctl) -> Result<Vec<Line>> {
     let (first, end) = (io.data_start as usize, (io.data_size as usize).min(buf.len()));
+    ensure!(first <= end, "table data_start {first} exceeds data_size {end}");
     let mut cursor = first;
-    let mut out = Vec::with_capacity(io.target_count as usize);
-    for _ in 0..io.target_count {
-        ensure!(cursor + size_of::<DmTargetSpec>() <= end, "the table ends inside a target's spec");
+    let count = io.target_count as usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for idx in 0..count {
+        let text = cursor
+            .checked_add(size_of::<DmTargetSpec>())
+            .filter(|&t| t <= end)
+            .ok_or_else(|| anyhow!("the table ends inside a target's spec"))?;
         let (spec, _) = DmTargetSpec::read_from_prefix(&buf[cursor..end]).expect("the spec fits, as checked above");
-        let text = cursor + size_of::<DmTargetSpec>();
-        let next = (first + spec.next as usize).min(end);
+        let next = first
+            .checked_add(spec.next as usize)
+            .ok_or_else(|| anyhow!("target spec next offset overflow"))?
+            .min(end);
+        ensure!(next >= text, "target spec next offset moves backwards");
+        if idx + 1 < count {
+            ensure!(next > cursor, "target spec next offset does not advance");
+        }
         let text = if next > text { c_name(&buf[text..next]) } else { String::new() };
         out.push(Line { start: spec.sector_start, sectors: spec.length, kind: c_name(&spec.target_type), text });
         cursor = next;
@@ -218,14 +247,16 @@ fn lines(buf: &[u8], io: &DmIoctl) -> Result<Vec<Line>> {
 /// version, in turn `next` bytes apart.
 fn versions(data: &[u8]) -> Result<Vec<(String, [u32; 3])>> {
     let mut out = Vec::new();
-    let mut at = 0;
+    let mut at = 0usize;
     while at < data.len() {
         let (entry, name) = DmTargetVersions::read_from_prefix(&data[at..]).map_err(|_| anyhow!("the list ends inside a target's version"))?;
         out.push((c_name(name), entry.version));
         if entry.next == 0 {
             break;
         }
-        at += entry.next as usize;
+        let step = entry.next as usize;
+        ensure!(step >= size_of::<DmTargetVersions>(), "target version entry step {step} is too small");
+        at = at.checked_add(step).ok_or_else(|| anyhow!("target version list offset overflow"))?;
     }
     Ok(out)
 }
@@ -341,8 +372,9 @@ mod sys {
     }
 
     fn read_table(name: &str, flags: u32) -> Result<Vec<Line>> {
+        const MAX_TABLE_BUF: usize = 16 << 20;
         let ctl = control()?;
-        let mut size = 4096;
+        let mut size = 4096usize;
         loop {
             let mut io = DmIoctl::new(name)?;
             io.data_size = size as u32;
@@ -355,7 +387,10 @@ mod sys {
             if io.flags & DM_BUFFER_FULL_FLAG == 0 {
                 return lines(&buf, &io);
             }
-            size *= 2;
+            size = size
+                .checked_mul(2)
+                .filter(|&s| s <= MAX_TABLE_BUF)
+                .ok_or_else(|| anyhow!("device-mapper table of {name} exceeds {MAX_TABLE_BUF} bytes"))?;
         }
     }
 
@@ -533,5 +568,35 @@ mod tests {
         let listed = versions(&data).unwrap();
         assert_eq!(listed.iter().map(|(n, v)| (n.as_str(), *v)).collect::<Vec<_>>(), kinds);
         assert!(versions(&[]).unwrap().is_empty(), "a kernel with none");
+    }
+
+    #[test]
+    fn malformed_dm_names_params_and_backwards_specs_are_rejected() {
+        assert!(DmIoctl::new("bad\0name").is_err());
+        assert!(
+            table_load(
+                "userdata",
+                &[Target::DefaultKey {
+                    sectors: 8,
+                    device: "/dev/block/sda 0".into(),
+                    cipher: "aes-xts".into(),
+                    key: "00".into(),
+                    wrapped: false,
+                }],
+                false,
+            )
+            .is_err()
+        );
+        // Backwards spec.next must not loop or pass.
+        let mut io = DmIoctl::new("x").unwrap();
+        io.data_start = 312;
+        io.data_size = 312 + 48;
+        io.target_count = 2;
+        let mut buf = io.as_bytes().to_vec();
+        let mut spec = DmTargetSpec::new_zeroed();
+        spec.next = 0;
+        buf.extend_from_slice(spec.as_bytes());
+        buf.resize(312 + 48, 0);
+        assert!(lines(&buf, &io).is_err());
     }
 }

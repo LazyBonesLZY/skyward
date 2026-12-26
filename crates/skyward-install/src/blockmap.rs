@@ -8,7 +8,7 @@ use crate::adb::Offer;
 use crate::fuse::Source;
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -56,16 +56,21 @@ impl BlockMap {
         let blocks = size.div_ceil(u64::from(block_size));
         ensure!(blocks <= u64::from(u32::MAX), "a package of {blocks} blocks is longer than a map holds");
         let mut spans = Vec::with_capacity(count);
-        let mut at = 0;
+        let mut at = 0u64;
         for run in runs {
             let mut ends = run.split_whitespace();
             let start: u64 = number(ends.next(), "a run's first block")?;
             let end: u64 = number(ends.next(), "the block after a run's last")?;
             ensure!(end > start, "a run from block {start} to {end}");
+            ensure!(
+                end.checked_mul(u64::from(block_size)).is_some(),
+                "a run ending at block {end} overflows byte offsets"
+            );
             let held = end - start;
-            ensure!(at + held <= blocks, "the runs hold more than the package's {blocks} blocks");
+            let next = at.checked_add(held).context("the runs overflow the package's block count")?;
+            ensure!(next <= blocks, "the runs hold more than the package's {blocks} blocks");
             spans.push(Span { at, device: start, blocks: held });
-            at += held;
+            at = next;
         }
         ensure!(at == blocks, "the runs hold {at} of the package's {blocks} blocks");
         Ok(BlockMap { device: PathBuf::from(device), size, block_size, spans })
@@ -80,7 +85,20 @@ impl BlockMap {
     /// Open the partition to serve the package from it, with the size and
     /// the block size it is served in.
     pub fn open(&self) -> Result<(Mapped, Offer)> {
-        let file = File::open(&self.device).with_context(|| format!("open {}", self.device.display()))?;
+        let mut file = File::open(&self.device).with_context(|| format!("open {}", self.device.display()))?;
+        let dev_size = file.seek(SeekFrom::End(0)).with_context(|| format!("size {}", self.device.display()))?;
+        for span in &self.spans {
+            let end_bytes = span
+                .device
+                .checked_add(span.blocks)
+                .and_then(|end| end.checked_mul(u64::from(self.block_size)))
+                .context("block map span overflows byte offset")?;
+            ensure!(
+                end_bytes <= dev_size,
+                "block map span ending at {end_bytes} exceeds {} ({dev_size} bytes)",
+                self.device.display()
+            );
+        }
         let block_size = crate::fuse::file_block(self.size);
         let mapped =
             Mapped { file, block_size: u64::from(block_size), map_block: u64::from(self.block_size), spans: self.spans.clone() };
@@ -115,21 +133,32 @@ impl Mapped {
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         let mut read = 0;
         while read < out.len() {
-            let at = offset + read as u64;
+            let at = offset
+                .checked_add(read as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "block map read offset overflow"))?;
             let (block, within) = (at / self.map_block, at % self.map_block);
             let span = self
                 .spans
                 .binary_search_by(|s| match () {
                     _ if block < s.at => std::cmp::Ordering::Greater,
-                    _ if block >= s.at + s.blocks => std::cmp::Ordering::Less,
+                    _ if block >= s.at.saturating_add(s.blocks) => std::cmp::Ordering::Less,
                     _ => std::cmp::Ordering::Equal,
                 })
                 .map(|i| self.spans[i])
                 .map_err(|_| io::Error::other(format!("the map does not hold the package's block {block}")))?;
             // As much as is left of the run, and no more than is wanted.
-            let left = (span.at + span.blocks - block) * self.map_block - within;
+            let rem_blocks = span.at.saturating_add(span.blocks).saturating_sub(block);
+            let left = rem_blocks
+                .checked_mul(self.map_block)
+                .and_then(|bytes| bytes.checked_sub(within))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block map span arithmetic overflow"))?;
             let take = left.min((out.len() - read) as u64) as usize;
-            let device_at = (span.device + block - span.at) * self.map_block + within;
+            let device_at = span
+                .device
+                .checked_add(block - span.at)
+                .and_then(|b| b.checked_mul(self.map_block))
+                .and_then(|bytes| bytes.checked_add(within))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block map device offset overflow"))?;
             self.file.read_exact_at(&mut out[read..read + take], device_at)?;
             read += take;
         }
@@ -139,7 +168,10 @@ impl Mapped {
 
 impl Source for Mapped {
     fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String> {
-        self.read_at(index * self.block_size, out).map_err(|e| e.to_string())
+        let offset = index
+            .checked_mul(self.block_size)
+            .ok_or_else(|| "block index overflow".to_string())?;
+        self.read_at(offset, out).map_err(|e| e.to_string())
     }
 }
 
@@ -177,6 +209,20 @@ mod tests {
         assert!(BlockMap::parse(sizeless).is_err());
         assert!(BlockMap::parse("/dev/block/x\n10240 4096\n").is_err(), "too few lines");
         assert!(BlockMap::parse("/dev/block/x\nmany 4096\n1\n0 3\n").is_err(), "a length that is not a number");
+        let overflow_sum = format!("/dev/block/x\n10240 4096\n2\n0 1\n0 {}\n", u64::MAX);
+        assert!(BlockMap::parse(&overflow_sum).is_err(), "overflowing run sum must be refused");
+        let overflow_bytes = format!("/dev/block/x\n4096 4096\n1\n{} {}\n", u64::MAX / 2, u64::MAX / 2 + 1);
+        assert!(BlockMap::parse(&overflow_bytes).is_err(), "overflowing byte offset must be refused");
+    }
+
+    #[test]
+    fn open_refuses_spans_past_backing_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.img");
+        std::fs::write(&path, vec![0u8; 4096 * 2]).unwrap();
+        let text = format!("{}\n4096 4096\n1\n2 3\n", path.display());
+        let map = BlockMap::parse(&text).unwrap();
+        assert!(map.open().is_err());
     }
 
     #[test]

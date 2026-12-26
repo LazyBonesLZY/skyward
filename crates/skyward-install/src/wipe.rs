@@ -5,7 +5,7 @@
 use crate::package::{Metadata, Phone};
 use crate::signature::{self, Verdict};
 use crate::Refusal;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
@@ -73,12 +73,12 @@ fn check(metadata: &Metadata, phone: &Phone, tags: &str) -> Result<(), Refusal> 
         return Err(Refusal::NotBrick(kind.to_string()));
     }
     let devices = metadata.get("pre-device").unwrap_or_default();
-    if !devices.split('|').any(|name| name.trim() == phone.device) {
+    if phone.device.is_empty() || !devices.split('|').map(str::trim).any(|name| !name.is_empty() && name == phone.device) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     match metadata.get("serialno") {
         Some(serials) => {
-            if !serials.split('|').any(|serial| serial.trim() == phone.serial) {
+            if phone.serial.is_empty() || !serials.split('|').map(str::trim).any(|serial| !serial.is_empty() && serial == phone.serial) {
                 return Err(Refusal::OtherSerial);
             }
         }
@@ -99,10 +99,16 @@ fn partitions(listed: &str) -> Vec<String> {
         .collect()
 }
 
+const MAX_METADATA_BYTES: u64 = 4 << 20;
+
 fn text<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<String> {
-    let mut entry = zip.by_name(name).with_context(|| format!("open {name}"))?;
+    let entry = zip.by_name(name).with_context(|| format!("open {name}"))?;
     let mut s = String::new();
-    entry.read_to_string(&mut s).with_context(|| format!("read {name}"))?;
+    entry
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_string(&mut s)
+        .with_context(|| format!("read {name}"))?;
+    ensure!(s.len() as u64 <= MAX_METADATA_BYTES, "{name} exceeds {MAX_METADATA_BYTES} bytes");
     Ok(s)
 }
 
@@ -132,6 +138,12 @@ mod tests {
         assert_eq!(check(&other, &phone(), "test-keys"), Err(Refusal::OtherDevice("aurora|dagger".into())));
         let serials = metadata(&["ota-type=BRICK", "pre-device=ishtar", "serialno=1234abcd"]);
         assert_eq!(check(&serials, &phone(), "test-keys"), Err(Refusal::OtherSerial));
+        let empty_device = Phone { device: String::new(), serial: "2674dc3e".into(), installed: None };
+        let trailing_dev = metadata(&["ota-type=BRICK", "pre-device=ishtar|", "serialno=2674dc3e"]);
+        assert_eq!(check(&trailing_dev, &empty_device, "release-keys"), Err(Refusal::OtherDevice("ishtar|".into())));
+        let empty_serial = Phone { device: "ishtar".into(), serial: String::new(), installed: None };
+        let trailing_ser = metadata(&["ota-type=BRICK", "pre-device=ishtar", "serialno=abc|"]);
+        assert_eq!(check(&trailing_ser, &empty_serial, "release-keys"), Err(Refusal::OtherSerial));
     }
 
     #[test]

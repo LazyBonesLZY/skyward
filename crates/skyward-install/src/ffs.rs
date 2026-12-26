@@ -10,7 +10,7 @@ use skyward_sys::usb::{resting, set};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -287,10 +287,10 @@ fn strings() -> Strings {
 }
 
 /// What the endpoints' users and the control thread share.
-#[derive(Default)]
 pub struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    wake: OwnedFd,
 }
 
 #[derive(Default)]
@@ -304,13 +304,36 @@ struct State {
 }
 
 impl Shared {
+    pub fn new() -> Result<Shared> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error()).context("create USB wake eventfd");
+        }
+        Ok(Shared {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            wake: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("the USB state lock is never poisoned")
+    }
+
+    fn notify_wake(&self) {
+        let one: u64 = 1;
+        let _ = unsafe { libc::write(self.wake.as_raw_fd(), (&one as *const u64).cast(), size_of::<u64>()) };
+    }
+
+    fn drain_wake(&self) {
+        let mut buf: u64 = 0;
+        let _ = unsafe { libc::read(self.wake.as_raw_fd(), (&mut buf as *mut u64).cast(), size_of::<u64>()) };
     }
 
     fn set(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.lock());
         self.changed.notify_all();
+        self.notify_wake();
     }
 
     /// Whether the installer waits for the computer to start sending.
@@ -351,10 +374,23 @@ impl Shared {
         }
     }
 
-    /// The function went away before the control thread heard of it: give
-    /// it a moment to.
-    fn settle(&self) {
-        let _ = self.changed.wait_timeout(self.lock(), Duration::from_millis(10));
+    /// Wait in the kernel until `fd` is ready for `events` or the shared USB
+    /// state changes (cancel, disable, unbind).
+    fn wait_fd(&self, fd: RawFd, events: libc::c_short) -> io::Result<()> {
+        self.drain_wake();
+        self.ready()?;
+        let mut fds = [
+            libc::pollfd { fd, events, revents: 0 },
+            libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 100) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -378,7 +414,7 @@ impl Link for Endpoints {
             self.shared.ready()?;
             match (&self.out).read(buf) {
                 Ok(n) => return Ok(n),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.shared.settle(),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.shared.wait_fd(self.out.as_raw_fd(), libc::POLLIN)?,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if aborted(&e) => return Err(io::Error::from(ErrorKind::ConnectionAborted)),
                 Err(e) => return Err(e),
@@ -391,7 +427,7 @@ impl Link for Endpoints {
             self.shared.ready()?;
             match (&self.inn).write(data) {
                 Ok(n) => data = &data[n..],
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.shared.settle(),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.shared.wait_fd(self.inn.as_raw_fd(), libc::POLLOUT)?,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if aborted(&e) => return Err(io::Error::from(ErrorKind::ConnectionAborted)),
                 Err(e) => return Err(e),
@@ -514,8 +550,19 @@ fn answer(ep0: &File, stop: &OwnedFd, shared: &Shared) -> Result<()> {
                 { ep0 }.write(&[]).context("acknowledge a control request")?;
             }
             SETUP => {
-                let mut data = vec![0u8; usize::from(ev.length.get())];
-                { ep0 }.read_exact(&mut data).context("read a control request's data")?;
+                let len = usize::from(ev.length.get());
+                if len == 0 {
+                    // Rust's Read::read_exact(&mut []) returns without issuing
+                    // read(2), which FunctionFS needs to ACK the status stage.
+                    let mut empty = [0u8; 0];
+                    let rc = unsafe { libc::read(ep0.as_raw_fd(), empty.as_mut_ptr().cast(), 0) };
+                    if rc < 0 {
+                        return Err(io::Error::last_os_error()).context("acknowledge an empty OUT control request");
+                    }
+                } else {
+                    let mut data = vec![0u8; len];
+                    { ep0 }.read_exact(&mut data).context("read a control request's data")?;
+                }
             }
             BIND | SUSPEND | RESUME => {}
             other => bail!("unknown USB control event {other}"),

@@ -151,7 +151,7 @@ fn no_key(_: &io::Error) -> bool {
 /// Whether `rel`, from a folder, is one of `unread` or inside one.
 pub fn among(unread: &[Unread], rel: &Path) -> bool {
     let rel = rel.to_string_lossy();
-    unread.iter().any(|u| Path::new(rel.as_ref()).starts_with(&u.path))
+    unread.iter().any(|u| !u.path.is_empty() && Path::new(rel.as_ref()).starts_with(&u.path))
 }
 
 /// The key the entries of the folder at `path` are encrypted with, and
@@ -512,6 +512,42 @@ struct Records {
     mtime: Option<(i64, u32)>,
 }
 
+/// Verify no ancestor directory component of `rel` under `root` is a symlink.
+fn check_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for comp in &comps[..comps.len().saturating_sub(1)] {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to follow symlink ancestor {}", cur.display());
+            }
+            Ok(meta) if !meta.is_dir() => {
+                bail!("ancestor {} is not a directory", cur.display());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("look at {}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+/// RAII cleanup for a temporary restore file that is removed unless disarmed
+/// after atomic rename.
+struct TempGuard<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl Drop for TempGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 /// Put what the archive from `input` holds into `root`: each entry as it
 /// was archived, with all it had beyond its contents, a folder that is
 /// there already kept as it is. Where `others` are removed, what the
@@ -531,6 +567,7 @@ pub fn unpack(
     let mut folders: Vec<(PathBuf, (i64, u32))> = Vec::new();
     let mut unpacked = Unpacked::default();
     let mut done = 0u64;
+    let mut temp_seq = 0u64;
     let mut buf = skyward_files::AlignedBuf::new(skyward_files::CHUNK);
     for entry in archive.entries().context("read the archive")? {
         if cancel.load(Ordering::Relaxed) {
@@ -538,24 +575,32 @@ pub fn unpack(
         }
         let mut entry = entry.context("read the archive")?;
         let rel = entry.path().context("read the archive")?.into_owned();
-        ensure!(rel.components().all(|c| matches!(c, Component::Normal(_))), "the archive names {} outside its folder", rel.display());
+        ensure!(
+            !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_))),
+            "the archive names {} outside its folder",
+            rel.display()
+        );
         if skipped.leaves(&rel) || unpacked.unmade.iter().any(|u| rel.starts_with(u)) {
             continue;
         }
         let records = records(&mut entry).with_context(|| format!("read what the archive holds of {}", rel.display()))?;
         let header = entry.header().clone();
+        check_no_symlink_ancestors(root, &rel)?;
         let path = root.join(&rel);
         let mtime = records.mtime.unwrap_or((header.mtime()? as i64, 0));
         let made = (|| -> Result<bool> {
             match header.entry_type() {
                 EntryType::Directory => {
-                    match fs::symlink_metadata(&path) {
-                        Ok(there) if there.is_dir() => {}
-                        Ok(_) => remove(&path)?,
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    let exists = match fs::symlink_metadata(&path) {
+                        Ok(there) if there.is_dir() => true,
+                        Ok(_) => {
+                            remove(&path)?;
+                            false
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => false,
                         Err(e) => return Err(e).context("look at it"),
-                    }
-                    if !path.exists() {
+                    };
+                    if !exists {
                         if records.key_root {
                             return Ok(false);
                         }
@@ -565,15 +610,15 @@ pub fn unpack(
                     folders.push((rel.clone(), mtime));
                 }
                 EntryType::Regular => {
-                    let name = path.file_name().context("it has no name")?.to_string_lossy().into_owned();
-                    let temp = path.with_file_name(format!(".{name}.skyward-restore"));
+                    temp_seq += 1;
+                    let temp = path.with_file_name(format!(".skyward-restore-{temp_seq}.tmp"));
                     // One a restore that stopped left behind goes first.
                     remove_any(&temp)?;
+                    let mut guard = TempGuard { path: &temp, active: true };
                     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).context("make it")?;
                     loop {
                         if cancel.load(Ordering::Relaxed) {
                             drop(file);
-                            fs::remove_file(&temp).context("take away the part written")?;
                             return Err(Cancelled.into());
                         }
                         let n = entry.read(&mut buf[..]).context("read it from the archive")?;
@@ -592,6 +637,7 @@ pub fn unpack(
                         remove(&path)?;
                     }
                     fs::rename(&temp, &path).context("put it in place")?;
+                    guard.active = false;
                 }
                 EntryType::Symlink => {
                     let target = entry.link_name().context("read where it points")?.context("it points nowhere")?.into_owned();
@@ -602,8 +648,25 @@ pub fn unpack(
                 }
                 EntryType::Link => {
                     let first = entry.link_name().context("read what it is another name of")?.context("it names no file")?.into_owned();
+                    ensure!(
+                        !first.as_os_str().is_empty() && first.components().all(|c| matches!(c, Component::Normal(_))),
+                        "hardlink target {} leads outside the restore folder",
+                        first.display()
+                    );
+                    ensure!(
+                        !skipped.leaves(&first) && held.contains(&first),
+                        "hardlink target {} is not an unpacked file in this archive",
+                        first.display()
+                    );
+                    check_no_symlink_ancestors(root, &first)?;
+                    let src = root.join(&first);
+                    ensure!(
+                        !fs::symlink_metadata(&src).context("look at hardlink target")?.file_type().is_symlink(),
+                        "hardlink target {} is a symlink",
+                        first.display()
+                    );
                     remove_any(&path)?;
-                    fs::hard_link(root.join(first), &path).context("make it")?;
+                    fs::hard_link(&src, &path).context("make it")?;
                 }
                 EntryType::Char | EntryType::Block | EntryType::Fifo => {
                     remove_any(&path)?;
@@ -792,26 +855,30 @@ fn beyond(path: &Path, meta: &fs::Metadata) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let size = unsafe { libc::llistxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
     if size < 0 {
-        return Err(io::Error::last_os_error()).context("list its attributes");
-    }
-    let mut names = vec![0u8; size as usize];
-    let size = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
-    if size < 0 {
-        return Err(io::Error::last_os_error()).context("list its attributes");
-    }
-    for raw in names[..size as usize].split(|&b| b == 0).filter(|n| !n.is_empty()) {
-        let name = std::ffi::CString::new(raw).expect("a name split at NULs holds none");
-        let len = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
-        if len < 0 {
-            return Err(io::Error::last_os_error()).with_context(|| format!("read its attribute {name:?}"));
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+            return Err(e).context("list its attributes");
         }
-        let mut value = vec![0u8; len as usize];
-        let len = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
-        if len < 0 {
-            return Err(io::Error::last_os_error()).with_context(|| format!("read its attribute {name:?}"));
+    } else if size > 0 {
+        let mut names = vec![0u8; size as usize];
+        let size = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+        if size < 0 {
+            return Err(io::Error::last_os_error()).context("list its attributes");
         }
-        value.truncate(len as usize);
-        out.push((format!("{XATTR}{}", String::from_utf8_lossy(raw)), value));
+        for raw in names[..size as usize].split(|&b| b == 0).filter(|n| !n.is_empty()) {
+            let name = std::ffi::CString::new(raw).expect("a name split at NULs holds none");
+            let len = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            if len < 0 {
+                return Err(io::Error::last_os_error()).with_context(|| format!("read its attribute {name:?}"));
+            }
+            let mut value = vec![0u8; len as usize];
+            let len = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+            if len < 0 {
+                return Err(io::Error::last_os_error()).with_context(|| format!("read its attribute {name:?}"));
+            }
+            value.truncate(len as usize);
+            out.push((format!("{XATTR}{}", String::from_utf8_lossy(raw)), value));
+        }
     }
     if meta.is_file() || meta.is_dir() {
         let fsx = fs_attributes(path)?;
@@ -841,29 +908,38 @@ fn open_bare(path: &Path) -> Result<File> {
 }
 
 #[cfg(target_os = "android")]
-fn fs_attributes(path: &Path) -> Result<FsXattr> {
+fn fs_attributes_fd(file: &File) -> Result<Option<FsXattr>> {
     use std::os::fd::AsRawFd;
-    let file = open_bare(path)?;
     let mut fsx = FsXattr::default();
     if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSGETXATTR, &mut fsx) } != 0 {
         let e = io::Error::last_os_error();
         if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) {
-            return Ok(FsXattr::default());
+            return Ok(None);
         }
         return Err(e).context("read its project");
     }
-    Ok(fsx)
+    Ok(Some(fsx))
+}
+
+#[cfg(target_os = "android")]
+fn fs_attributes(path: &Path) -> Result<FsXattr> {
+    let file = open_bare(path)?;
+    Ok(fs_attributes_fd(&file)?.unwrap_or_default())
 }
 
 #[cfg(target_os = "android")]
 fn set_project(path: &Path, project: u32, inherits: bool) -> Result<()> {
     use std::os::fd::AsRawFd;
     let file = open_bare(path)?;
-    let mut fsx = fs_attributes(path)?;
+    let Some(mut fsx) = fs_attributes_fd(&file)? else { return Ok(()) };
     fsx.projid = project;
     fsx.xflags = if inherits { fsx.xflags | FS_XFLAG_PROJINHERIT } else { fsx.xflags & !FS_XFLAG_PROJINHERIT };
     if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSSETXATTR, &fsx) } != 0 {
-        return Err(io::Error::last_os_error()).context("give it its project");
+        let e = io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) {
+            return Ok(());
+        }
+        return Err(e).context("give it its project");
     }
     Ok(())
 }
@@ -894,27 +970,56 @@ fn set_xattr(_path: &Path, _name: &str, _value: &[u8]) -> Result<()> {
     unreachable!("only the phone's archives hold extended attributes")
 }
 
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct FscryptGetPolicyExArg {
+    policy_size: u64,
+    policy: [u8; 24],
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct FscryptKeySpecifier {
+    kind: u32,
+    reserved: u32,
+    u: [u8; 32],
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct FscryptGetKeyStatusArg {
+    key_spec: FscryptKeySpecifier,
+    in_reserved: [u32; 6],
+    status: u32,
+    status_flags: u32,
+    user_count: u32,
+    out_reserved: [u32; 13],
+}
+
+#[cfg(target_os = "android")]
+const _: () = {
+    assert!(std::mem::size_of::<FscryptGetPolicyExArg>() == 32);
+    assert!(std::mem::size_of::<FscryptGetKeyStatusArg>() == 128);
+};
+
 /// The key a folder's own entries are encrypted with, as the kernel tells
 /// it; none for a folder of a filesystem that encrypts nothing, or one that
 /// is not encrypted.
 #[cfg(target_os = "android")]
 fn key(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::os::fd::AsRawFd;
-    // The size of the policy, which the kernel takes and sets, then the
-    // policy, the largest the kernel writes.
     const POLICY: usize = 24;
     let file = open_bare(path)?;
-    let mut arg = [0u8; 8 + POLICY];
-    arg[..8].copy_from_slice(&(POLICY as u64).to_ne_bytes());
-    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GET_ENCRYPTION_POLICY_EX, arg.as_mut_ptr()) } != 0 {
+    let mut arg = FscryptGetPolicyExArg { policy_size: POLICY as u64, policy: [0u8; POLICY] };
+    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GET_ENCRYPTION_POLICY_EX, &mut arg) } != 0 {
         let e = io::Error::last_os_error();
         if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::ENOTTY | libc::EOPNOTSUPP)) {
             return Ok(None);
         }
         return Err(e).with_context(|| format!("read how {} is encrypted", path.display()));
     }
-    let size = u64::from_ne_bytes(arg[..8].try_into().expect("eight bytes")) as usize;
-    Ok(Some(arg[8..8 + size.min(POLICY)].to_vec()))
+    let size = (arg.policy_size as usize).min(POLICY);
+    Ok(Some(arg.policy[..size].to_vec()))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -929,32 +1034,33 @@ fn key(_path: &Path) -> Result<Option<Vec<u8>>> {
 fn key_is_in(path: &Path, policy: &[u8]) -> Result<bool> {
     use std::os::fd::AsRawFd;
     const FS_IOC_GET_ENCRYPTION_KEY_STATUS: libc::c_int = 0xc080_661a_u32 as libc::c_int;
-    /// How the first kind of policy names its key, by eight bytes after
-    /// its four of how it encrypts, and how the second does, by sixteen
-    /// after eight.
     const BY_DESCRIPTOR: u32 = 1;
     const BY_IDENTIFIER: u32 = 2;
     const PRESENT: u32 = 2;
-    // What names the key: its kind, four bytes reserved, and the name in
-    // thirty-two; then twenty-four reserved, and what the kernel answers,
-    // the key's status first.
-    let mut arg = [0u8; 128];
+    let mut arg = FscryptGetKeyStatusArg {
+        key_spec: FscryptKeySpecifier { kind: 0, reserved: 0, u: [0u8; 32] },
+        in_reserved: [0; 6],
+        status: 0,
+        status_flags: 0,
+        user_count: 0,
+        out_reserved: [0; 13],
+    };
     match policy.first() {
         Some(0) if policy.len() >= 12 => {
-            arg[..4].copy_from_slice(&BY_DESCRIPTOR.to_ne_bytes());
-            arg[8..16].copy_from_slice(&policy[4..12]);
+            arg.key_spec.kind = BY_DESCRIPTOR;
+            arg.key_spec.u[..8].copy_from_slice(&policy[4..12]);
         }
         Some(2) if policy.len() >= 24 => {
-            arg[..4].copy_from_slice(&BY_IDENTIFIER.to_ne_bytes());
-            arg[8..24].copy_from_slice(&policy[8..24]);
+            arg.key_spec.kind = BY_IDENTIFIER;
+            arg.key_spec.u[..16].copy_from_slice(&policy[8..24]);
         }
         _ => bail!("{} is encrypted under a policy that is not known here: {}", path.display(), hex::encode(policy)),
     }
     let file = open_bare(path)?;
-    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GET_ENCRYPTION_KEY_STATUS, arg.as_mut_ptr()) } != 0 {
+    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GET_ENCRYPTION_KEY_STATUS, &mut arg) } != 0 {
         return Err(io::Error::last_os_error()).with_context(|| format!("ask whether the key for {} is in", path.display()));
     }
-    Ok(u32::from_ne_bytes(arg[64..68].try_into().expect("four bytes")) == PRESENT)
+    Ok(arg.status == PRESENT)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1285,5 +1391,80 @@ mod tests {
         assert_eq!(time("1792561872.000000123").unwrap(), (1_792_561_872, 123));
         assert_eq!(time("-5.5").unwrap(), (-5, 500_000_000));
         assert_eq!(time("86400").unwrap(), (86_400, 0));
+    }
+
+    #[test]
+    fn unpack_rejects_hardlink_slip_and_symlink_traversal() {
+        let at = scratch("tar-slip");
+        let (outside, root) = (at.join("outside"), at.join("root"));
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("protected")).unwrap();
+        fs::write(outside.join("victim"), b"keep").unwrap();
+        fs::write(root.join("protected/secret"), b"secret").unwrap();
+
+        // 1. Symlink parent traversal: foo -> outside, then foo/victim
+        let mut sym_tar = Vec::new();
+        {
+            let mut b = Builder::new(&mut sym_tar);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_mode(0o777);
+            h.set_size(0);
+            b.append_link(&mut h, "foo", &outside).unwrap();
+            let mut h2 = Header::new_gnu();
+            h2.set_entry_type(EntryType::Regular);
+            h2.set_mode(0o644);
+            h2.set_size(3);
+            b.append_data(&mut h2, "foo/victim", &b"bad"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        assert!(unpack(sym_tar.as_slice(), &root, &Skipped::new(&[]), Others::Kept, &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert_eq!(fs::read(outside.join("victim")).unwrap(), b"keep");
+
+        // 2. Hardlink slip: absolute target, .. target, and skipped-file target
+        for bad_target in [outside.join("victim").to_str().unwrap(), "../outside/victim", "protected/secret"] {
+            let mut link_tar = Vec::new();
+            {
+                let mut b = Builder::new(&mut link_tar);
+                let mut h = Header::new_gnu();
+                h.set_entry_type(EntryType::Link);
+                h.set_mode(0o644);
+                h.set_size(0);
+                b.append_link(&mut h, "stolen", bad_target).unwrap();
+                b.finish().unwrap();
+            }
+            let skip = Skipped::new(&["protected".into()]);
+            assert!(
+                unpack(link_tar.as_slice(), &root, &skip, Others::Kept, &AtomicBool::new(false), &mut |_| {}).is_err(),
+                "hardlink to {bad_target:?} must be refused"
+            );
+        }
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn unpack_handles_250_byte_filenames_and_cleans_up_temp_on_error() {
+        let at = scratch("long-name");
+        let (from, to) = (at.join("from"), at.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let long_name = "a".repeat(250);
+        fs::write(from.join(&long_name), b"long-ok").unwrap();
+        let mut archived = Vec::new();
+        pack(&from, &Skipped::new(&[]), &mut archived, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        unpack(archived.as_slice(), &to, &Skipped::new(&[]), Others::Kept, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(fs::read(to.join(&long_name)).unwrap(), b"long-ok");
+
+        // Truncated archive errors mid-file and leaves no .skyward-restore-*.tmp behind.
+        let to2 = at.join("to2");
+        fs::create_dir_all(&to2).unwrap();
+        let truncated = &archived[..archived.len().min(600)];
+        let _ = unpack(truncated, &to2, &Skipped::new(&[]), Others::Kept, &AtomicBool::new(false), &mut |_| {});
+        let leftovers: Vec<_> = fs::read_dir(&to2).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(leftovers.is_empty(), "temp restore file leaked: {leftovers:?}");
+
+        // Empty Unread.path must not match unrelated entries.
+        assert!(!among(&[Unread { path: String::new(), why: Why::Failed, said: None }], Path::new("app/file")));
+        fs::remove_dir_all(&at).unwrap();
     }
 }

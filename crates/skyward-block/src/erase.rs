@@ -60,17 +60,24 @@ const BLOCK: u64 = 4096;
 /// case, as Android has a data partition made whose shared storage works
 /// so.
 pub fn make(device: &Path, filesystem: &str, extras: &[String], casefold: bool) -> Result<()> {
-    let (program, mut args) = command(device, filesystem, extras, casefold, page_size())?;
+    let page = page_size();
+    let (program, mut args) = command(device, filesystem, extras, casefold, page)?;
     args.push(tools::path(device)?);
     if let Some(length) = length(extras, || crate::size_bytes(device))? {
-        // mke2fs counts it in its blocks, Android's make_f2fs in sectors it
-        // takes as just as large.
-        args.push((length / BLOCK).to_string());
+        // mke2fs counts blocks in 4 KiB; make_f2fs uses the active f2fs block size (`-b`).
+        let unit = block_unit(filesystem, page);
+        let blocks = length / unit;
+        ensure!(blocks > 0, "the table's length={length} is smaller than one {unit}-byte {filesystem} block");
+        args.push(blocks.to_string());
     }
     let tool = tools::find(program)?;
     let ran = tool.run(&args)?;
     ensure!(ran.status == 0, "{} ended with {}: {}", tool.describe(&args), ran.status, ran.said.trim());
     Ok(())
+}
+
+fn block_unit(filesystem: &str, page: u64) -> u64 {
+    if filesystem == "f2fs" { page } else { BLOCK }
 }
 
 /// The program that makes a filesystem and its options, as a phone's own
@@ -122,12 +129,18 @@ fn command(device: &Path, filesystem: &str, extras: &[String], casefold: bool, p
 fn length(extras: &[String], size: impl FnOnce() -> Result<u64>) -> Result<Option<u64>> {
     let Some(given) = extras.iter().find_map(|e| e.strip_prefix("length=")) else { return Ok(None) };
     let given: i64 = given.parse().with_context(|| format!("the table's length={given} is no number of bytes"))?;
-    if given >= 0 {
-        return Ok((given > 0).then_some(given as u64));
+    if given == 0 {
+        return Ok(None);
     }
-    let (size, kept) = (size()?, given.unsigned_abs());
-    ensure!(kept < size, "the table keeps back {kept} bytes of a partition of {size}");
-    Ok(Some(size - kept))
+    let dev_size = size()?;
+    if given > 0 {
+        let len = given as u64;
+        ensure!(len <= dev_size, "the table's length={len} exceeds the partition size of {dev_size}");
+        return Ok(Some(len));
+    }
+    let kept = given.unsigned_abs();
+    ensure!(kept < dev_size, "the table keeps back {kept} bytes of a partition of {dev_size}");
+    Ok(Some(dev_size - kept))
 }
 
 /// How ext4 is laid along the storage's own blocks, where the table gives
@@ -151,7 +164,8 @@ fn layout(extras: &[String]) -> Result<Option<String>> {
 
 /// The size of the kernel's memory pages.
 fn page_size() -> u64 {
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(raw).unwrap_or(BLOCK).max(BLOCK)
 }
 
 #[cfg(test)]
@@ -208,7 +222,10 @@ mod tests {
         assert_eq!(length(&extras(&["length=268435456"]), size).unwrap(), Some(1 << 28));
         assert_eq!(length(&extras(&["length=-16384"]), size).unwrap(), Some((1 << 30) - 16384));
         assert!(length(&extras(&["length=-1073741824"]), size).is_err(), "nothing would be left");
+        assert!(length(&extras(&["length=2147483648"]), size).is_err(), "larger than the partition");
         assert!(length(&extras(&["length=16M"]), size).is_err(), "bytes are written as a number alone");
+        assert_eq!(block_unit("f2fs", 16384), 16384);
+        assert_eq!(block_unit("ext4", 16384), 4096);
     }
 
     #[test]

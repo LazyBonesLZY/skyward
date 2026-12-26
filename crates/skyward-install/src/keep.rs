@@ -7,8 +7,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use skyward_vab::Slot;
 use std::fs::File;
-use std::io::{Cursor, Read};
-use std::os::unix::io::AsRawFd;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const PARTITION: &str = "recovery";
@@ -36,21 +35,25 @@ impl Kept {
     /// slot does not hold Skyward, as when it was started without being
     /// flashed.
     pub fn hold(dir: &Path, current: Slot) -> Result<Option<Kept>> {
-        let (a, image_a) = read(&image::device(dir, PARTITION, Slot::A))?;
-        let (b, image_b) = read(&image::device(dir, PARTITION, Slot::B))?;
-        let (held, image) = match current {
-            Slot::A => (a, image_a),
-            Slot::B => (b, image_b),
+        let current_path = image::device(dir, PARTITION, current);
+        let (held, image) = read(&current_path)?;
+        if !held.skyward {
+            return Ok(None);
+        }
+        let other = inspect(&image::device(dir, PARTITION, current.other()))?;
+        let before = match current {
+            Slot::A => [held, other],
+            Slot::B => [other, held],
         };
-        Ok(held.skyward.then(|| Kept { dir: dir.to_path_buf(), image, own: held.digest, before: [a, b] }))
+        Ok(Some(Kept { dir: dir.to_path_buf(), image, own: held.digest, before }))
     }
 
     /// The slots whose recovery partition gets this recovery back, by what
     /// the partitions hold once the install is done; `next` is the slot
     /// that starts next.
     pub fn wanted(&self, next: Slot) -> Result<Vec<Slot>> {
-        let (a, _) = read(&image::device(&self.dir, PARTITION, Slot::A))?;
-        let (b, _) = read(&image::device(&self.dir, PARTITION, Slot::B))?;
+        let a = inspect(&image::device(&self.dir, PARTITION, Slot::A))?;
+        let b = inspect(&image::device(&self.dir, PARTITION, Slot::B))?;
         Ok(restore(self.before, [a, b], self.own, next))
     }
 
@@ -59,28 +62,66 @@ impl Kept {
     pub fn write(&self, slots: &[Slot], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
         let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(&self.dir, PARTITION, slot)).collect();
         // A recovery partition is marked read-only where the system is
-        // written, as the phone's own recovery leaves it; the write this
-        // recovery has of itself is the one that has it written at all.
-        const BLKROSET: u64 = 0x125d;
-        for device in &devices {
+        // written, as the phone's own recovery leaves it; clear BLKROSET
+        // around the flash and restore it afterward.
+        #[cfg(target_os = "android")]
+        let mut unmarked = Vec::new();
+        #[cfg(target_os = "android")]
+        let readied = (|| -> Result<()> {
             use std::os::unix::fs::FileTypeExt;
-            let file = File::open(device).with_context(|| format!("open {}", device.display()))?;
-            if file.metadata().with_context(|| format!("stat {}", device.display()))?.file_type().is_block_device() {
-                let mut writable: libc::c_int = 0;
-                if unsafe { libc::ioctl(file.as_raw_fd(), BLKROSET as _, &mut writable) } != 0 {
-                    return Err(std::io::Error::last_os_error()).with_context(|| format!("let {} be written", device.display()));
+            for device in &devices {
+                let is_block = std::fs::metadata(device)
+                    .with_context(|| format!("stat {}", device.display()))?
+                    .file_type()
+                    .is_block_device();
+                if is_block && skyward_block::read_only(device)? {
+                    skyward_block::set_read_only(device, false)?;
+                    unmarked.push(device);
                 }
             }
+            Ok(())
+        })();
+        #[cfg(not(target_os = "android"))]
+        let readied: Result<()> = Ok(());
+
+        let res = readied.and_then(|()| image::flash(&mut Cursor::new(&self.image), self.image.len() as u64, &devices, progress));
+        #[cfg(target_os = "android")]
+        for device in unmarked {
+            let _ = skyward_block::set_read_only(device, true);
         }
-        image::flash(&mut Cursor::new(&self.image), self.image.len() as u64, &devices, progress)
+        res
     }
 }
 
+/// Inspect what the partition at `path` holds (streaming SHA-256 + Skyward check)
+/// without loading the entire partition into RAM.
+fn inspect(path: &Path) -> Result<Held> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    image::drop_cache(&file).with_context(|| format!("drop the cached pages of {}", path.display()))?;
+    let skyward = image::is_skyward(&mut file).with_context(|| format!("look into {}", path.display()))?;
+    file.seek(SeekFrom::Start(0)).with_context(|| format!("rewind {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = skyward_block::AlignedBuf::new(skyward_block::IO_BUF_LEN);
+    loop {
+        let n = file.read(&mut buf).with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Held { digest: hasher.finalize().into(), skyward })
+}
+
 /// What the partition at `path` holds, read past any pages cached of it,
-/// and all of it.
+/// loading its bytes only when it actually holds Skyward.
 fn read(path: &Path) -> Result<(Held, Vec<u8>)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     image::drop_cache(&file).with_context(|| format!("drop the cached pages of {}", path.display()))?;
+    let skyward = image::is_skyward(&mut file).with_context(|| format!("look into {}", path.display()))?;
+    if !skyward {
+        return Ok((Held { digest: [0; 32], skyward: false }, Vec::new()));
+    }
+    file.seek(SeekFrom::Start(0)).with_context(|| format!("rewind {}", path.display()))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).with_context(|| format!("read {}", path.display()))?;
     let skyward = image::is_skyward(&mut Cursor::new(&bytes)).with_context(|| format!("look into {}", path.display()))?;

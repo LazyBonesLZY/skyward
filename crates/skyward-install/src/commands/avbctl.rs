@@ -99,8 +99,6 @@ pub(super) fn run(args: &[OsString], io: &mut Io) -> i32 {
 
 fn avbctl(args: &[OsString], io: &mut Io, phone: &Phone) -> i32 {
     let (mut force, mut command) = (false, None);
-    // Of the commands given the last counts, and anything else is passed
-    // over.
     for arg in args {
         match arg.to_str() {
             Some("--force") => force = true,
@@ -110,7 +108,10 @@ fn avbctl(args: &[OsString], io: &mut Io, phone: &Phone) -> i32 {
             Some("get-verification") => command = Some(Command::Get(Check::Verification)),
             Some("disable-verification") => command = Some(Command::Set(Check::Verification, false)),
             Some("enable-verification") => command = Some(Command::Set(Check::Verification, true)),
-            _ => {}
+            _ => {
+                let _ = io.errors.write_all(USAGE.as_bytes());
+                return MISUSED;
+            }
         }
     }
     let Some(command) = command else {
@@ -160,6 +161,7 @@ fn say(io: &mut Io, text: &str) -> i32 {
 fn is_on(phone: &Phone, check: Check) -> io::Result<bool> {
     let (path, at) = top_level(phone)?;
     let mut file = File::open(&path).map_err(|e| about(&path, e))?;
+    let _ = skyward_block::drop_cache(&file);
     let header = header(&mut file, &path, at)?;
     Ok(flags(&header) & check.off() == 0)
 }
@@ -168,14 +170,36 @@ fn is_on(phone: &Phone, check: Check) -> io::Result<bool> {
 /// rest of it as it was.
 fn set(phone: &Phone, check: Check, on: bool) -> io::Result<()> {
     let (path, at) = top_level(phone)?;
-    let mut file = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| about(&path, e))?;
-    let mut header = header(&mut file, &path, at)?;
-    let flags = match on {
-        true => flags(&header) & !check.off(),
-        false => flags(&header) | check.off(),
+    #[cfg(target_os = "android")]
+    let restored_ro = {
+        use std::os::unix::fs::FileTypeExt;
+        let is_block = std::fs::metadata(&path)
+            .map_err(|e| about(&path, e))?
+            .file_type()
+            .is_block_device();
+        if is_block && skyward_block::read_only(&path).map_err(|e| io::Error::other(format!("{}: {e:#}", path.display())))? {
+            skyward_block::set_read_only(&path, false).map_err(|e| io::Error::other(format!("{}: {e:#}", path.display())))?;
+            true
+        } else {
+            false
+        }
     };
-    header[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&flags.to_be_bytes());
-    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&header)).and_then(|()| file.sync_all()).map_err(|e| about(&path, e))
+    let res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| about(&path, e))?;
+        let _ = skyward_block::drop_cache(&file);
+        let mut header = header(&mut file, &path, at)?;
+        let flags = match on {
+            true => flags(&header) & !check.off(),
+            false => flags(&header) | check.off(),
+        };
+        header[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&flags.to_be_bytes());
+        file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&header)).and_then(|()| file.sync_all()).map_err(|e| about(&path, e))
+    })();
+    #[cfg(target_os = "android")]
+    if restored_ro {
+        let _ = skyward_block::set_read_only(&path, true);
+    }
+    res
 }
 
 /// Where the slot's top-level vbmeta image starts: at the start of its
@@ -188,6 +212,7 @@ fn top_level(phone: &Phone) -> io::Result<(PathBuf, u64)> {
     }
     let boot = phone.by_name.join(format!("boot{}", phone.suffix));
     let mut file = File::open(&boot).map_err(|e| about(&boot, e))?;
+    let _ = skyward_block::drop_cache(&file);
     let mut footer = [0; FOOTER_LEN];
     file.seek(SeekFrom::End(-(FOOTER_LEN as i64))).and_then(|_| file.read_exact(&mut footer)).map_err(|e| about(&boot, e))?;
     if !footer.starts_with(FOOTER_MAGIC) {
@@ -343,7 +368,7 @@ mod tests {
     fn without_a_command_it_tells_how_it_is_used() {
         let dir = tempfile::tempdir().unwrap();
         let phone = Phone { by_name: dir.path(), suffix: "_a", locked: false };
-        for args in [&[][..], &["--force"], &["disable-dm-verity"]] {
+        for args in [&[][..], &["--force"], &["disable-dm-verity"], &["--slot", "_b", "disable-verity"]] {
             assert_eq!(ran(args, &phone), (64, String::new(), USAGE.into()), "{args:?}");
         }
     }

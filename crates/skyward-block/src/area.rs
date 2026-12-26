@@ -38,13 +38,15 @@ impl Area {
         let end = from.checked_add(len).context("an area's range runs past what a u64 counts")?;
         ensure!(end <= self.size, "bytes {from}..{end} run past the {} the area holds", self.size);
         let mut out = Vec::new();
-        let mut at = 0;
+        let mut at = 0u64;
         for &(offset, length) in &self.extents {
-            let (lo, hi) = (from.max(at), end.min(at + length));
+            let next_at = at.checked_add(length).context("an area's extents overflow u64")?;
+            let (lo, hi) = (from.max(at), end.min(next_at));
             if lo < hi {
-                out.push((offset + (lo - at), hi - lo));
+                let piece_off = offset.checked_add(lo - at).context("an area's extent offset overflows u64")?;
+                out.push((piece_off, hi - lo));
             }
-            at += length;
+            at = next_at;
         }
         ensure!(at >= self.size, "the area's {} bytes lie in only {at} bytes of the partition", self.size);
         Ok(out)
@@ -180,8 +182,14 @@ mod sys {
             let [line] = lines.as_slice() else { bail!("{dm_name} lays its device out in {} pieces", lines.len()) };
             ensure!(line.start == 0, "{dm_name} starts its device at sector {}", line.start);
             match line.kind.as_str() {
-                "default-key" | "crypt" | "bow" => {}
-                "linear" => ensure!(line.text.split(' ').nth(1) == Some("0"), "{dm_name} starts part way into its device"),
+                "default-key" | "crypt" => {
+                    ensure!(
+                        line.text.split_whitespace().nth(4) == Some("0"),
+                        "{dm_name} starts part way into its device"
+                    );
+                }
+                "bow" => {}
+                "linear" => ensure!(line.text.split_whitespace().nth(1) == Some("0"), "{dm_name} starts part way into its device"),
                 other => bail!("{dm_name} is a {other} device, which moves blocks about"),
             }
             let slaves = format!("/sys/block/{name}/slaves");
@@ -201,26 +209,31 @@ mod sys {
     /// Where the file `f` lies on the device its filesystem is on, pieces
     /// next to each other joined.
     fn extents(f: &File) -> Result<Vec<(u64, u64)>> {
-        let mut buf = vec![0u8; FIEMAP_LEN + MAX_EXTENTS * EXTENT_LEN];
+        let total_bytes = FIEMAP_LEN + MAX_EXTENTS * EXTENT_LEN;
+        let mut words = vec![0u64; total_bytes.div_ceil(8)];
+        let buf = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), total_bytes) };
         buf[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
         buf[16..20].copy_from_slice(&FIEMAP_FLAG_SYNC.to_ne_bytes());
         buf[24..28].copy_from_slice(&(MAX_EXTENTS as u32).to_ne_bytes());
-        ioctl(f, FS_IOC_FIEMAP, buf.as_mut_ptr() as *mut libc::c_void).context("ask where the file lies")?;
+        ioctl(f, FS_IOC_FIEMAP, words.as_mut_ptr().cast::<libc::c_void>()).context("ask where the file lies")?;
         let u64_at = |at: usize| u64::from_ne_bytes(buf[at..at + 8].try_into().expect("eight bytes"));
         let u32_at = |at: usize| u32::from_ne_bytes(buf[at..at + 4].try_into().expect("four bytes"));
         let count = u32_at(20) as usize;
         ensure!(count > 0, "the file lies nowhere yet");
+        ensure!(count <= MAX_EXTENTS, "the filesystem returned {count} extents, past {MAX_EXTENTS}");
         let mut out: Vec<(u64, u64)> = Vec::new();
-        let mut next_logical = 0;
+        let mut next_logical = 0u64;
         for k in 0..count {
             let at = FIEMAP_LEN + k * EXTENT_LEN;
             let (logical, physical, length, flags) = (u64_at(at), u64_at(at + 8), u64_at(at + 16), u32_at(at + 40));
             ensure!(flags & UNFIT == 0, "the file's bytes at {logical} have no fixed place (flags {flags:#x})");
             ensure!((k + 1 == count) == (flags & FIEMAP_EXTENT_LAST != 0), "the filesystem told of the file's pieces out of order");
             ensure!(logical == next_logical, "the file has a hole at {next_logical}");
-            next_logical = logical + length;
+            next_logical = logical.checked_add(length).context("extent logical length overflow")?;
             match out.last_mut() {
-                Some((offset, len)) if *offset + *len == physical => *len += length,
+                Some((offset, len)) if offset.checked_add(*len) == Some(physical) => {
+                    *len = len.checked_add(length).context("merged extent length overflow")?;
+                }
                 _ => out.push((physical, length)),
             }
         }
@@ -263,7 +276,9 @@ mod sys {
     pub fn create(path: &Path, size: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<Area> {
         let (kind, block) = filesystem(path.parent().context("an area's file is in a folder")?)?;
         ensure!(kind == F2FS_MAGIC || kind == EXT4_MAGIC, "{} is on a filesystem of kind {kind:#x}, neither f2fs nor ext4", path.display());
-        let size = size.div_ceil(block) * block;
+        ensure!(block > 0, "filesystem block size is 0");
+        let size = size.div_ceil(block).checked_mul(block).context("area size overflow")?;
+        let falloc_len = libc::off_t::try_from(size).context("area size exceeds off_t")?;
         ensure!(size > HEADER, "an area of {size} bytes holds nothing past its header");
         let mut f = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path).with_context(|| format!("make {}", path.display()))?;
         let made = (|| -> Result<Area> {
@@ -275,7 +290,7 @@ mod sys {
             // out of room once a try gets no further.
             let mut got = 0;
             loop {
-                if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, size as libc::off_t) } == 0 {
+                if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, falloc_len) } == 0 {
                     break;
                 }
                 let e = std::io::Error::last_os_error();
@@ -319,13 +334,16 @@ mod sys {
                 out.sync_all()?;
                 Ok(())
             })();
-            dm::remove(NEW)?;
+            let removed = dm::remove(NEW);
             header.with_context(|| format!("write the header of {}", path.display()))?;
+            removed?;
             progress(size, size);
             Ok(area)
         })();
         if made.is_err() {
-            let _ = set_flags(&f, flags(&f).unwrap_or(0) & !FS_IMMUTABLE_FL);
+            if let Ok(cur) = flags(&f) {
+                let _ = set_flags(&f, cur & !FS_IMMUTABLE_FL);
+            }
             let _ = fs::remove_file(path);
         }
         made
@@ -352,11 +370,18 @@ mod sys {
         /// area's header, which needs no filesystem.
         pub fn check_header(&self) -> Result<()> {
             use std::os::unix::fs::FileExt;
+            let pieces = self.pieces(0, HEADER)?;
             let device = Path::new(crate::BY_NAME).join(&self.partition);
             let f = File::open(&device).with_context(|| format!("open {}", device.display()))?;
             crate::drop_cache(&f)?;
             let mut header = vec![0u8; HEADER as usize];
-            f.read_exact_at(&mut header, self.extents[0].0).with_context(|| format!("read {}", device.display()))?;
+            let mut pos = 0usize;
+            for (offset, length) in pieces {
+                let len = length as usize;
+                f.read_exact_at(&mut header[pos..pos + len], offset)
+                    .with_context(|| format!("read {}", device.display()))?;
+                pos += len;
+            }
             self.check(&header)
         }
 

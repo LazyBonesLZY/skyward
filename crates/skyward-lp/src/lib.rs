@@ -21,6 +21,8 @@ pub const HEADER_FLAG_OVERLAYS_ACTIVE: u32 = 1 << 1;
 
 const GEOMETRY_MAGIC: u32 = 0x616c_4467;
 const GEOMETRY_SIZE: u64 = 4096;
+/// Upper bound on a single LP metadata copy (AOSP defaults to 64 KiB).
+const MAX_METADATA_SIZE: u32 = 16 << 20;
 const HEADER_MAGIC: u32 = 0x414c_5030;
 const MAJOR_VERSION: u16 = 10;
 const MINOR_VERSION_MAX: u16 = 2;
@@ -145,6 +147,8 @@ pub struct Metadata {
     pub block_devices: Vec<BlockDevice>,
     /// Problems with the primary copies when a backup copy had to be read.
     pub damaged: Vec<String>,
+    /// Set when slot-suffixed retrofit flags were expanded during reading.
+    pub(crate) retrofit_slot_suffixed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,11 +193,24 @@ impl Extent {
 
 impl Partition {
     pub fn sectors(&self) -> u64 {
-        self.extents.iter().map(Extent::sectors).sum()
+        self.extents.iter().map(Extent::sectors).fold(0u64, u64::saturating_add)
     }
 
     pub fn bytes(&self) -> u64 {
-        self.sectors() * SECTOR_SIZE
+        self.sectors().saturating_mul(SECTOR_SIZE)
+    }
+
+    fn checked_sectors(&self) -> Result<u64> {
+        self.extents
+            .iter()
+            .try_fold(0u64, |acc, e| acc.checked_add(e.sectors()))
+            .with_context(|| format!("{} sector count overflows u64", self.name))
+    }
+
+    fn checked_bytes(&self) -> Result<u64> {
+        self.checked_sectors()?
+            .checked_mul(SECTOR_SIZE)
+            .with_context(|| format!("{} byte size overflows u64", self.name))
     }
 }
 
@@ -213,18 +230,27 @@ impl Metadata {
         ensure!(block != 0 && block.is_multiple_of(SECTOR_SIZE), "logical blocks of {block} bytes are not whole sectors");
         let wanted = bytes.div_ceil(block).checked_mul(block).with_context(|| format!("{bytes} bytes are more than a partition holds"))?;
         let index = self.partitions.iter().position(|p| p.name == name).with_context(|| format!("super holds no {name}"))?;
-        let held = self.partitions[index].bytes();
+        let held = self.partitions[index].checked_bytes()?;
         if wanted < held {
             shrink(&mut self.partitions[index].extents, (held - wanted) / SECTOR_SIZE);
         } else if wanted > held {
             let group = &self.groups[self.partitions[index].group];
             if group.maximum_size != 0 {
-                let others: u64 = self.partitions.iter().filter(|p| p.group == self.partitions[index].group).map(Partition::bytes).sum::<u64>() - held;
+                let mut total_group = 0u64;
+                for p in self.partitions.iter().filter(|p| p.group == self.partitions[index].group) {
+                    total_group = total_group
+                        .checked_add(p.checked_bytes()?)
+                        .with_context(|| format!("group {} size overflow", group.name))?;
+                }
+                let others = total_group.checked_sub(held).context("group size underflow")?;
+                let next_group = others
+                    .checked_add(wanted)
+                    .with_context(|| format!("{name} at {wanted} bytes overflows group {} size", group.name))?;
                 ensure!(
-                    others + wanted <= group.maximum_size,
+                    next_group <= group.maximum_size,
                     "{name} at {wanted} bytes would bring its group {} to {}, and it holds {} at most",
                     group.name,
-                    others + wanted,
+                    next_group,
                     group.maximum_size
                 );
             }
@@ -233,9 +259,9 @@ impl Metadata {
             for new in taken {
                 match (extents.last_mut(), new) {
                     (Some(Extent::Linear { sectors, device, sector }), Extent::Linear { sectors: more, device: on, sector: at })
-                        if *device == on && *sector + *sectors == at =>
+                        if *device == on && sector.checked_add(*sectors) == Some(at) =>
                     {
-                        *sectors += more
+                        *sectors = sectors.checked_add(more).context("extent length overflow")?;
                     }
                     _ => extents.push(new),
                 }
@@ -253,17 +279,18 @@ impl Metadata {
         ensure!(block != 0 && block.is_multiple_of(SECTOR_SIZE), "logical blocks of {block} bytes are not whole sectors");
         let per_block = block / SECTOR_SIZE;
         let index = self.partitions.iter().position(|p| p.name == name).with_context(|| format!("super holds no {name}"))?;
-        let held = self.partitions[index].bytes();
-        let used = self.used();
-        let mut more = 0;
+        let held = self.partitions[index].checked_bytes()?;
+        let used = self.used()?;
+        let mut more = 0u64;
         if let Some(&Extent::Linear { sectors, device, sector }) = self.partitions[index].extents.last() {
-            let end = sector + sectors;
+            let end = sector.checked_add(sectors).context("extent end overflow")?;
             let aligned = align(&self.block_devices[device], end)?;
-            let gap = aligned - end;
-            let free = !used[device].iter().any(|&(start, stop)| start < end + gap && end < stop);
+            let gap = aligned.saturating_sub(end);
+            let gap_end = end.checked_add(gap).context("alignment gap overflow")?;
+            let free = !used[device].iter().any(|&(start, stop)| start < gap_end && end < stop);
             if gap != 0 && free && aligned <= self.block_devices[device].size / SECTOR_SIZE {
                 ensure!(gap.is_multiple_of(per_block), "the {gap} sectors behind sector {end} are not whole logical blocks");
-                more += gap;
+                more = more.checked_add(gap).context("free sectors overflow")?;
             }
         }
         for (_, start, stop) in self.free(&used)? {
@@ -271,14 +298,21 @@ impl Metadata {
                 start.is_multiple_of(per_block) && (stop - start).is_multiple_of(per_block),
                 "the free sectors {start} to {stop} are not whole logical blocks"
             );
-            more += stop - start;
+            more = more.checked_add(stop - start).context("free sectors overflow")?;
         }
-        let grown = held + more * SECTOR_SIZE;
+        let more_bytes = more.checked_mul(SECTOR_SIZE).context("free byte count overflow")?;
+        let grown = held.checked_add(more_bytes).context("grown size overflow")?;
         let group = &self.groups[self.partitions[index].group];
         if group.maximum_size == 0 {
             return Ok(grown);
         }
-        let others: u64 = self.partitions.iter().filter(|p| p.group == self.partitions[index].group).map(Partition::bytes).sum::<u64>() - held;
+        let mut total_group = 0u64;
+        for p in self.partitions.iter().filter(|p| p.group == self.partitions[index].group) {
+            total_group = total_group
+                .checked_add(p.checked_bytes()?)
+                .with_context(|| format!("group {} size overflow", group.name))?;
+        }
+        let others = total_group.checked_sub(held).context("group size underflow")?;
         let allowed = group.maximum_size.saturating_sub(others) / block * block;
         Ok(grown.min(allowed).max(held))
     }
@@ -287,14 +321,15 @@ impl Metadata {
     /// each of whole logical blocks of `per_block` sectors.
     fn take(&self, mut needed: u64, index: usize, per_block: u64) -> Result<Vec<Extent>> {
         let mut taken = Vec::new();
-        let used = self.used();
+        let used = self.used()?;
         // The sectors between the end of its last extent and where the next
         // aligned region begins are in no free region.
         if let Some(&Extent::Linear { sectors, device, sector }) = self.partitions[index].extents.last() {
-            let end = sector + sectors;
+            let end = sector.checked_add(sectors).context("extent end overflow")?;
             let aligned = align(&self.block_devices[device], end)?;
-            let gap = (aligned - end).min(needed);
-            let free = !used[device].iter().any(|&(start, stop)| start < end + gap && end < stop);
+            let gap = aligned.saturating_sub(end).min(needed);
+            let gap_end = end.checked_add(gap).context("alignment gap overflow")?;
+            let free = !used[device].iter().any(|&(start, stop)| start < gap_end && end < stop);
             if gap != 0 && free && aligned <= self.block_devices[device].size / SECTOR_SIZE {
                 ensure!(gap.is_multiple_of(per_block), "the {gap} sectors behind sector {end} are not whole logical blocks");
                 taken.push(Extent::Linear { sectors: gap, device, sector: end });
@@ -313,23 +348,25 @@ impl Metadata {
             taken.push(Extent::Linear { sectors, device, sector: start });
             needed -= sectors;
         }
-        ensure!(needed == 0, "super has {} bytes too few free", needed * SECTOR_SIZE);
+        ensure!(needed == 0, "super has {} bytes too few free", needed.saturating_mul(SECTOR_SIZE));
         Ok(taken)
     }
 
     /// The sectors every partition's extents take on each block device, as
     /// (first, one past the last), in their order on the device.
-    fn used(&self) -> Vec<Vec<(u64, u64)>> {
+    fn used(&self) -> Result<Vec<Vec<(u64, u64)>>> {
         let mut used = vec![Vec::new(); self.block_devices.len()];
         for extent in self.partitions.iter().flat_map(|p| &p.extents) {
             if let Extent::Linear { sectors, device, sector } = *extent {
-                used[device].push((sector, sector + sectors));
+                ensure!(device < used.len(), "extent references missing block device {device}");
+                let end = sector.checked_add(sectors).context("extent end overflow")?;
+                used[device].push((sector, end));
             }
         }
         for on in &mut used {
             on.sort_unstable();
         }
-        used
+        Ok(used)
     }
 
     /// The free regions of each block device, as (device, first sector, one
@@ -378,8 +415,14 @@ fn align(device: &BlockDevice, sector: u64) -> Result<u64> {
         return Ok(sector);
     }
     let (alignment, offset) = (u64::from(device.alignment), u64::from(device.alignment_offset));
-    let byte = sector * SECTOR_SIZE;
-    let aligned = byte.div_ceil(alignment) * alignment + offset;
+    let byte = sector
+        .checked_mul(SECTOR_SIZE)
+        .with_context(|| format!("{} sector {sector} overflows bytes", device.partition_name))?;
+    let aligned = byte
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .and_then(|v| v.checked_add(offset))
+        .with_context(|| format!("{} alignment at sector {sector} overflows u64", device.partition_name))?;
     let aligned = if aligned >= alignment && aligned - alignment >= byte { aligned - alignment } else { aligned };
     ensure!(aligned.is_multiple_of(SECTOR_SIZE), "{} aligns to {alignment} bytes and {offset} more, which is no whole sector", device.partition_name);
     Ok(aligned / SECTOR_SIZE)
@@ -413,11 +456,11 @@ pub fn read(super_dev: &Path, slot: u32) -> Result<Metadata> {
     );
 
     let size = geometry.metadata_max_size as usize;
-    let mut metadata = match parse_metadata(&geometry, &at(geometry.primary_offset(slot), size)?, Some(slot)) {
+    let mut metadata = match parse_metadata(&geometry, &at(geometry.primary_offset(slot)?, size)?, Some(slot)) {
         Ok(m) => m,
         Err(e) => {
             damaged.push(format!("primary metadata for slot {slot}: {e:#}"));
-            parse_metadata(&geometry, &at(geometry.backup_offset(slot), size)?, Some(slot))
+            parse_metadata(&geometry, &at(geometry.backup_offset(slot)?, size)?, Some(slot))
                 .with_context(|| format!("both metadata copies for slot {slot} are damaged; primary: {e:#}"))?
         }
     };
@@ -441,7 +484,7 @@ pub fn read_image(path: &Path) -> Result<Metadata> {
 pub fn read_with(mut at: impl FnMut(u64, usize) -> Result<Vec<u8>>, slot: u32) -> Result<Metadata> {
     let geometry = Geometry::parse(&at(RESERVED_BYTES, GEOMETRY_SIZE as usize)?).context("read the geometry")?;
     ensure!(slot < geometry.metadata_slot_count, "metadata slot {slot} does not exist; the image keeps {}", geometry.metadata_slot_count);
-    let copy = at(geometry.primary_offset(slot), geometry.metadata_max_size as usize)?;
+    let copy = at(geometry.primary_offset(slot)?, geometry.metadata_max_size as usize)?;
     parse_metadata(&geometry, &copy, Some(slot)).with_context(|| format!("read the metadata for slot {slot}"))
 }
 
@@ -457,6 +500,10 @@ pub fn is_geometry(block: &[u8]) -> bool {
 /// them reads at every moment of the writing; then the primary copy is
 /// written, and the backup after it.
 pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
+    ensure!(
+        !md.retrofit_slot_suffixed,
+        "refusing to write retrofit slot-suffixed metadata without preserving slot-suffix flags"
+    );
     let blob = serialize(md)?;
     let mut file = OpenOptions::new().read(true).write(true).open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
     let size = file.seek(SeekFrom::End(0)).with_context(|| format!("find the size of {}", super_dev.display()))?;
@@ -478,7 +525,7 @@ pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
     check(md, size).with_context(|| format!("the metadata does not fit {}", super_dev.display()))?;
     for &slot in slots {
         ensure!(slot < geometry.metadata_slot_count, "metadata slot {slot} does not exist; super keeps {}", geometry.metadata_slot_count);
-        let (primary, backup) = (geometry.primary_offset(slot), geometry.backup_offset(slot));
+        let (primary, backup) = (geometry.primary_offset(slot)?, geometry.backup_offset(slot)?);
         let (first, second) = (copy(&geometry, &read(&file, primary, max)?), copy(&geometry, &read(&file, backup, max)?));
         match (&first, &second) {
             (Some(first), second) if second.as_ref() != Some(first) => put(&file, backup, first)?,
@@ -495,7 +542,8 @@ pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
 fn copy(geometry: &Geometry, buf: &[u8]) -> Option<Vec<u8>> {
     parse_metadata(geometry, buf, None).ok()?;
     let (header, _) = RawHeader::read_from_prefix(buf).ok()?;
-    Some(buf[..header.header_size.get() as usize + header.tables_size.get() as usize].to_vec())
+    let end = (header.header_size.get() as usize).checked_add(header.tables_size.get() as usize)?;
+    buf.get(..end).map(<[u8]>::to_vec)
 }
 
 /// Check that `md` describes a super of `size` bytes: its copies fit before
@@ -504,17 +552,23 @@ fn copy(geometry: &Geometry, buf: &[u8]) -> Option<Vec<u8>> {
 fn check(md: &Metadata, size: u64) -> Result<()> {
     let first = md.block_devices.first().context("no block devices")?;
     ensure!(first.size == size, "{} holds {size} bytes, and its metadata says {}", first.partition_name, first.size);
-    ensure!(md.geometry.metadata_region() <= first.first_logical_sector * SECTOR_SIZE, "metadata overlaps the partitions");
+    let first_bytes = first
+        .first_logical_sector
+        .checked_mul(SECTOR_SIZE)
+        .context("first_logical_sector overflow")?;
+    ensure!(md.geometry.metadata_region()? <= first_bytes, "metadata overlaps the partitions");
     for p in &md.partitions {
         ensure!(p.group < md.groups.len(), "{} is in group {}", p.name, p.group);
         for extent in &p.extents {
             if let Extent::Linear { sectors, device, sector } = *extent {
                 let on = md.block_devices.get(device).with_context(|| format!("{} has an extent on block device {device}", p.name))?;
+                let end = sector
+                    .checked_add(sectors)
+                    .with_context(|| format!("{} extent at sector {sector} overflows u64", p.name))?;
                 ensure!(
-                    sector >= on.first_logical_sector && sector + sectors <= on.size / SECTOR_SIZE,
-                    "{} has sectors {sector} to {} on {}, which holds {} to {}",
+                    sector >= on.first_logical_sector && end <= on.size / SECTOR_SIZE,
+                    "{} has sectors {sector} to {end} on {}, which holds {} to {}",
                     p.name,
-                    sector + sectors,
                     on.partition_name,
                     on.first_logical_sector,
                     on.size / SECTOR_SIZE
@@ -544,12 +598,14 @@ fn serialize(md: &Metadata) -> Result<Vec<u8>> {
     let (mut partitions, mut extents, mut groups, mut block_devices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut extent_count = 0u32;
     for p in &md.partitions {
+        let num_extents = u32::try_from(p.extents.len()).with_context(|| format!("{} has too many extents", p.name))?;
+        let group_index = u32::try_from(p.group).with_context(|| format!("{} group index overflow", p.name))?;
         let raw = RawPartition {
             name: field(&p.name)?,
             attributes: U32::new(p.attributes),
             first_extent_index: U32::new(extent_count),
-            num_extents: U32::new(p.extents.len() as u32),
-            group_index: U32::new(p.group as u32),
+            num_extents: U32::new(num_extents),
+            group_index: U32::new(group_index),
         };
         partitions.extend_from_slice(raw.as_bytes());
         for extent in &p.extents {
@@ -558,14 +614,14 @@ fn serialize(md: &Metadata) -> Result<Vec<u8>> {
                     num_sectors: U64::new(sectors),
                     target_type: U32::new(TARGET_LINEAR),
                     target_data: U64::new(sector),
-                    target_source: U32::new(device as u32),
+                    target_source: U32::new(u32::try_from(device).context("extent device index overflow")?),
                 },
                 Extent::Zero { sectors } => {
                     RawExtent { num_sectors: U64::new(sectors), target_type: U32::new(TARGET_ZERO), target_data: U64::new(0), target_source: U32::new(0) }
                 }
             };
             extents.extend_from_slice(raw.as_bytes());
-            extent_count += 1;
+            extent_count = extent_count.checked_add(1).context("too many extents in metadata")?;
         }
     }
     for g in &md.groups {
@@ -582,26 +638,32 @@ fn serialize(md: &Metadata) -> Result<Vec<u8>> {
         };
         block_devices.extend_from_slice(raw.as_bytes());
     }
-    let table = |offset: usize, entries: usize, entry: usize| RawTable {
-        offset: U32::new(offset as u32),
-        num_entries: U32::new(entries as u32),
-        entry_size: U32::new(entry as u32),
+    let table = |offset: usize, entries: usize, entry: usize| -> Result<RawTable> {
+        Ok(RawTable {
+            offset: U32::new(u32::try_from(offset).context("table offset overflow")?),
+            num_entries: U32::new(u32::try_from(entries).context("table entry count overflow")?),
+            entry_size: U32::new(u32::try_from(entry).context("table entry size overflow")?),
+        })
     };
     let tables = [partitions, extents, groups, block_devices].concat();
     let mut header = RawHeader::new_zeroed();
     header.magic = U32::new(HEADER_MAGIC);
     header.major_version = U16::new(md.major_version);
     header.minor_version = U16::new(md.minor_version);
-    header.header_size = U32::new(header_size as u32);
-    header.tables_size = U32::new(tables.len() as u32);
+    header.header_size = U32::new(u32::try_from(header_size).context("header size overflow")?);
+    header.tables_size = U32::new(u32::try_from(tables.len()).context("tables size overflow")?);
     header.tables_checksum = sha256(&tables);
-    let extents_at = md.partitions.len() * size_of::<RawPartition>();
-    let groups_at = extents_at + extent_count as usize * size_of::<RawExtent>();
-    let block_devices_at = groups_at + md.groups.len() * size_of::<RawGroup>();
-    header.partitions = table(0, md.partitions.len(), size_of::<RawPartition>());
-    header.extents = table(extents_at, extent_count as usize, size_of::<RawExtent>());
-    header.groups = table(groups_at, md.groups.len(), size_of::<RawGroup>());
-    header.block_devices = table(block_devices_at, md.block_devices.len(), size_of::<RawBlockDevice>());
+    let extents_at = md.partitions.len().checked_mul(size_of::<RawPartition>()).context("partitions table size overflow")?;
+    let groups_at = extents_at
+        .checked_add((extent_count as usize).checked_mul(size_of::<RawExtent>()).context("extents table size overflow")?)
+        .context("groups table offset overflow")?;
+    let block_devices_at = groups_at
+        .checked_add(md.groups.len().checked_mul(size_of::<RawGroup>()).context("groups table size overflow")?)
+        .context("block devices table offset overflow")?;
+    header.partitions = table(0, md.partitions.len(), size_of::<RawPartition>())?;
+    header.extents = table(extents_at, extent_count as usize, size_of::<RawExtent>())?;
+    header.groups = table(groups_at, md.groups.len(), size_of::<RawGroup>())?;
+    header.block_devices = table(block_devices_at, md.block_devices.len(), size_of::<RawBlockDevice>())?;
     header.flags = U32::new(md.header_flags);
     header.header_checksum = sha256(&header.as_bytes()[..header_size]);
     Ok([&header.as_bytes()[..header_size], &tables].concat())
@@ -623,25 +685,46 @@ impl Geometry {
         };
         ensure!(g.metadata_slot_count != 0, "no metadata slots");
         ensure!(
+            g.metadata_max_size > 0 && g.metadata_max_size <= MAX_METADATA_SIZE,
+            "metadata size {} is outside 1..={MAX_METADATA_SIZE}",
+            g.metadata_max_size
+        );
+        ensure!(
             u64::from(g.metadata_max_size) % SECTOR_SIZE == 0,
             "metadata size {} is not a whole number of sectors",
             g.metadata_max_size
         );
+        // Verify total metadata region fits in u64.
+        g.metadata_region()?;
         Ok(g)
     }
 
-    fn primary_offset(&self, slot: u32) -> u64 {
-        RESERVED_BYTES + GEOMETRY_SIZE * 2 + u64::from(self.metadata_max_size) * u64::from(slot)
+    fn primary_offset(&self, slot: u32) -> Result<u64> {
+        let base = RESERVED_BYTES + GEOMETRY_SIZE * 2;
+        u64::from(self.metadata_max_size)
+            .checked_mul(u64::from(slot))
+            .and_then(|off| base.checked_add(off))
+            .context("primary metadata offset overflow")
     }
 
-    fn backup_offset(&self, slot: u32) -> u64 {
-        self.primary_offset(slot) + u64::from(self.metadata_max_size) * u64::from(self.metadata_slot_count)
+    fn backup_offset(&self, slot: u32) -> Result<u64> {
+        let primary = self.primary_offset(slot)?;
+        u64::from(self.metadata_max_size)
+            .checked_mul(u64::from(self.metadata_slot_count))
+            .and_then(|span| primary.checked_add(span))
+            .context("backup metadata offset overflow")
     }
 
     /// Bytes from the start of super to the end of the last metadata copy.
-    fn metadata_region(&self) -> u64 {
-        RESERVED_BYTES
-            + (GEOMETRY_SIZE + u64::from(self.metadata_max_size) * u64::from(self.metadata_slot_count)) * 2
+    fn metadata_region(&self) -> Result<u64> {
+        let copies = u64::from(self.metadata_max_size)
+            .checked_mul(u64::from(self.metadata_slot_count))
+            .context("metadata region overflow")?;
+        GEOMETRY_SIZE
+            .checked_add(copies)
+            .and_then(|half| half.checked_mul(2))
+            .and_then(|total| RESERVED_BYTES.checked_add(total))
+            .context("metadata region overflow")
     }
 }
 
@@ -725,18 +808,26 @@ fn parse_metadata(geometry: &Geometry, buf: &[u8], slot: Option<u32>) -> Result<
         header.block_devices.entry_size.get()
     );
     ensure!(tables_size <= geometry.metadata_max_size, "tables take {tables_size} bytes");
+    let tables_end = header_size
+        .checked_add(tables_size as usize)
+        .context("tables size overflow")?;
     let tables = buf
-        .get(header_size..header_size + tables_size as usize)
+        .get(header_size..tables_end)
         .context("tables run past the metadata copy")?;
     ensure!(sha256(tables) == header.tables_checksum, "bad tables checksum");
 
+    let mut retrofit_slot_suffixed = false;
     let block_devices = header
         .block_devices
         .entries::<RawBlockDevice>(tables)
         .iter()
         .map(|d| {
+            let flagged = d.flags.get() & BLOCK_DEVICE_SLOT_SUFFIXED != 0;
+            if flagged {
+                retrofit_slot_suffixed = true;
+            }
             Ok(BlockDevice {
-                partition_name: suffixed(name(&d.partition_name)?, d.flags.get() & BLOCK_DEVICE_SLOT_SUFFIXED != 0, slot)?,
+                partition_name: suffixed(name(&d.partition_name)?, flagged, slot)?,
                 first_logical_sector: d.first_logical_sector.get(),
                 alignment: d.alignment.get(),
                 alignment_offset: d.alignment_offset.get(),
@@ -745,8 +836,12 @@ fn parse_metadata(geometry: &Geometry, buf: &[u8], slot: Option<u32>) -> Result<
         })
         .collect::<Result<Vec<_>>>()?;
     let super_device = block_devices.first().context("no block devices")?;
+    let first_logical_bytes = super_device
+        .first_logical_sector
+        .checked_mul(SECTOR_SIZE)
+        .context("first_logical_sector overflow")?;
     ensure!(
-        geometry.metadata_region() <= super_device.first_logical_sector * SECTOR_SIZE,
+        geometry.metadata_region()? <= first_logical_bytes,
         "metadata overlaps the partitions"
     );
 
@@ -760,8 +855,21 @@ fn parse_metadata(geometry: &Geometry, buf: &[u8], slot: Option<u32>) -> Result<
             Ok(match e.target_type.get() {
                 TARGET_LINEAR => {
                     let device = e.target_source.get() as usize;
-                    ensure!(device < block_devices.len(), "extent {i} is on block device {device}");
-                    Extent::Linear { sectors, device, sector: e.target_data.get() }
+                    let on = block_devices
+                        .get(device)
+                        .with_context(|| format!("extent {i} is on block device {device}"))?;
+                    let sector = e.target_data.get();
+                    let end = sector
+                        .checked_add(sectors)
+                        .with_context(|| format!("extent {i} sector range overflows u64"))?;
+                    ensure!(
+                        (sectors == 0 || sector >= on.first_logical_sector) && end <= on.size / SECTOR_SIZE,
+                        "extent {i} sectors {sector}..{end} lie outside {} ({}..{})",
+                        on.partition_name,
+                        on.first_logical_sector,
+                        on.size / SECTOR_SIZE
+                    );
+                    Extent::Linear { sectors, device, sector }
                 }
                 TARGET_ZERO => Extent::Zero { sectors },
                 t => bail!("extent {i} has target type {t}"),
@@ -774,8 +882,12 @@ fn parse_metadata(geometry: &Geometry, buf: &[u8], slot: Option<u32>) -> Result<
         .entries::<RawGroup>(tables)
         .iter()
         .map(|g| {
+            let flagged = g.flags.get() & GROUP_SLOT_SUFFIXED != 0;
+            if flagged {
+                retrofit_slot_suffixed = true;
+            }
             Ok(Group {
-                name: suffixed(name(&g.name)?, g.flags.get() & GROUP_SLOT_SUFFIXED != 0, slot)?,
+                name: suffixed(name(&g.name)?, flagged, slot)?,
                 maximum_size: g.maximum_size.get(),
             })
         })
@@ -795,15 +907,24 @@ fn parse_metadata(geometry: &Geometry, buf: &[u8], slot: Option<u32>) -> Result<
             let attributes = p.attributes.get();
             ensure!(attributes & !valid == 0, "{name} has attributes {attributes:#x}");
             let (first, count) = (p.first_extent_index.get() as usize, p.num_extents.get() as usize);
-            ensure!(first + count <= extents.len(), "{name} owns extents {first}..{}", first + count);
+            let end = first
+                .checked_add(count)
+                .filter(|&e| e <= extents.len())
+                .with_context(|| format!("{name} owns extents {first}+{count} past {}", extents.len()))?;
             let group = p.group_index.get() as usize;
             ensure!(group < groups.len(), "{name} is in group {group}");
-            Ok(Partition {
-                name: suffixed(name, attributes & ATTR_SLOT_SUFFIXED != 0, slot)?,
+            let flagged = attributes & ATTR_SLOT_SUFFIXED != 0;
+            if flagged {
+                retrofit_slot_suffixed = true;
+            }
+            let part = Partition {
+                name: suffixed(name, flagged, slot)?,
                 attributes: attributes & !ATTR_SLOT_SUFFIXED,
                 group,
-                extents: extents[first..first + count].to_vec(),
-            })
+                extents: extents[first..end].to_vec(),
+            };
+            part.checked_bytes()?;
+            Ok(part)
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -816,5 +937,6 @@ fn parse_metadata(geometry: &Geometry, buf: &[u8], slot: Option<u32>) -> Result<
         groups,
         block_devices,
         damaged: Vec::new(),
+        retrofit_slot_suffixed,
     })
 }

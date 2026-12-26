@@ -192,22 +192,24 @@ pub fn backupable_partitions_from(
             (true, Some(suf)) if !raw_base.ends_with(suf) => format!("{base_name}{suf}"),
             _ => raw_base,
         };
-        let candidate_direct = if slotselect {
-            slot_suffix
-                .map(|suf| format!("{}{suf}", entry.device))
-                .unwrap_or_else(|| entry.device.clone())
-        } else {
-            entry.device.clone()
+        let candidate_direct = match (slotselect, slot_suffix) {
+            (true, Some(suf)) if !entry.device.ends_with(suf) => format!("{}{suf}", entry.device),
+            _ => entry.device.clone(),
         };
         let by_name_path = by_name.join(&actual_name);
-        let resolved = if Path::new(&candidate_direct).exists() {
+        let direct_exists = Path::new(&candidate_direct).exists();
+        let by_name_exists = by_name_path.exists();
+        if !logical && by_name.is_dir() && !direct_exists && !by_name_exists {
+            continue;
+        }
+        let resolved = if direct_exists {
             candidate_direct
-        } else if by_name_path.exists() {
+        } else if by_name_exists {
             by_name_path.to_string_lossy().into_owned()
         } else {
             candidate_direct
         };
-        let size = if !logical && Path::new(&resolved).exists() {
+        let size = if !logical && (direct_exists || by_name_exists) {
             crate::size_bytes(Path::new(&resolved)).unwrap_or(0)
         } else {
             0
@@ -353,5 +355,19 @@ vendor /vendor erofs ro wait,slotselect,avb,logical,first_stage_mount
         assert!(parts[0].logical && parts[0].filesystem == "erofs");
         assert!(parts[4].device.ends_with("modem_a"));
         assert!(parts[5].is_userdata);
+
+        // When by_name exists on device, phantom non-logical partitions are excluded and already-suffixed paths aren't double-suffixed.
+        let dir = std::env::temp_dir().join(format!("skyward-fstab-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("modem_a"), b"").unwrap();
+        let sample2 = "/dev/block/bootdevice/by-name/modem_a /vendor/firmware_mnt vfat ro wait,slotselect
+/dev/block/bootdevice/by-name/phantom_cache /cache ext4 noatime wait
+";
+        let resolved = backupable_partitions_from(&entries(sample2), &dir, Some("_a"));
+        let names2: Vec<&str> = resolved.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names2, ["modem"]);
+        assert!(resolved[0].device.ends_with("modem_a") && !resolved[0].device.ends_with("modem_a_a"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

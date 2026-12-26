@@ -44,6 +44,7 @@ const DATA: &str = "/data";
 /// Where a zip's install script is put to run, as Android's recovery puts
 /// it, and the version of the interface the script is told it runs under.
 const BINARY: &str = "/tmp/update-binary";
+const MAX_SCRIPT_BYTES: u64 = 64 << 20;
 const API_VERSION: &str = "3";
 const RETRY: &str = "retry";
 
@@ -110,7 +111,7 @@ impl Installer {
         work: impl FnOnce(&mut Context) -> Outcome + Send + 'static,
     ) -> Result<Installer> {
         let (commands, command_rx) = mpsc::channel();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new()?);
         let theirs = shared.clone();
         let worker = Worker::start("installer", move |events| {
             let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin };
@@ -156,9 +157,7 @@ impl Installer {
     /// update to be agreed to.
     pub fn cancel(&self) -> Result<()> {
         let _ = self.commands.send(Command::Cancel);
-        if self.shared.cancel() {
-            skyward_sys::set_prop("sys.usb.config", "none")?;
-        }
+        let _ = self.shared.cancel();
         Ok(())
     }
 }
@@ -770,13 +769,13 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
     let mut stage = Stage::Writing { done: 0, total };
     ctx.send(Event::Progress(stage.clone()));
     let mut told = Instant::now();
-    let (mut partitions, mut verifying, mut finishing, mut error) = (0, None, false, None);
+    let (mut partitions, mut applying, mut verifying, mut finishing, mut error) = (0, None, None, false, None);
     loop {
         match rx.recv_timeout(PROGRESS_EVERY) {
             Ok(Line::Status(Status::Step(step))) => finishing = step == 2,
             Ok(Line::Status(Status::Error(code))) => error = Some(code),
             Ok(Line::Log(Log::Partition(_))) => partitions += 1,
-            Ok(Line::Log(Log::Applying(_))) => {}
+            Ok(Line::Log(Log::Applying(pct))) => applying = Some(pct),
             Ok(Line::Log(Log::Overwriting)) => ctx.send(Event::Overwriting),
             Ok(Line::Log(Log::Hashing { index, partition })) => verifying = Some((index, partition)),
             Err(RecvTimeoutError::Timeout) => {}
@@ -787,7 +786,8 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
         } else if let Some((index, partition)) = &verifying {
             Stage::Verifying { index: *index, count: partitions.max(index + 1), partition: partition.clone() }
         } else {
-            Stage::Writing { done: mount.followed(), total }
+            let done = applying.map_or_else(|| mount.followed(), |pct| total.saturating_mul(u64::from(pct)) / 100);
+            Stage::Writing { done, total }
         };
         let moved_on = std::mem::discriminant(&now) != std::mem::discriminant(&stage);
         if now != stage && (moved_on || told.elapsed() >= PROGRESS_EVERY) {
@@ -858,7 +858,10 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     });
     let logical: Vec<String> = rooms.iter().map(|(name, _)| name.clone()).collect();
     let all = image::targets(image.kind, file_name.map(image::named), dir, &logical)?;
-    let state = skyward_vab::snapshot_state()?;
+    let state = remount_metadata().and_then(|()| skyward_vab::snapshot_state()).unwrap_or_else(|err| {
+        let _ = kmsg(&format!("install: cannot read /metadata OTA state: {err:#}"));
+        SnapshotState::Unknown
+    });
     let offered: Vec<Target> = all.iter().filter(|t| state == SnapshotState::None || t.place == Place::Slotted).cloned().collect();
     if offered.is_empty() {
         let refusal = match image.kind {
@@ -872,6 +875,9 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     let mut file = BufReader::with_capacity(skyward_block::IO_BUF_LEN, File::open(fuse::PACKAGE).context("open the package")?);
     let needs = image::needs(&mut image::Expanded::new(&mut file, layout), image.kind, layout)?;
     let partitions = image::candidates(offered, needs, dir, |device| skyward_block::size_bytes(device), &rooms)?;
+    if ctx.shared.cancelled() {
+        return Ok(Done::Decided(Outcome::Cancelled));
+    }
     ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: partitions.clone() });
     let (partition, slots) = match ctx.commands.recv() {
         Ok(Command::Flash { partition, slots }) => (partition, slots),
@@ -879,24 +885,39 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
         Ok(other) => bail!("an image waiting for its partition was told {other:?}"),
     };
     let target = &partitions.iter().find(|c| c.target.name == partition).with_context(|| format!("{partition} is not among {partitions:?}"))?.target;
-    match target.place {
+    let slots = match target.place {
         Place::Slotted => {
-            ensure!(!slots.is_empty(), "no slot chosen for {partition}");
+            let mut unique = Vec::with_capacity(slots.len());
+            for s in slots {
+                if !unique.contains(&s) {
+                    unique.push(s);
+                }
+            }
+            ensure!(!unique.is_empty(), "no slot chosen for {partition}");
             if [skyward_systems::store::BOOT, skyward_systems::store::INIT_BOOT].contains(&partition.as_str()) {
                 installed_boot_set()?;
             }
-            let devices: Vec<_> = slots.iter().map(|&slot| image::device(dir, &partition, slot)).collect();
+            let devices: Vec<_> = unique.iter().map(|&slot| image::device(dir, &partition, slot)).collect();
             write_unmounted(ctx, &mut file, layout, &devices)?;
+            unique
         }
         Place::Single => {
             ensure!(slots.is_empty(), "{partition} is in no slot, and was sent to {slots:?}");
+            if let Some(reason) = pending_update() {
+                return Ok(Done::Decided(Outcome::Refused(reason)));
+            }
             let device = dir.join(&partition);
             image::check_super(&mut image::Expanded::new(&mut file, layout), skyward_block::size_bytes(&device)?)?;
             detach_once(ctx)?;
+            require_unmapped_super()?;
             write_image(ctx, &mut file, layout, &[device], false)?;
+            slots
         }
         Place::Logical => {
             ensure!(slots == [slot], "{partition} is a logical partition of slot {slot:?}, and was sent to {slots:?}");
+            if let Some(reason) = pending_update() {
+                return Ok(Done::Decided(Outcome::Refused(reason)));
+            }
             skyward_vab::can_remake(slot, &partition, layout.size)?;
             detach_once(ctx)?;
             ctx.send(Event::Progress(Stage::Resizing));
@@ -905,8 +926,9 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
             let settled = skyward_vab::settle(&remade).with_context(|| format!("put the mapping of {} away", remade.name));
             written?;
             settled?;
+            slots
         }
-    }
+    };
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
 }
 
@@ -999,7 +1021,7 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     if let Some(reason) = pending_update() {
         return Ok(Done::Decided(Outcome::Refused(reason)));
     }
-    extract_script()?;
+    let _script_binary = extract_script()?;
     shell_at_sbin()?;
     let (kept, mapped) = if ram_sideload() {
         require_unmapped_super()?;
@@ -1054,19 +1076,31 @@ fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
     Ok(verdict)
 }
 
+/// Extracted `/tmp/update-binary` guard that removes the binary on drop.
+struct ScriptBinary;
+
+impl Drop for ScriptBinary {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(BINARY);
+    }
+}
+
 /// Put the zip's install script where it runs from, for anyone to run.
-fn extract_script() -> Result<()> {
+fn extract_script() -> Result<ScriptBinary> {
     let zip = File::open(fuse::PACKAGE).context("open the package")?;
     let mut zip = zip::ZipArchive::new(BufReader::new(zip)).context("read the zip directory")?;
-    let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
+    let script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
     match fs::remove_file(BINARY) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("take away the {BINARY} an earlier install left")),
     }
     let mut out = OpenOptions::new().write(true).create_new(true).open(BINARY).with_context(|| format!("make {BINARY}"))?;
-    io::copy(&mut script, &mut out).with_context(|| format!("write {BINARY}"))?;
-    out.set_permissions(fs::Permissions::from_mode(0o755)).with_context(|| format!("make {BINARY} runnable"))
+    let guard = ScriptBinary;
+    let copied = io::copy(&mut script.take(MAX_SCRIPT_BYTES + 1), &mut out).with_context(|| format!("write {BINARY}"))?;
+    ensure!(copied <= MAX_SCRIPT_BYTES, "{BINARY} exceeds {MAX_SCRIPT_BYTES} bytes");
+    out.set_permissions(fs::Permissions::from_mode(0o755)).with_context(|| format!("make {BINARY} runnable"))?;
+    Ok(guard)
 }
 
 /// Give scripts written for other recoveries the shell they start with.
@@ -1091,12 +1125,19 @@ enum Said {
     Output(String),
 }
 
-/// A process group, all that is still in it ended once this is let go.
-struct Group(libc::pid_t);
+/// A child and its process group: kills the group and reaps the child on drop.
+struct ChildGroup {
+    child: std::process::Child,
+    pgid: libc::pid_t,
+    reaped: bool,
+}
 
-impl Drop for Group {
+impl Drop for ChildGroup {
     fn drop(&mut self) {
-        unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        if !self.reaped {
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -1131,8 +1172,9 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
             Ok(())
         });
     }
-    let mut child = command.spawn().with_context(|| format!("start {BINARY}"))?;
-    let group = Group(child.id() as libc::pid_t);
+    let child = command.spawn().with_context(|| format!("start {BINARY}"))?;
+    let pgid = child.id() as libc::pid_t;
+    let mut child_group = ChildGroup { child, pgid, reaped: false };
     ctx.send(Event::Running);
     drop(command);
     drop(requests_write);
@@ -1185,11 +1227,14 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
             ctx.send(Event::Progress(Stage::Script { thousandths: now }));
         }
         if ended.is_none() {
-            ended = child.try_wait().context("see whether the install script has ended")?.map(|status| (status, Instant::now()));
+            ended = child_group.child.try_wait().context("see whether the install script has ended")?.map(|status| {
+                child_group.reaped = true;
+                (status, Instant::now())
+            });
         }
         if let Some((_, at)) = ended {
             if at.elapsed() >= LINGER && !others_ended {
-                unsafe { libc::kill(-group.0, libc::SIGKILL) };
+                unsafe { libc::kill(-child_group.pgid, libc::SIGKILL) };
                 others_ended = true;
             }
             if at.elapsed() >= LINGER * 2 {
@@ -1203,7 +1248,11 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     }
     let status = match ended {
         Some((status, _)) => status,
-        None => child.wait().context("wait for the install script")?,
+        None => {
+            let status = child_group.child.wait().context("wait for the install script")?;
+            child_group.reaped = true;
+            status
+        }
     };
     writeln!(log, "[ended: {status}]").context("write the log")?;
     Ok((status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)), wipe_cache))
@@ -1212,14 +1261,42 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
 /// Take away what the script mounted and left mounted, the latest first,
 /// and undo how the slot's partitions were mapped for it; and mount
 /// /metadata again as the recovery keeps it, for a script that took it
-/// away.
+/// away. Every step runs best-effort so a vanished mount never skips unmapping
+/// dm devices or remounting /metadata.
 fn clean_up(before: &[(i32, PathBuf)], mapped: &SlotMaps) -> Result<()> {
     let kept: HashSet<i32> = before.iter().map(|(id, _)| *id).collect();
-    for (_, point) in skyward_block::mount::mount_ids()?.into_iter().rev().filter(|(id, _)| !kept.contains(id)) {
-        skyward_block::mount::umount_detach(&point)?;
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut record = |res: Result<()>| {
+        if let Err(e) = res
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    };
+    match skyward_block::mount::mount_ids() {
+        Ok(ids) => {
+            for (_, point) in ids.into_iter().rev().filter(|(id, _)| !kept.contains(id)) {
+                if let Err(e) = skyward_block::mount::umount_detach(&point) {
+                    let benign = e.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error)
+                            .is_some_and(|code| code == libc::ENOENT || code == libc::EINVAL)
+                    });
+                    if !benign {
+                        record(Err(e));
+                    }
+                }
+            }
+        }
+        Err(e) => record(Err(e)),
     }
-    skyward_vab::unmap_slot(mapped)?;
-    remount_metadata()
+    record(skyward_vab::unmap_slot(mapped));
+    record(remount_metadata());
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// What the phone tells the computer it is.

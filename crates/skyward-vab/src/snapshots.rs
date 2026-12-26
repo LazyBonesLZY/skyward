@@ -298,6 +298,9 @@ impl Snapshots {
                 continue;
             }
             let name = entry.file_name().into_string().map_err(|n| anyhow!("snapshot {n:?} is not named in text"))?;
+            if name.ends_with(".tmp") {
+                continue;
+            }
             if matches!(name.as_str(), "system_a" | "system_b" | "product_a" | "product_b") {
                 names.insert(0, name);
             } else {
@@ -367,7 +370,10 @@ impl Snapshots {
         }
         let status = self.status(&p.name)?;
         let state = status.part_state()?;
-        let cow = status.cow_partition_size + status.cow_file_size;
+        let cow = status
+            .cow_partition_size
+            .checked_add(status.cow_file_size)
+            .with_context(|| format!("{} cow size overflow", p.name))?;
         if matches!(state, PartState::None | PartState::MergeCompleted) || cow == 0 {
             return Ok(None);
         }
@@ -419,9 +425,24 @@ fn told_first(status: MergeStatus) -> bool {
 /// synced, then put in its place, and the folder synced.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
-    file.write_all(data).with_context(|| format!("write {}", tmp.display()))?;
-    file.sync_all().with_context(|| format!("sync {}", tmp.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .with_context(|| format!("open {}", tmp.display()))?;
+    if let Err(e) = file
+        .write_all(data)
+        .with_context(|| format!("write {}", tmp.display()))
+        .and_then(|()| file.sync_all().with_context(|| format!("sync {}", tmp.display())))
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
     fs::rename(&tmp, path).with_context(|| format!("put {} in place of {}", tmp.display(), path.display()))?;
     let dir = path.parent().context("a file kept for an update is in a folder")?;
     File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("sync {}", dir.display()))
@@ -574,6 +595,12 @@ pub fn map_snapshot(snaps: &Snapshots, md: &Metadata, devices: &[(u32, u32)], p:
         made.push(base);
         let image = format!("{}-cow-img", p.name);
         let image_dev = if status.cow_file_size > 0 {
+            ensure!(
+                status.cow_file_size.is_multiple_of(sector),
+                "{}'s cow image is {} bytes, not whole sectors",
+                p.name,
+                status.cow_file_size
+            );
             let dev = map_image(&image)?;
             made.push(image.clone());
             Some(dev)
@@ -607,7 +634,7 @@ pub fn map_snapshot(snaps: &Snapshots, md: &Metadata, devices: &[(u32, u32)], p:
     })();
     if mapped.is_err() {
         for name in made.iter().rev() {
-            remove_if_mapped(name)?;
+            let _ = remove_if_mapped(name);
         }
     }
     mapped
@@ -643,15 +670,18 @@ pub fn initiate(snaps: &Snapshots, current: Slot, md: &Metadata, tell: &dyn Fn(M
     ensure!(!snaps.without_slot_switch() && snaps.side(current)? == Side::Target, "the phone runs from the slot the update came from, not the one it went to");
     ensure!(!update.requires_snapuserd(), "the update's snapshots are compressed and served by snapuserd, which this recovery does not run");
     let mut names = snaps.list()?;
-    for name in names.iter().filter(|n| n.ends_with(current.suffix())) {
-        ensure!(dm::status(name)?.is_some(), "{name} is not mapped, and everything has to merge at once");
-    }
     let mut kept = Vec::new();
     for name in names.drain(..) {
+        if !name.ends_with(current.suffix()) {
+            continue;
+        }
         match placed(md, &name) {
             Placed::Updated => kept.push(name),
             Placed::Flashed | Placed::None => delete_snapshot(&name)?,
         }
+    }
+    for name in &kept {
+        ensure!(dm::status(name)?.is_some(), "{name} is not mapped, and everything has to merge at once");
     }
     let mut initial = Usage::default();
     let mut first = Vec::new();
@@ -1107,6 +1137,16 @@ mod tests {
         drop(snaps);
         let shared = Snapshots::lock_in(&dir, false).expect("the lock is let go with the handle");
         assert!(shared.write_update(&begun, &tell).is_err(), "a shared lock writes nothing");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_ignores_leftover_tmp_files() {
+        let dir = scratch("list-tmp");
+        fs::write(dir.join(SNAPSHOTS).join("system_b"), b"").unwrap();
+        fs::write(dir.join(SNAPSHOTS).join("system_b.tmp"), b"").unwrap();
+        let snaps = Snapshots::lock_in(&dir, false).unwrap();
+        assert_eq!(snaps.list().unwrap(), ["system_b"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -142,7 +142,7 @@ impl Followed {
     pub fn follow(&self, start: u64, len: u64) {
         let mut part = self.part();
         part.start = start;
-        part.end = start + len;
+        part.end = start.saturating_add(len);
         part.reached.fill(false);
         part.read = 0;
     }
@@ -160,9 +160,9 @@ impl Followed {
         if std::mem::replace(reached, true) {
             return;
         }
-        let from = (index * part.block_size).max(part.start);
-        let to = ((index + 1) * part.block_size).min(part.end);
-        part.read += to.saturating_sub(from);
+        let from = index.saturating_mul(part.block_size).max(part.start);
+        let to = index.saturating_add(1).saturating_mul(part.block_size).min(part.end);
+        part.read = part.read.saturating_add(to.saturating_sub(from));
     }
 }
 
@@ -286,6 +286,10 @@ impl Server {
     fn read(&mut self, unique: u64, offset: u64, size: usize, fetch: &mut Fetch) -> Vec<u8> {
         if self.fault.is_some() {
             return error(unique, libc::EIO);
+        }
+        let size = size.min(crate::adb::MAX_BLOCK as usize);
+        if offset.checked_add(size as u64).is_none() {
+            return error(unique, libc::EOVERFLOW);
         }
         let block_size = u64::from(self.offer.block_size);
         let mut data = Vec::with_capacity(size);
@@ -798,5 +802,14 @@ mod tests {
         let size = 100 << 30;
         let offer = Offer { size, block_size: file_block(size) };
         assert!(offer.check().is_ok());
+    }
+
+    #[test]
+    fn overflowing_read_and_follow_do_not_panic() {
+        let (pkg, fetches) = (package(), Cell::new(0));
+        let (mut server, mut fetch) = (server_for(&pkg), fetch_from(&pkg, &fetches));
+        server.followed().follow(u64::MAX - 10, 100);
+        let (h, _) = split(server.handle(&read_request(u64::MAX - 10, 100), &mut fetch).unwrap());
+        assert_eq!(h.error, -libc::EOVERFLOW);
     }
 }

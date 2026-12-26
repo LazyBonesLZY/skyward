@@ -175,7 +175,7 @@ impl Offer {
 
     /// The length of block `index`: the last one may be short.
     pub fn block_len(&self, index: u64) -> usize {
-        let start = index * u64::from(self.block_size);
+        let start = index.saturating_mul(u64::from(self.block_size));
         (self.size.saturating_sub(start)).min(u64::from(self.block_size)) as usize
     }
 
@@ -229,9 +229,10 @@ pub fn service(payload: &[u8]) -> Service {
         return Service::RescueGetprop(prop.to_string());
     }
     if let Some(args) = name.strip_prefix("rescue-wipe:") {
-        let asked = args
-            .split_once(':')
-            .and_then(|(target, size)| Some(Service::RescueWipe { target: target.to_string(), size: size.parse().ok()? }));
+        let asked = args.split_once(':').and_then(|(target, size)| {
+            let size: usize = size.parse().ok()?;
+            (size <= MAX_PAYLOAD as usize).then(|| Service::RescueWipe { target: target.to_string(), size })
+        });
         return asked.unwrap_or(Service::Other(name));
     }
     if let Some(target) = name.strip_prefix("reboot:") {
@@ -281,10 +282,11 @@ pub fn rescue_getprop(asked: &str, read: impl Fn(&str) -> Option<String>) -> Str
 }
 
 /// What `rescue-wipe` answers, padded with NULs to the `size` the computer
-/// reads.
+/// reads (clamped to [`MAX_PAYLOAD`]).
 pub fn rescue_wiped(erased: bool, size: usize) -> Vec<u8> {
     let mut answer = if erased { DONE } else { FAILED }.to_vec();
-    answer.resize(size.max(answer.len()), 0);
+    let len = size.min(MAX_PAYLOAD as usize).max(answer.len());
+    answer.resize(len, 0);
     answer
 }
 
@@ -320,13 +322,22 @@ pub struct Connection<L> {
     inbox: Vec<u8>,
     chunk: Vec<u8>,
     version: u32,
+    peer_max_payload: usize,
     banner: Vec<u8>,
     stream: Option<Stream>,
 }
 
 impl<L: Link> Connection<L> {
     pub fn new(link: L, banner: Vec<u8>) -> Connection<L> {
-        Connection { link, inbox: Vec::new(), chunk: vec![0; READ_CHUNK], version: VERSION, banner, stream: None }
+        Connection {
+            link,
+            inbox: Vec::new(),
+            chunk: vec![0; READ_CHUNK],
+            version: VERSION,
+            peer_max_payload: MAX_PAYLOAD as usize,
+            banner,
+            stream: None,
+        }
     }
 
     /// The endpoints back, once the connection is done with.
@@ -379,6 +390,7 @@ impl<L: Link> Connection<L> {
             return Err(Error::Protocol(format!("version {:#010x}", cnxn.arg0)));
         }
         self.version = cnxn.arg0.min(VERSION);
+        self.peer_max_payload = usize::try_from(cnxn.arg1.clamp(4096, MAX_PAYLOAD)).unwrap_or(4096);
         self.stream = None;
         let banner = self.banner.clone();
         self.send(&Packet::new(CNXN, VERSION, MAX_PAYLOAD, banner))
@@ -478,22 +490,30 @@ impl<L: Link> Connection<L> {
         }
     }
 
-    /// Write on the stream once the computer has taken the last write.
-    fn write_stream(&mut self, data: &[u8]) -> Result<(), Error> {
-        loop {
-            match self.stream {
-                None => return Err(Error::Closed),
-                Some(s) if s.writable => break,
-                Some(_) => match self.incoming()? {
-                    Incoming::Ready => self.mark_writable(),
-                    Incoming::Data(_) => return Err(Error::Protocol("data nobody asked for".into())),
-                },
+    /// Write on the stream in chunks bounded by the peer's advertised
+    /// `maxdata`, waiting for acknowledgement between packets.
+    fn write_stream(&mut self, mut data: &[u8]) -> Result<(), Error> {
+        let max = self.peer_max_payload.max(1);
+        while !data.is_empty() {
+            loop {
+                match self.stream {
+                    None => return Err(Error::Closed),
+                    Some(s) if s.writable => break,
+                    Some(_) => match self.incoming()? {
+                        Incoming::Ready => self.mark_writable(),
+                        Incoming::Data(_) => return Err(Error::Protocol("data nobody asked for".into())),
+                    },
+                }
             }
+            let take = data.len().min(max);
+            let (chunk, rest) = data.split_at(take);
+            let stream = self.stream.as_mut().expect("checked above");
+            stream.writable = false;
+            let remote = stream.remote;
+            self.send(&Packet::new(WRTE, LOCAL_ID, remote, chunk))?;
+            data = rest;
         }
-        let stream = self.stream.as_mut().expect("checked above");
-        stream.writable = false;
-        let remote = stream.remote;
-        self.send(&Packet::new(WRTE, LOCAL_ID, remote, data))
+        Ok(())
     }
 
     /// Ask the computer for block `index` and read it into `out`, which is
@@ -627,6 +647,61 @@ mod tests {
     fn a_wipe_is_answered_padded_to_what_the_computer_reads() {
         assert_eq!(rescue_wiped(true, 8), b"DONEDONE");
         assert_eq!(rescue_wiped(false, 10), b"FAILFAIL\0\0");
+        assert_eq!(rescue_wiped(true, usize::MAX).len(), MAX_PAYLOAD as usize);
+        assert_eq!(
+            service(b"rescue-wipe:userdata:999999999999\0"),
+            Service::Other("rescue-wipe:userdata:999999999999".into())
+        );
+    }
+
+    #[test]
+    fn write_stream_respects_peer_max_payload() {
+        struct MockLink {
+            rx: std::collections::VecDeque<u8>,
+            tx: Vec<u8>,
+        }
+        impl Link for MockLink {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.rx.len());
+                for slot in &mut buf[..n] {
+                    *slot = self.rx.pop_front().unwrap();
+                }
+                if n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                Ok(n)
+            }
+            fn write(&mut self, data: &[u8]) -> io::Result<()> {
+                self.tx.extend_from_slice(data);
+                Ok(())
+            }
+        }
+        let mut rx = std::collections::VecDeque::new();
+        let push_pkt = |q: &mut std::collections::VecDeque<u8>, p: Packet| {
+            q.extend(p.header(VERSION));
+            q.extend(p.payload);
+        };
+        // Peer advertises maxdata = 4096.
+        push_pkt(&mut rx, Packet::new(CNXN, VERSION, 4096, *b"host::"));
+        push_pkt(&mut rx, Packet::new(OPEN, 7, 0, *b"rescue-wipe:userdata:5000\0"));
+        push_pkt(&mut rx, Packet::new(OKAY, 7, LOCAL_ID, []));
+        let mut conn = Connection::new(MockLink { rx, tx: Vec::new() }, b"rescue::".to_vec());
+        let (svc, remote) = conn.accept_service().unwrap();
+        assert_eq!(svc, Service::RescueWipe { target: "userdata".into(), size: 5000 });
+        conn.take(remote).unwrap();
+        conn.answer(&rescue_wiped(true, 5000)).unwrap();
+        let tx = conn.into_link().tx;
+        let mut wire = tx.as_slice();
+        let mut wrte_lens = Vec::new();
+        while !wire.is_empty() {
+            let head: [u8; HEADER_LEN] = wire[..HEADER_LEN].try_into().unwrap();
+            let h = Header::parse(&head).unwrap();
+            if h.command == WRTE {
+                wrte_lens.push(h.len);
+            }
+            wire = &wire[HEADER_LEN + h.len as usize..];
+        }
+        assert_eq!(wrte_lens, [4096, 904]);
     }
 
     #[test]

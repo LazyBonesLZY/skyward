@@ -34,6 +34,7 @@ const EOCD_MAGIC: &[u8; 4] = b"PK\x05\x06";
 
 /// How much of a package is read at a time.
 const CHUNK: usize = skyward_block::IO_BUF_LEN;
+const MAX_CERT_BYTES: u64 = 1 << 20;
 
 const SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const RSA_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
@@ -91,17 +92,27 @@ pub enum Verdict {
 pub fn keys<R: Read + Seek>(zip: R) -> Result<Vec<Key>> {
     let mut zip = ZipArchive::new(zip).context("read the certificates' zip")?;
     let mut keys = Vec::new();
+    let mut last_err = None;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).context("open an entry of the certificates' zip")?;
+        let entry = zip.by_index(i).context("open an entry of the certificates' zip")?;
         if !entry.name().ends_with(".x509.pem") {
             continue;
         }
         let name = entry.name().to_string();
         let mut pem = Vec::new();
-        entry.read_to_end(&mut pem).with_context(|| format!("read {name}"))?;
-        keys.push(key(&pem).with_context(|| format!("take the key of {name}"))?);
+        entry.take(MAX_CERT_BYTES + 1).read_to_end(&mut pem).with_context(|| format!("read {name}"))?;
+        ensure!(pem.len() as u64 <= MAX_CERT_BYTES, "{name} exceeds {MAX_CERT_BYTES} bytes");
+        match key(&pem).with_context(|| format!("take the key of {name}")) {
+            Ok(k) => keys.push(k),
+            Err(e) => last_err = Some(e),
+        }
     }
-    ensure!(!keys.is_empty(), "the zip holds no certificate");
+    if keys.is_empty() {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        bail!("the zip holds no certificate");
+    }
     Ok(keys)
 }
 
@@ -156,7 +167,10 @@ pub fn verify<R: Read + Seek>(mut file: R, size: u64, keys: &[Key], mut read: im
     let mut eocd = vec![0u8; tail];
     file.seek(SeekFrom::Start(size - tail as u64)).context("seek to the end of the zip's directory")?;
     file.read_exact(&mut eocd).context("read the end of the zip's directory")?;
-    if !eocd.starts_with(EOCD_MAGIC) || eocd[4..].windows(4).any(|w| w == EOCD_MAGIC) {
+    if !eocd.starts_with(EOCD_MAGIC)
+        || eocd[4..].windows(4).any(|w| w == EOCD_MAGIC)
+        || usize::from(u16::from_le_bytes([eocd[20], eocd[21]])) != comment
+    {
         return Ok(Verdict::Unverified);
     }
 
@@ -184,28 +198,33 @@ pub fn verify<R: Read + Seek>(mut file: R, size: u64, keys: &[Key], mut read: im
     let sha1 = sha1.map(|h| h.finalize().to_vec()).unwrap_or_default();
     let sha256 = sha256.map(|h| h.finalize().to_vec()).unwrap_or_default();
 
-    let Some(signature) = signature(&eocd[tail - start..tail - FOOTER]) else { return Ok(Verdict::Unverified) };
-    let made_with = |key: &Key| match (&key.public, key.hash) {
-        (Public::Rsa(rsa), Hash::Sha1) => rsa.verify(Pkcs1v15Sign::new::<Sha1>(), &sha1, &signature).is_ok(),
-        (Public::Rsa(rsa), Hash::Sha256) => rsa.verify(Pkcs1v15Sign::new::<Sha256>(), &sha256, &signature).is_ok(),
+    let Some(sigs) = signatures(&eocd[tail - start..tail - FOOTER]) else { return Ok(Verdict::Unverified) };
+    let made_with = |key: &Key, signature: &[u8]| match (&key.public, key.hash) {
+        (Public::Rsa(rsa), Hash::Sha1) => rsa.verify(Pkcs1v15Sign::new::<Sha1>(), &sha1, signature).is_ok(),
+        (Public::Rsa(rsa), Hash::Sha256) => rsa.verify(Pkcs1v15Sign::new::<Sha256>(), &sha256, signature).is_ok(),
         (Public::Ec(ec), Hash::Sha256) => {
-            p256::ecdsa::Signature::from_der(&signature).is_ok_and(|s| ec.verify_prehash(&sha256, &s).is_ok())
+            p256::ecdsa::Signature::from_der(signature).is_ok_and(|s| ec.verify_prehash(&sha256, &s).is_ok())
         }
         // An EC key signs only SHA-256 digests.
         (Public::Ec(_), Hash::Sha1) => false,
     };
-    Ok(if keys.iter().any(made_with) { Verdict::Signed } else { Verdict::Unverified })
+    Ok(if sigs.iter().any(|sig| keys.iter().any(|key| made_with(key, sig))) {
+        Verdict::Signed
+    } else {
+        Verdict::Unverified
+    })
 }
 
-/// The signature in a PKCS#7 signed-data block, its first signer's; none
-/// if the block is not one.
-fn signature(block: &[u8]) -> Option<Vec<u8>> {
+/// All signer signatures in a PKCS#7 signed-data block; none if the block
+/// is not one or has no signers.
+fn signatures(block: &[u8]) -> Option<Vec<Vec<u8>>> {
     let info = ContentInfo::from_der(block).ok()?;
     if info.content_type != SIGNED_DATA {
         return None;
     }
     let data: SignedData = info.content.decode_as().ok()?;
-    data.signer_infos.0.iter().next().map(|s| s.signature.as_bytes().to_vec())
+    let sigs: Vec<Vec<u8>> = data.signer_infos.0.iter().map(|s| s.signature.as_bytes().to_vec()).collect();
+    (!sigs.is_empty()).then_some(sigs)
 }
 
 #[cfg(test)]
@@ -344,6 +363,18 @@ mod tests {
         assert_eq!(keys(Cursor::new(other)).unwrap().len(), 1, "only *.x509.pem");
         let short = keys(Cursor::new(certificates(&[("short.x509.pem", RSA1024)]))).err().expect("a 1024-bit key is refused");
         assert!(format!("{short:#}").contains("1024 bits"), "{short:#}");
+        let mixed = certificates(&[("short.x509.pem", RSA1024), ("good.x509.pem", TESTKEY)]);
+        assert_eq!(keys(Cursor::new(mixed)).unwrap().len(), 1, "unsupported cert skipped when a valid cert exists");
         assert!(keys(Cursor::new(certificates(&[("README", "")]))).is_err(), "a zip without certificates");
+    }
+
+    #[test]
+    fn eocd_comment_length_mismatch_is_not_verified() {
+        let keys = keys_of(&[TESTKEY]);
+        let mut tampered = SIGNED_TESTKEY.to_vec();
+        let start = comment_start(&tampered);
+        // Flip the unsigned EOCD comment-length field (2 bytes immediately before the comment).
+        tampered[start - 2] ^= 1;
+        assert_eq!(check(&tampered, &keys), Verdict::Unverified);
     }
 }

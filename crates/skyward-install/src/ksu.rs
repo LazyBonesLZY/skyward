@@ -25,6 +25,8 @@ const S_IFREG: u32 = 0o100000;
 
 const KSU_KO_NAME: &str = "kernelsu.ko";
 const LEGACY_KSU_RC_NAME: &str = "init.ksu.rc";
+const MAX_RAMDISK_BYTES: usize = 512 << 20;
+const MAX_INSPECT_RAMDISK_BYTES: u32 = 256 << 20;
 
 /// Built-in Linux 6.6 KernelSU LKM `.ko` bundled inside the recovery ramdisk.
 pub const BUILTIN_LKM_PATH: &str = "/skyward/lkm/kernelsu.ko";
@@ -106,6 +108,13 @@ pub fn find_default_ksuinit() -> Option<PathBuf> {
     None
 }
 
+fn norm_name(mut name: &str) -> &str {
+    while let Some(rest) = name.strip_prefix("./") {
+        name = rest;
+    }
+    name
+}
+
 fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -118,8 +127,15 @@ fn is_ksuinit_entry(entry: &Entry) -> bool {
 
 /// Whether `rd` already has KernelSU (`ksuinit` at `/init` + `/kernelsu.ko`) installed.
 pub fn is_ramdisk_ksu_installed(rd: &Ramdisk) -> bool {
-    rd.find(KSU_KO_NAME).is_some()
-        && (rd.find("init.real").is_some() || rd.find("init").is_some_and(is_ksuinit_entry))
+    let has_ko = rd.entries.iter().any(|e| norm_name(&e.name) == KSU_KO_NAME);
+    let has_init_real = rd.entries.iter().any(|e| norm_name(&e.name) == "init.real");
+    let last_init_is_ksu = rd
+        .entries
+        .iter()
+        .rev()
+        .find(|e| norm_name(&e.name) == "init")
+        .is_some_and(is_ksuinit_entry);
+    has_ko && (has_init_real || last_init_is_ksu)
 }
 
 fn decode_boot_ramdisk(compressed: &[u8]) -> Result<Ramdisk> {
@@ -128,15 +144,35 @@ fn decode_boot_ramdisk(compressed: &[u8]) -> Result<Ramdisk> {
     }
     if compressed.starts_with(b"\x1f\x8b") {
         let mut cpio = Vec::new();
-        MultiGzDecoder::new(compressed).read_to_end(&mut cpio).context("gzip decode boot ramdisk")?;
-        return Ramdisk::decode(&lz4_legacy(&cpio));
+        MultiGzDecoder::new(compressed)
+            .take(MAX_RAMDISK_BYTES as u64 + 1)
+            .read_to_end(&mut cpio)
+            .context("gzip decode boot ramdisk")?;
+        ensure!(
+            cpio.len() <= MAX_RAMDISK_BYTES,
+            "decompressed gzip boot ramdisk exceeds {MAX_RAMDISK_BYTES} bytes"
+        );
+        return Ramdisk::decode_cpio(&cpio);
     }
     if compressed.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        let cpio = zstd::stream::decode_all(compressed).context("zstd decode boot ramdisk")?;
-        return Ramdisk::decode(&lz4_legacy(&cpio));
+        let mut cpio = Vec::new();
+        zstd::stream::read::Decoder::new(compressed)
+            .context("init zstd decoder for boot ramdisk")?
+            .take(MAX_RAMDISK_BYTES as u64 + 1)
+            .read_to_end(&mut cpio)
+            .context("zstd decode boot ramdisk")?;
+        ensure!(
+            cpio.len() <= MAX_RAMDISK_BYTES,
+            "decompressed zstd boot ramdisk exceeds {MAX_RAMDISK_BYTES} bytes"
+        );
+        return Ramdisk::decode_cpio(&cpio);
     }
     if compressed.starts_with(b"070701") {
-        return Ramdisk::decode(&lz4_legacy(compressed));
+        ensure!(
+            compressed.len() <= MAX_RAMDISK_BYTES,
+            "raw cpio boot ramdisk exceeds {MAX_RAMDISK_BYTES} bytes"
+        );
+        return Ramdisk::decode_cpio(compressed);
     }
     Ramdisk::decode(compressed)
 }
@@ -154,9 +190,13 @@ pub fn partition_base_name(part_name: &str) -> &str {
 /// ramdisk section to check whether KernelSU is already installed.
 pub fn inspect_partition_file_ksu(part_path: &Path) -> Result<bool> {
     let mut f = File::open(part_path).with_context(|| format!("open {}", part_path.display()))?;
+    skyward_block::drop_cache(&f).with_context(|| format!("drop cache for {}", part_path.display()))?;
+    let part_len = f.seek(SeekFrom::End(0)).with_context(|| format!("size {}", part_path.display()))?;
+    ensure!(part_len >= 64, "{} is too small for an Android boot header", part_path.display());
+    f.seek(SeekFrom::Start(0)).with_context(|| format!("rewind {}", part_path.display()))?;
     let mut hdr_buf = [0u8; 4096];
-    let n = f.read(&mut hdr_buf).with_context(|| format!("read header of {}", part_path.display()))?;
-    ensure!(n >= 64, "{} is too small for an Android boot header", part_path.display());
+    let n = (part_len as usize).min(hdr_buf.len());
+    f.read_exact(&mut hdr_buf[..n]).with_context(|| format!("read header of {}", part_path.display()))?;
     let header = match Header::parse(&mut BinCursor::new(&hdr_buf[..n])).context("parse boot header")? {
         Header::V3(h) => h,
         Header::V0(h) => bail!("unsupported legacy boot header v{}", h.header_version()),
@@ -164,7 +204,22 @@ pub fn inspect_partition_file_ksu(part_path: &Path) -> Result<bool> {
     if header.ramdisk_size == 0 {
         return Ok(false);
     }
-    let pos = header.ramdisk_position() as u64;
+    ensure!(
+        header.ramdisk_size <= MAX_INSPECT_RAMDISK_BYTES,
+        "boot ramdisk size {} in {} exceeds limit",
+        header.ramdisk_size,
+        part_path.display()
+    );
+    let kernel_padded = u64::from(header.kernel_size)
+        .checked_next_multiple_of(4096)
+        .context("boot header kernel size overflow")?;
+    let pos = 4096u64.checked_add(kernel_padded).context("boot header ramdisk offset overflow")?;
+    let end = pos.checked_add(u64::from(header.ramdisk_size)).context("boot header ramdisk range overflow")?;
+    ensure!(
+        end <= part_len,
+        "boot ramdisk ({pos}..{end}) exceeds {} ({part_len} bytes)",
+        part_path.display()
+    );
     f.seek(SeekFrom::Start(pos)).with_context(|| format!("seek ramdisk in {}", part_path.display()))?;
     let mut rd_bytes = vec![0u8; header.ramdisk_size as usize];
     f.read_exact(&mut rd_bytes).with_context(|| format!("read ramdisk of {}", part_path.display()))?;
@@ -203,31 +258,36 @@ pub fn patch_boot_bytes(
     let has_avb_footer = part_len >= AVB_FOOTER_LEN
         && &raw_partition[part_len - AVB_FOOTER_LEN..part_len - AVB_FOOTER_LEN + 4] == AVB_FOOTER_MAGIC;
     let rollback_index = if has_avb_footer {
-        avb_rollback_index(raw_partition).unwrap_or(0)
+        avb_rollback_index(raw_partition)
+            .context("partition ends with AVBf footer but has a corrupt or out-of-bounds AVB0 vbmeta block")?
     } else {
         0
     };
 
     let mut img = BootImage::parse(raw_partition).context("parse boot/init_boot header")?;
+    ensure!(!img.ramdisk.is_empty(), "boot image has no ramdisk to patch");
     let mut rd = decode_boot_ramdisk(&img.ramdisk).context("decode boot/init_boot ramdisk")?;
 
     // Clean up any stale init.ksu.rc from legacy recoveries.
-    rd.entries.retain(|e| e.name != LEGACY_KSU_RC_NAME);
+    rd.entries.retain(|e| norm_name(&e.name) != LEGACY_KSU_RC_NAME);
 
     // Move stock `init` (regular file OR symlink) -> `init.real` on first patch,
     // or preserve existing `init.real` on re-patch.
-    if rd.find("init.real").is_some() {
-        rd.entries.retain(|e| e.name != "init");
-    } else if let Some(idx) = rd.entries.iter().position(|e| e.name == "init") {
-        if is_ksuinit_entry(&rd.entries[idx]) {
-            rd.entries.remove(idx);
-        } else {
-            rd.entries[idx].name = "init.real".to_string();
-        }
+    if rd.entries.iter().any(|e| norm_name(&e.name) == "init.real") {
+        rd.entries.retain(|e| norm_name(&e.name) != "init");
+    } else if let Some(idx) = rd.entries.iter().rposition(|e| norm_name(&e.name) == "init") {
+        ensure!(
+            !is_ksuinit_entry(&rd.entries[idx]),
+            "boot ramdisk already has ksuinit at /init without /init.real; refusing to lose stock init"
+        );
+        rd.entries[idx].name = "init.real".to_string();
+        rd.entries.retain(|e| norm_name(&e.name) != "init");
+    } else {
+        bail!("boot ramdisk has no stock /init to preserve as /init.real");
     }
 
     rd.add("init", 0o755, ksuinit.to_vec()).context("insert ksuinit as /init")?;
-    rd.entries.retain(|e| e.name != KSU_KO_NAME);
+    rd.entries.retain(|e| norm_name(&e.name) != KSU_KO_NAME);
     rd.add(KSU_KO_NAME, 0o644, lkm_ko.to_vec()).context("insert /kernelsu.ko")?;
 
     let cpio_archive = rd.archive().context("build patched cpio archive")?;
@@ -252,8 +312,10 @@ fn avb_rollback_index(raw: &[u8]) -> Option<u64> {
     if raw.get(footer..footer + 4)? != AVB_FOOTER_MAGIC {
         return None;
     }
-    let offset = u64::from_be_bytes(raw[footer + 20..footer + 28].try_into().ok()?) as usize;
-    let header = raw.get(offset..offset + AVB_HEADER_LEN)?;
+    let offset_u64 = u64::from_be_bytes(raw[footer + 20..footer + 28].try_into().ok()?);
+    let offset = usize::try_from(offset_u64).ok()?;
+    let end = offset.checked_add(AVB_HEADER_LEN)?;
+    let header = raw.get(offset..end)?;
     if header.get(..4)? != b"AVB0" {
         return None;
     }
@@ -270,10 +332,12 @@ fn avb_footed(
     let digest = Sha256::new().chain_update(salt).chain_update(image).finalize();
     let desc = avb_hash_descriptor(image.len() as u64, partition, salt, &digest);
     let vbmeta = avb_vbmeta(&desc, rollback_index);
-    let offset = image.len().next_multiple_of(AVB_BLOCK);
-    let end = offset + vbmeta.len().next_multiple_of(AVB_BLOCK);
+    let offset = image.len().checked_next_multiple_of(AVB_BLOCK).context("image size overflow")?;
+    let vbmeta_padded = vbmeta.len().checked_next_multiple_of(AVB_BLOCK).context("vbmeta size overflow")?;
+    let end = offset.checked_add(vbmeta_padded).context("AVB layout overflow")?;
+    let required = end.checked_add(AVB_BLOCK).context("AVB partition requirement overflow")?;
     ensure!(
-        end + AVB_BLOCK <= partition_size,
+        required <= partition_size && partition_size >= AVB_FOOTER_LEN,
         "patched {}-byte {partition} image and AVB vbmeta block exceed {partition_size}-byte partition",
         image.len()
     );
@@ -344,6 +408,13 @@ pub fn write_partition_aligned(device: &Path, data: &[u8]) -> Result<()> {
         .write(true)
         .open(device)
         .with_context(|| format!("open {}", device.display()))?;
+    let dev_size = f.seek(SeekFrom::End(0)).with_context(|| format!("size {}", device.display()))?;
+    ensure!(
+        data.len() as u64 <= dev_size,
+        "image ({} bytes) exceeds {} ({dev_size} bytes)",
+        data.len(),
+        device.display()
+    );
     let mut buf = AlignedBuf::new(IO_BUF_LEN);
     f.seek(SeekFrom::Start(0))?;
     let mut at = 0usize;
@@ -368,17 +439,32 @@ pub fn write_partition_aligned(device: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn partition_has_boot_ramdisk(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let _ = skyward_block::drop_cache(&f);
+    let Ok(len) = f.seek(SeekFrom::End(0)) else { return false };
+    if len < 64 || f.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 4096];
+    let n = (len as usize).min(hdr.len());
+    if f.read_exact(&mut hdr[..n]).is_err() {
+        return false;
+    }
+    matches!(Header::parse(&mut BinCursor::new(&hdr[..n])), Ok(Header::V3(h)) if h.ramdisk_size > 0)
+}
+
 /// Choose `init_boot_<slot>` ONLY on devices that actually have an `init_boot`
-/// partition; on devices without `init_boot` (such as REDMI Note 12 Turbo `marble`),
-/// directly selects `boot_<slot>` (`boot_a` / `boot_b`).
+/// partition carrying a boot ramdisk; on devices without `init_boot` (such as
+/// REDMI Note 12 Turbo `marble`), directly selects `boot_<slot>` (`boot_a` / `boot_b`).
 pub fn select_target_partition(by_name: &Path, slot: Slot) -> Result<(String, PathBuf)> {
     let init_name = format!("init_boot{}", slot.suffix());
     let init_path = by_name.join(&init_name);
-    if init_path.exists() {
-        return Ok((init_name, init_path));
-    }
     let boot_name = format!("boot{}", slot.suffix());
     let boot_path = by_name.join(&boot_name);
+    if init_path.exists() && (!boot_path.exists() || partition_has_boot_ramdisk(&init_path)) {
+        return Ok((init_name, init_path));
+    }
     if boot_path.exists() {
         return Ok((boot_name, boot_path));
     }
@@ -409,23 +495,55 @@ pub fn install_lkm_with_init_to_slot(
 
     let (part_name, part_path) = select_target_partition(by_name, slot)?;
     #[cfg(target_os = "android")]
-    if skyward_block::read_only(&part_path).unwrap_or(false) {
-        let _ = skyward_block::set_read_only(&part_path, false);
-    }
-    let mut raw = Vec::new();
-    File::open(&part_path)
-        .with_context(|| format!("open {}", part_path.display()))?
-        .read_to_end(&mut raw)
-        .with_context(|| format!("read {}", part_path.display()))?;
+    let restored_ro = {
+        use std::os::unix::fs::FileTypeExt;
+        let is_block = fs::metadata(&part_path)
+            .with_context(|| format!("stat {}", part_path.display()))?
+            .file_type()
+            .is_block_device();
+        if is_block && skyward_block::read_only(&part_path).with_context(|| format!("check read-only on {}", part_path.display()))? {
+            skyward_block::set_read_only(&part_path, false)
+                .with_context(|| format!("clear read-only on {}", part_path.display()))?;
+            true
+        } else {
+            false
+        }
+    };
 
-    let base_name = partition_base_name(&part_name);
-    let patched = patch_boot_bytes(&raw, base_name, &ko_bytes, &init_bytes)?;
-    write_partition_aligned(&part_path, &patched)?;
-    let ko_name = ko_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| KSU_KO_NAME.into());
-    Ok((part_name, ko_name))
+    let outcome = (|| -> Result<(String, String)> {
+        let mut raw = Vec::new();
+        let mut f = File::open(&part_path).with_context(|| format!("open {}", part_path.display()))?;
+        skyward_block::drop_cache(&f).with_context(|| format!("drop cache for {}", part_path.display()))?;
+        f.read_to_end(&mut raw).with_context(|| format!("read {}", part_path.display()))?;
+        drop(f);
+
+        let base_name = partition_base_name(&part_name);
+        let patched = patch_boot_bytes(&raw, base_name, &ko_bytes, &init_bytes)?;
+        if let Err(write_err) = write_partition_aligned(&part_path, &patched) {
+            match write_partition_aligned(&part_path, &raw) {
+                Ok(()) => bail!(
+                    "flash {} failed ({write_err:#}); rolled back original partition image",
+                    part_path.display()
+                ),
+                Err(rb_err) => bail!(
+                    "flash {} failed ({write_err:#}); rollback also failed ({rb_err:#})",
+                    part_path.display()
+                ),
+            }
+        }
+        let ko_name = ko_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| KSU_KO_NAME.into());
+        Ok((part_name, ko_name))
+    })();
+
+    #[cfg(target_os = "android")]
+    if restored_ro {
+        let _ = skyward_block::set_read_only(&part_path, true);
+    }
+
+    outcome
 }
 
 /// Patch `slot`'s `boot` (or `init_boot`) partition using built-in 6.6 `ksuinit`
@@ -435,13 +553,22 @@ pub fn install_lkm_to_slot(by_name: &Path, slot: Slot, lkm_path: Option<&Path>) 
 }
 
 /// Inspect `slot`'s `boot_<slot>` partition and, if KernelSU is NOT yet installed,
-/// directly patch it using the built-in 6.6 `kernelsu.ko` and `ksuinit`.
+/// directly patch it using ONLY the built-in 6.6 `kernelsu.ko` and `ksuinit`.
 pub fn ensure_builtin_ksu_on_slot(by_name: &Path, slot: Slot) -> Result<EnsureKsuOutcome> {
     let status = inspect_slot_ksu(by_name, slot)?;
     if status.installed {
         return Ok(EnsureKsuOutcome::AlreadyInstalled { partition: status.partition });
     }
-    let (partition, lkm) = install_lkm_to_slot(by_name, slot, None)?;
+    ensure!(
+        builtin_lkm_ready(),
+        "built-in 6.6 KernelSU assets missing ({BUILTIN_LKM_PATH}, {BUILTIN_KSUINIT_PATH})"
+    );
+    let (partition, lkm) = install_lkm_with_init_to_slot(
+        by_name,
+        slot,
+        Some(Path::new(BUILTIN_LKM_PATH)),
+        Some(Path::new(BUILTIN_KSUINIT_PATH)),
+    )?;
     Ok(EnsureKsuOutcome::Patched { partition, lkm })
 }
 
@@ -542,5 +669,64 @@ mod tests {
         assert!(is_ramdisk_ksu_installed(&decoded));
         assert_eq!(decoded.find("init.real").unwrap().data, b"\x7fELFstock-regular-init");
         assert_eq!(decoded.find("init").unwrap().data, sample_ksuinit());
+    }
+
+    #[test]
+    fn dot_slash_init_is_normalized_and_preserved_as_init_real() {
+        let mut raw_cpio = Vec::new();
+        let stock = b"\x7fELFstock-dot-slash-init";
+        let mut w = cpio::NewcBuilder::new("./init").mode(S_IFREG | 0o750).write(raw_cpio, stock.len() as u32);
+        w.write_all(stock).unwrap();
+        raw_cpio = cpio::newc::trailer(w.finish().unwrap()).unwrap();
+        let mut part = boot_image(4096, &lz4_legacy(&raw_cpio));
+        part.resize(part.len() + 32768, 0);
+
+        let patched = patch_boot_bytes(&part, "boot", &sample_ko(), &sample_ksuinit()).unwrap();
+        let decoded = Ramdisk::decode(&BootImage::parse(&patched).unwrap().ramdisk).unwrap();
+        assert!(is_ramdisk_ksu_installed(&decoded));
+        assert_eq!(decoded.find("init.real").unwrap().data, stock);
+        assert_eq!(decoded.entries.iter().filter(|e| norm_name(&e.name) == "init").count(), 1);
+    }
+
+    #[test]
+    fn refuses_empty_ramdisk_missing_stock_init_and_corrupt_avb_footer() {
+        // Empty ramdisk refused.
+        let mut empty_rd = boot_image(4096, &[]);
+        empty_rd.resize(empty_rd.len() + 32768, 0);
+        assert!(patch_boot_bytes(&empty_rd, "boot", &sample_ko(), &sample_ksuinit()).is_err());
+
+        // ksuinit at /init without /init.real refused.
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add("init", 0o755, sample_ksuinit()).unwrap();
+        let mut orphan = boot_image(4096, &lz4_legacy(&rd.archive().unwrap()));
+        orphan.resize(orphan.len() + 32768, 0);
+        assert!(patch_boot_bytes(&orphan, "boot", &sample_ko(), &sample_ksuinit()).is_err());
+
+        // Corrupt AVBf footer with overflowing vbmeta offset refused (not silently zeroed).
+        let mut corrupt_avb = make_marble_stock_boot(true, 5);
+        let footer = corrupt_avb.len() - AVB_FOOTER_LEN;
+        corrupt_avb[footer + 20..footer + 28].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(avb_rollback_index(&corrupt_avb), None);
+        assert!(patch_boot_bytes(&corrupt_avb, "boot", &sample_ko(), &sample_ksuinit()).is_err());
+    }
+
+    #[test]
+    fn inspect_refuses_crafted_ramdisk_size_exceeding_file_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = boot_image(4096, b"tiny");
+        // Set v3/v4 ramdisk_size (offset 12) to 1 GiB.
+        raw[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        let p = dir.path().join("boot_a");
+        fs::write(&p, &raw).unwrap();
+        assert!(inspect_partition_file_ksu(&p).is_err());
+    }
+
+    #[test]
+    fn select_target_partition_falls_back_to_boot_when_init_boot_has_no_ramdisk() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("init_boot_a"), vec![0u8; 8192]).unwrap();
+        fs::write(dir.path().join("boot_a"), make_marble_stock_boot(true, 1)).unwrap();
+        let (name, _) = select_target_partition(dir.path(), Slot::A).unwrap();
+        assert_eq!(name, "boot_a");
     }
 }

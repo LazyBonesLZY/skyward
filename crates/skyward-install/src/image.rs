@@ -40,11 +40,14 @@ const EXT4_MAGIC: (usize, &[u8]) = (1080, &[0x53, 0xef]);
 const SUPER: &str = "super";
 
 /// How a ramdisk is packed, by its first bytes: LZ4 in the legacy framing
-/// Android uses or the standard one, gzip, or a bare newc archive.
+/// Android uses or the standard one, gzip, zstd, or a bare newc archive.
 const LZ4_LEGACY: &[u8] = &[0x02, 0x21, 0x4c, 0x18];
 const LZ4_FRAME: &[u8] = &[0x04, 0x22, 0x4d, 0x18];
 const GZIP: &[u8] = &[0x1f, 0x8b];
+const ZSTD: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 const NEWC: &[u8] = b"070701";
+const MAX_RAMDISK_RAW: u64 = 256 << 20;
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 /// Where a recovery's ramdisk keeps its program, now and in older layouts.
 const RECOVERY_PROGRAMS: [&str; 2] = ["system/bin/recovery", "sbin/recovery"];
@@ -171,6 +174,11 @@ impl Layout {
             return Ok(Layout::whole(len));
         }
         let header = FileHeader::from_bytes(&start).context("read the sparse image's header")?;
+        ensure!(
+            header.block_size.get().is_multiple_of(4),
+            "sparse block size {} is not a multiple of 4",
+            header.block_size.get()
+        );
         let size = header.total_size();
         let (mut at, mut from) = (0u64, start.len() as u64);
         let mut runs = Vec::new();
@@ -181,8 +189,9 @@ impl Layout {
             let data = u64::from(chunk.total_size)
                 .checked_sub(raw.len() as u64)
                 .with_context(|| format!("chunk {k} says it is shorter than its header"))?;
-            from += raw.len() as u64;
-            ensure!(from + data <= len, "chunk {k} runs to byte {}, past the {len} the file holds", from + data);
+            from = from.checked_add(raw.len() as u64).with_context(|| format!("chunk {k} offset overflow"))?;
+            let end = from.checked_add(data).with_context(|| format!("chunk {k} size overflow"))?;
+            ensure!(end <= len, "chunk {k} runs to byte {end}, past the {len} the file holds");
             let out = match chunk.chunk_type {
                 ChunkType::Raw => {
                     let out = chunk.out_size(&header);
@@ -209,7 +218,7 @@ impl Layout {
                 }
             };
             at = at.checked_add(out).with_context(|| format!("chunk {k} takes the image past what a partition holds"))?;
-            from += data;
+            from = end;
             file.seek(SeekFrom::Start(from)).with_context(|| format!("seek past chunk {k}"))?;
         }
         ensure!(at == size, "the chunks make up {at} bytes of an image of {size}");
@@ -297,6 +306,23 @@ pub fn open<R: Read + Seek>(file: &mut R, len: u64) -> Result<Image> {
     Ok(Image { kind, layout })
 }
 
+fn boot_ramdisk_position(header: &Header) -> Result<u64> {
+    let page = header.page_size();
+    ensure!(page > 0 && page.is_power_of_two(), "invalid boot header page size {page}");
+    let page = u64::try_from(page).context("boot header page size overflow")?;
+    let kernel = u64::from(header.kernel_size())
+        .checked_next_multiple_of(page)
+        .context("boot header kernel size overflow")?;
+    page.checked_add(kernel).context("boot header ramdisk offset overflow")
+}
+
+fn strip_dot_slash(mut name: &str) -> &str {
+    while let Some(rest) = name.strip_prefix("./") {
+        name = rest;
+    }
+    name
+}
+
 /// What kind of image `file` holds, from `head`, its first [`HEAD`] bytes,
 /// and for a boot image its ramdisk.
 pub fn detect<R: Read + Seek>(file: &mut R, head: &[u8]) -> Result<ImageKind> {
@@ -306,7 +332,8 @@ pub fn detect<R: Read + Seek>(file: &mut R, head: &[u8]) -> Result<ImageKind> {
         let ramdisk = match header.ramdisk_size() {
             0 => Ramdisk::None,
             size => {
-                file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
+                let pos = boot_ramdisk_position(&header)?;
+                file.seek(SeekFrom::Start(pos)).context("seek to the ramdisk")?;
                 ramdisk(file.take(u64::from(size))).context("read the ramdisk")?
             }
         };
@@ -354,24 +381,46 @@ fn holds(packed: impl Read, wanted: impl Fn(&str) -> bool) -> Result<bool> {
 fn find<T>(packed: impl Read, wanted: impl Fn(&str) -> bool, take: impl FnOnce(&mut dyn Read) -> Result<T>) -> Result<Option<T>> {
     let mut packed = BufReader::new(packed);
     let start = packed.fill_buf().context("read the ramdisk's first bytes")?;
-    let mut rest: Box<dyn Read + '_> = if start.starts_with(LZ4_LEGACY) || start.starts_with(LZ4_FRAME) {
+    let decoded_lz4: Vec<u8>;
+    let rest: Box<dyn Read + '_> = if start.starts_with(LZ4_LEGACY) {
+        let mut raw = Vec::new();
+        packed.take(MAX_RAMDISK_RAW + 1).read_to_end(&mut raw).context("read the LZ4-legacy ramdisk")?;
+        ensure!(raw.len() as u64 <= MAX_RAMDISK_RAW, "ramdisk exceeds {MAX_RAMDISK_RAW} bytes");
+        decoded_lz4 = skyward_bootimg::unlz4_legacy(&raw).context("decompress the LZ4-legacy ramdisk")?;
+        Box::new(io::Cursor::new(&decoded_lz4))
+    } else if start.starts_with(LZ4_FRAME) {
         Box::new(lz4_flex::frame::FrameDecoder::new(packed))
     } else if start.starts_with(GZIP) {
         Box::new(flate2::bufread::MultiGzDecoder::new(packed))
+    } else if start.starts_with(ZSTD) {
+        Box::new(zstd::stream::read::Decoder::with_buffer(packed).context("initialize zstd ramdisk decoder")?)
     } else if start.starts_with(NEWC) {
         Box::new(packed)
     } else {
         bail!("a ramdisk packed in an unknown way, starting {:02x?}", &start[..start.len().min(4)]);
     };
+    let mut stream = BufReader::new(rest);
     loop {
-        let mut entry = cpio::NewcReader::new(rest).context("read a ramdisk entry")?;
+        let mut entry = cpio::NewcReader::new(stream).context("read a ramdisk entry")?;
         if entry.entry().is_trailer() {
-            return Ok(None);
+            stream = entry.finish().context("read past a ramdisk trailer")?;
+            loop {
+                let buf = stream.fill_buf().context("check for concatenated ramdisk")?;
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                let zeros = buf.iter().take_while(|&&b| b == 0).count();
+                if zeros == 0 {
+                    break;
+                }
+                stream.consume(zeros);
+            }
+            continue;
         }
-        if wanted(entry.entry().name().trim_start_matches("./")) {
+        if wanted(strip_dot_slash(entry.entry().name())) {
             return take(&mut entry).map(Some);
         }
-        rest = entry.finish().context("read past a ramdisk entry")?;
+        stream = entry.finish().context("read past a ramdisk entry")?;
     }
 }
 
@@ -394,15 +443,17 @@ pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
     if header.ramdisk_size() == 0 {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
+    let pos = boot_ramdisk_position(&header)?;
+    file.seek(SeekFrom::Start(pos)).context("seek to the ramdisk")?;
     let mut ramdisk = BufReader::new(file.take(u64::from(header.ramdisk_size())));
     let start = ramdisk.fill_buf().context("read the ramdisk's first bytes")?;
-    if ![LZ4_LEGACY, LZ4_FRAME, GZIP, NEWC].iter().any(|magic| start.starts_with(magic)) {
+    if ![LZ4_LEGACY, LZ4_FRAME, GZIP, ZSTD, NEWC].iter().any(|magic| start.starts_with(magic)) {
         return Ok(None);
     }
     let read = |entry: &mut dyn Read| {
         let mut config = Vec::new();
-        entry.read_to_end(&mut config).context("read the device configuration")?;
+        entry.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut config).context("read the device configuration")?;
+        ensure!(config.len() as u64 <= MAX_CONFIG_BYTES, "device configuration exceeds {MAX_CONFIG_BYTES} bytes");
         Ok(config)
     };
     find(ramdisk, |name| name == skyward_config::ramdisk::CONFIG, read).context("read the ramdisk")
@@ -619,49 +670,53 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
         image.seek(SeekFrom::Start(len - FOOTER_LEN)).context("seek to the image's end")?;
         image.read_exact(&mut end).context("read the image's end")?;
         if end.starts_with(FOOTER_MAGIC) {
-            runs.push(Run { at: len, len: size - len - FOOTER_LEN, source: Source::Fill([0; 4]) });
-            runs.push(Run { at: size - FOOTER_LEN, len: FOOTER_LEN, source: Source::File(len - FOOTER_LEN) });
-            runs.retain(|run| run.len != 0);
+            let body_len = len - FOOTER_LEN;
+            runs.clear();
+            if body_len > 0 {
+                runs.push(Run { at: 0, len: body_len, source: Source::File(0) });
+            }
+            runs.push(Run { at: body_len, len: size - len, source: Source::Fill([0; 4]) });
+            runs.push(Run { at: size - FOOTER_LEN, len: FOOTER_LEN, source: Source::File(body_len) });
         }
     }
-    let total = runs.iter().map(|run| run.len).sum::<u64>() * outs.len() as u64 * 2;
+    let per_device = runs.iter().try_fold(0u64, |acc, run| acc.checked_add(run.len)).context("image write size overflow")?;
+    let total = per_device
+        .checked_mul(outs.len() as u64)
+        .and_then(|n| n.checked_mul(2))
+        .context("total flash progress overflow")?;
 
     let mut buf = skyward_block::AlignedBuf::new(CHUNK);
-    let mut written = Sha256::new();
-    let mut done = 0;
-    for run in &runs {
-        match run.source {
-            Source::File(from) => {
-                image.seek(SeekFrom::Start(from)).with_context(|| format!("seek to {from} in the image"))?;
+    let mut done = 0u64;
+    // Flash and read-back verify each target device sequentially so a transfer
+    // or media failure on the first slot leaves the second slot untouched.
+    for (path, f, _) in &mut outs {
+        let mut written = Sha256::new();
+        for run in &runs {
+            match run.source {
+                Source::File(from) => {
+                    image.seek(SeekFrom::Start(from)).with_context(|| format!("seek to {from} in the image"))?;
+                }
+                // A run starts on a block and a chunk is whole patterns long,
+                // so every chunk of it starts the pattern anew.
+                Source::Fill(pattern) => buf.chunks_exact_mut(pattern.len()).for_each(|four| four.copy_from_slice(&pattern)),
             }
-            // A run starts on a block and a chunk is whole patterns long,
-            // so every chunk of it starts the pattern anew.
-            Source::Fill(pattern) => buf.chunks_exact_mut(pattern.len()).for_each(|four| four.copy_from_slice(&pattern)),
-        }
-        for (path, f, _) in &mut outs {
             f.seek(SeekFrom::Start(run.at)).with_context(|| format!("seek to {} in {}", run.at, path.display()))?;
-        }
-        let mut left = run.len;
-        while left > 0 {
-            let n = left.min(CHUNK as u64) as usize;
-            if let Source::File(_) = run.source {
-                image.read_exact(&mut buf[..n]).context("read the image")?;
-            }
-            written.update(&buf[..n]);
-            for (path, f, _) in &mut outs {
+            let mut left = run.len;
+            while left > 0 {
+                let n = left.min(CHUNK as u64) as usize;
+                if let Source::File(_) = run.source {
+                    image.read_exact(&mut buf[..n]).context("read the image")?;
+                }
+                written.update(&buf[..n]);
                 f.write_all(&buf[..n]).with_context(|| format!("write {}", path.display()))?;
                 done += n as u64;
                 progress(done, total);
+                left -= n as u64;
             }
-            left -= n as u64;
         }
-    }
-    let written = written.finalize();
-    for (path, f, _) in &mut outs {
+        let written = written.finalize();
         f.sync_all().with_context(|| format!("flush {}", path.display()))?;
         drop_cache(f).with_context(|| format!("drop the cached pages of {}", path.display()))?;
-    }
-    for (path, f, _) in &mut outs {
         let mut back = Sha256::new();
         for run in &runs {
             f.seek(SeekFrom::Start(run.at)).with_context(|| format!("seek to {} in {}", run.at, path.display()))?;
@@ -1183,9 +1238,55 @@ mod tests {
         image.extend_from_slice(&footer);
         flash_all(&image, &slots).unwrap();
         let got = std::fs::read(&slots[0]).unwrap();
-        assert_eq!(&got[..image.len()], &image[..]);
-        assert!(got[image.len()..size - 64].iter().all(|&b| b == 0));
+        let body = image.len() - FOOTER_LEN as usize;
+        assert_eq!(&got[..body], &image[..body]);
+        assert!(got[body..size - 64].iter().all(|&b| b == 0));
         assert_eq!(&got[size - 64..], &footer[..]);
+    }
+
+    #[test]
+    fn a_signed_image_with_less_than_64_bytes_slack_moves_its_footer_without_underflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = vec![0x11u8; 4096 - 64];
+        let mut footer = b"AVBf".to_vec();
+        footer.resize(FOOTER_LEN as usize, 0x22);
+        image.extend_from_slice(&footer);
+        let size = image.len() + 32;
+        let slots = [partition(dir.path(), "boot_a", size)];
+        flash_all(&image, &slots).unwrap();
+        let got = std::fs::read(&slots[0]).unwrap();
+        assert_eq!(&got[..4032], &image[..4032]);
+        assert!(got[4032..size - 64].iter().all(|&b| b == 0));
+        assert_eq!(&got[size - 64..], &footer[..]);
+    }
+
+    #[test]
+    fn malformed_v0_page_size_zero_sparse_block_size_and_zstd_ramdisk_are_handled() {
+        // Crafted v0 boot header with page_size == 0 must return Err, not divide by zero.
+        let mut v0 = vec![0u8; 4096];
+        v0[..8].copy_from_slice(BOOT_MAGIC);
+        v0[16..20].copy_from_slice(&128u32.to_le_bytes()); // ramdisk_size = 128
+        // page_size at offset 36 is 0.
+        assert!(kind_of(&v0).is_err());
+        assert!(device_config(&mut Cursor::new(&v0)).is_err());
+
+        // Sparse block_size not a multiple of 4 must be rejected.
+        let mut bad_sparse = FileHeader {
+            block_size: std::num::NonZeroU32::new(5).unwrap(),
+            blocks: 1,
+            chunks: 1,
+            checksum: 0,
+        }
+        .to_bytes()
+        .to_vec();
+        bad_sparse.extend_from_slice(&ChunkHeader { chunk_type: ChunkType::Fill, chunk_size: 1, total_size: 16 }.to_bytes());
+        bad_sparse.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(Layout::read(&mut Cursor::new(&bad_sparse), bad_sparse.len() as u64).is_err());
+
+        // Zstd-compressed boot ramdisk is recognized.
+        let rec = archive(&["init", "system/bin/recovery"]);
+        let zst = zstd::encode_all(Cursor::new(&rec), 1).unwrap();
+        assert_eq!(kind_of(&boot_image(4096, &zst)).unwrap(), ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery });
     }
 
     #[test]

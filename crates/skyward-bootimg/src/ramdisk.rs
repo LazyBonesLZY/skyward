@@ -1,11 +1,12 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cpio::{NewcBuilder, NewcReader};
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// One cpio entry with the metadata the kernel restores when it unpacks the
@@ -21,6 +22,7 @@ pub struct Entry {
     pub dev: (u32, u32),
     pub rdev: (u32, u32),
     pub data: Vec<u8>,
+    pub(crate) ino: Option<u32>,
 }
 
 const S_IFMT: u32 = 0o170000;
@@ -48,34 +50,71 @@ pub struct Ramdisk {
     pub entries: Vec<Entry>,
 }
 
+/// Maximum uncompressed ramdisk size accepted during decoding (512 MiB).
+const MAX_DECOMPRESSED_RAMDISK: usize = 512 << 20;
+/// Maximum initial per-entry preallocation before reading from an archive.
+const MAX_ENTRY_PREALLOC: usize = 1 << 20;
+
 impl Ramdisk {
-    /// Unpack an LZ4 (legacy framing) compressed newc archive, as Android
-    /// boot images carry.
+    /// Unpack an LZ4 (legacy or standard framing) compressed newc archive, as
+    /// Android boot images carry.
     pub fn decode(compressed: &[u8]) -> Result<Self> {
-        let mut cpio = Vec::new();
-        lz4_flex::frame::FrameDecoder::new(compressed).read_to_end(&mut cpio).context("lz4 decode")?;
+        let cpio = if compressed.starts_with(&LZ4_LEGACY_MAGIC.to_le_bytes()) {
+            unlz4_legacy(compressed).context("lz4 legacy decode")?
+        } else {
+            let mut cpio = Vec::new();
+            let limit = MAX_DECOMPRESSED_RAMDISK as u64;
+            lz4_flex::frame::FrameDecoder::new(compressed)
+                .take(limit + 1)
+                .read_to_end(&mut cpio)
+                .context("lz4 decode")?;
+            ensure!(
+                cpio.len() <= MAX_DECOMPRESSED_RAMDISK,
+                "decompressed ramdisk exceeds {MAX_DECOMPRESSED_RAMDISK} bytes"
+            );
+            cpio
+        };
+        Self::decode_cpio(&cpio)
+    }
+
+    /// Unpack one or more concatenated uncompressed SVR4 `newc` cpio archives.
+    pub fn decode_cpio(cpio: &[u8]) -> Result<Self> {
         let mut entries = Vec::new();
-        let mut rest = Cursor::new(cpio.as_slice());
-        loop {
-            let mut r = NewcReader::new(rest).context("cpio entry")?;
-            if r.entry().is_trailer() {
+        let mut pos = 0usize;
+        while pos < cpio.len() {
+            while pos < cpio.len() && cpio[pos] == 0 {
+                pos += 1;
+            }
+            if pos == cpio.len() {
                 break;
             }
-            let e = r.entry();
-            let mut entry = Entry {
-                name: e.name().to_string(),
-                mode: e.mode(),
-                uid: e.uid(),
-                gid: e.gid(),
-                mtime: e.mtime(),
-                nlink: e.nlink(),
-                dev: (e.dev_major(), e.dev_minor()),
-                rdev: (e.rdev_major(), e.rdev_minor()),
-                data: Vec::with_capacity(e.file_size() as usize),
-            };
-            r.read_to_end(&mut entry.data).with_context(|| format!("cpio data of {}", entry.name))?;
-            entries.push(entry);
-            rest = r.finish().context("cpio entry end")?;
+            let mut rest = Cursor::new(&cpio[pos..]);
+            loop {
+                let mut r = NewcReader::new(rest).context("cpio entry")?;
+                if r.entry().is_trailer() {
+                    rest = r.finish().context("cpio trailer end")?;
+                    pos += rest.position() as usize;
+                    break;
+                }
+                let e = r.entry();
+                let prealloc = (e.file_size() as usize).min(MAX_ENTRY_PREALLOC);
+                let mut entry = Entry {
+                    name: e.name().to_string(),
+                    mode: e.mode(),
+                    uid: e.uid(),
+                    gid: e.gid(),
+                    mtime: e.mtime(),
+                    nlink: e.nlink(),
+                    dev: (e.dev_major(), e.dev_minor()),
+                    rdev: (e.rdev_major(), e.rdev_minor()),
+                    data: Vec::with_capacity(prealloc),
+                    ino: Some(e.ino()),
+                };
+                r.read_to_end(&mut entry.data)
+                    .with_context(|| format!("cpio data of {}", entry.name))?;
+                entries.push(entry);
+                rest = r.finish().context("cpio entry end")?;
+            }
         }
         Ok(Ramdisk { entries })
     }
@@ -90,10 +129,28 @@ impl Ramdisk {
     /// Pack as a newc archive, uncompressed.
     pub fn archive(&self) -> Result<Vec<u8>> {
         let mut cpio = Vec::new();
-        for (ino, e) in self.entries.iter().enumerate() {
+        let mut next_ino = 300_000u32;
+        let mut hardlinks: HashMap<((u32, u32), u32), u32> = HashMap::new();
+        for e in &self.entries {
             let size = u32::try_from(e.data.len()).with_context(|| format!("{} is too large", e.name))?;
+            let ino = if e.nlink > 1
+                && let Some(orig) = e.ino
+            {
+                if let Some(&mapped) = hardlinks.get(&(e.dev, orig)) {
+                    mapped
+                } else {
+                    let assigned = next_ino;
+                    next_ino = next_ino.checked_add(1).context("too many cpio entries")?;
+                    hardlinks.insert((e.dev, orig), assigned);
+                    assigned
+                }
+            } else {
+                let assigned = next_ino;
+                next_ino = next_ino.checked_add(1).context("too many cpio entries")?;
+                assigned
+            };
             let mut w = NewcBuilder::new(&e.name)
-                .ino(300_000 + ino as u32)
+                .ino(ino)
                 .mode(e.mode)
                 .uid(e.uid)
                 .gid(e.gid)
@@ -123,13 +180,17 @@ impl Ramdisk {
     /// made anew, where the kernel writes over it, so that a program
     /// running from that file is left alone.
     pub fn unpack(&self, root: &Path) -> Result<()> {
+        let mut dirs = Vec::new();
         for e in &self.entries {
-            let path = root.join(&e.name);
+            let rel = safe_rel_path(&e.name)?;
+            let path = checked_target(root, &rel)?;
             unpack(e, &path).with_context(|| format!("unpack {}", path.display()))?;
+            if e.is_dir() {
+                dirs.push((path, e.mtime));
+            }
         }
-        for e in self.entries.iter().filter(|e| e.is_dir()) {
-            let path = root.join(&e.name);
-            set_time(&path, e.mtime).with_context(|| format!("unpack {}", path.display()))?;
+        for (path, mtime) in dirs {
+            set_time(&path, mtime).with_context(|| format!("unpack {}", path.display()))?;
         }
         Ok(())
     }
@@ -175,10 +236,18 @@ impl Ramdisk {
     }
 
     fn insert(&mut self, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+        ensure!(
+            !name.is_empty() && !name.starts_with('/') && !name.ends_with('/'),
+            "invalid ramdisk entry path {name:?}"
+        );
+        let parts: Vec<&str> = name.split('/').collect();
+        ensure!(
+            parts.iter().all(|part| !part.is_empty() && *part != "." && *part != ".."),
+            "invalid ramdisk entry path {name:?}"
+        );
         if self.find(name).is_some() {
             bail!("{name} is already in the ramdisk");
         }
-        let parts: Vec<&str> = name.split('/').collect();
         let mut parent = String::new();
         for part in &parts[..parts.len() - 1] {
             if !parent.is_empty() {
@@ -198,7 +267,45 @@ impl Ramdisk {
 
 fn root_entry(name: &str, mode: u32, data: Vec<u8>) -> Entry {
     let nlink = if mode & S_IFMT == S_IFDIR { 2 } else { 1 };
-    Entry { name: name.to_string(), mode, uid: 0, gid: 0, mtime: 0, nlink, dev: (0, 0), rdev: (0, 0), data }
+    Entry { name: name.to_string(), mode, uid: 0, gid: 0, mtime: 0, nlink, dev: (0, 0), rdev: (0, 0), data, ino: None }
+}
+
+/// Validate a cpio entry name is strictly relative under `root` (rejecting
+/// absolute paths, `..`, empty names, and bare `.`).
+fn safe_rel_path(name: &str) -> Result<PathBuf> {
+    let stripped = name.trim_start_matches("./");
+    ensure!(!stripped.is_empty() && !stripped.starts_with('/'), "unsafe ramdisk path {name:?}");
+    let mut rel = PathBuf::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Normal(part) => rel.push(part),
+            _ => bail!("unsafe ramdisk path {name:?}"),
+        }
+    }
+    ensure!(!rel.as_os_str().is_empty(), "unsafe ramdisk path {name:?}");
+    Ok(rel)
+}
+
+/// Resolve `root.join(rel)` while verifying no existing ancestor component is
+/// a symlink that would escape `root`.
+fn checked_target(root: &Path, rel: &Path) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for comp in &comps[..comps.len().saturating_sub(1)] {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to traverse symlink parent {}", cur.display());
+            }
+            Ok(meta) if !meta.is_dir() => {
+                bail!("parent {} is not a directory", cur.display());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("inspect parent {}", cur.display())),
+        }
+    }
+    Ok(root.join(rel))
 }
 
 fn c_path(path: &Path) -> Result<CString> {
@@ -266,6 +373,8 @@ const LZ4_LEGACY_MAGIC: u32 = 0x184C_2102;
 /// The most a block of the legacy framing unpacks to; the kernel unpacks no
 /// more of one.
 const LZ4_LEGACY_BLOCK: usize = 8 << 20;
+/// Worst-case LZ4 compressed size for an 8 MiB block (`LZ4_COMPRESSBOUND`).
+const LZ4_LEGACY_MAX_COMPRESSED: usize = LZ4_LEGACY_BLOCK + LZ4_LEGACY_BLOCK / 255 + 16;
 
 /// `input` compressed in LZ4's legacy framing, the one the kernel's initramfs
 /// unpacker reads: the magic number, then each 8 MiB of `input` as one LZ4
@@ -284,21 +393,81 @@ pub fn lz4_legacy(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Decompress one or more concatenated LZ4 legacy-framed streams (matching
+/// Linux `lib/decompress_unlz4.c`), supporting incompressible 8 MiB blocks up
+/// to `LZ4_COMPRESSBOUND(8 MiB)` and optional zero padding between/after
+/// streams.
+pub fn unlz4_legacy(input: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        input.len() >= 4 && u32::from_le_bytes(input[..4].try_into().unwrap()) == LZ4_LEGACY_MAGIC,
+        "input does not start with LZ4 legacy magic"
+    );
+    let mut out = Vec::new();
+    let mut pos = 4usize;
+    while pos < input.len() {
+        let word_bytes = input
+            .get(pos..pos + 4)
+            .with_context(|| format!("truncated LZ4 legacy block length at offset {pos}"))?;
+        let word = u32::from_le_bytes(word_bytes.try_into().unwrap());
+        pos += 4;
+        if word == LZ4_LEGACY_MAGIC {
+            continue;
+        }
+        if word == 0 {
+            while pos < input.len() && input[pos] == 0 {
+                pos += 1;
+            }
+            if pos == input.len() {
+                break;
+            }
+            ensure!(
+                input.get(pos..pos + 4) == Some(&LZ4_LEGACY_MAGIC.to_le_bytes()),
+                "unexpected trailing bytes after LZ4 legacy zero padding at offset {pos}"
+            );
+            pos += 4;
+            continue;
+        }
+        let block_len = word as usize;
+        ensure!(
+            block_len <= LZ4_LEGACY_MAX_COMPRESSED,
+            "LZ4 legacy block length {block_len} exceeds maximum {LZ4_LEGACY_MAX_COMPRESSED}"
+        );
+        let end = pos
+            .checked_add(block_len)
+            .filter(|&e| e <= input.len())
+            .with_context(|| format!("truncated LZ4 legacy block of {block_len} bytes at offset {pos}"))?;
+        let block = lz4_flex::block::decompress(&input[pos..end], LZ4_LEGACY_BLOCK)
+            .with_context(|| format!("decompress LZ4 legacy block at offset {pos}"))?;
+        let new_len = out
+            .len()
+            .checked_add(block.len())
+            .filter(|&n| n <= MAX_DECOMPRESSED_RAMDISK)
+            .with_context(|| format!("decompressed ramdisk exceeds {MAX_DECOMPRESSED_RAMDISK} bytes"))?;
+        out.reserve(new_len - out.len());
+        out.extend_from_slice(&block);
+        pos = end;
+    }
+    Ok(out)
+}
+
 fn lz4_tool(input: &[u8]) -> Result<Vec<u8>> {
     let mut child = Command::new("lz4")
         .args(["-l", "-12", "--favor-decSpeed", "-c"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .context("run lz4 (install it, e.g. `brew install lz4`)")?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let input = input.to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let out = child.wait_with_output().context("lz4")?;
-    writer.join().expect("lz4 writer thread").context("feed lz4")?;
+    let wrote = writer.join().expect("lz4 writer thread");
     if !out.status.success() {
-        bail!("lz4 exited with {}", out.status);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("lz4 exited with {}: {}", out.status, stderr.trim());
     }
+    wrote.context("feed lz4")?;
     Ok(out.stdout)
 }
 
@@ -320,6 +489,7 @@ mod tests {
             dev: (0, 0),
             rdev: (5, 1),
             data: Vec::new(),
+            ino: None,
         });
         let back = Ramdisk::decode(&rd.encode().unwrap()).unwrap();
         let names: Vec<&str> = back.entries.iter().map(|e| e.name.as_str()).collect();
@@ -383,7 +553,7 @@ mod tests {
     /// An entry owned by whoever runs the tests, who can give it that owner.
     fn mine(name: &str, mode: u32, data: &[u8]) -> Entry {
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        Entry { name: name.into(), mode, uid, gid, mtime: 1_500_000_000, nlink: 1, dev: (0, 0), rdev: (0, 0), data: data.to_vec() }
+        Entry { name: name.into(), mode, uid, gid, mtime: 1_500_000_000, nlink: 1, dev: (0, 0), rdev: (0, 0), data: data.to_vec(), ino: None }
     }
 
     #[test]
@@ -453,6 +623,7 @@ mod tests {
             dev: (0, 0),
             rdev: (0, 0),
             data: b"ziptool".to_vec(),
+            ino: None,
         });
         let count = rd.entries.len();
         rd.link("system/bin/unzip", "recovery").unwrap();
@@ -461,5 +632,93 @@ mod tests {
         assert_eq!((unzip.data.as_slice(), unzip.mode, unzip.gid), (b"recovery".as_slice(), S_IFLNK | 0o755, 2000));
         assert_eq!(back.entries.len(), count, "no second entry of the name");
         assert!(back.find("system/bin/ziptool").is_some(), "what it pointed to stays");
+    }
+
+    #[test]
+    fn unlz4_legacy_handles_incompressible_8mib_and_concatenated_streams() {
+        // Pseudo-random incompressible 8 MiB block whose LZ4-compressed size exceeds 8 MiB.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let incompressible: Vec<u8> = (0..LZ4_LEGACY_BLOCK)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let packed = lz4_legacy(&incompressible);
+        let block_len = u32::from_le_bytes(packed[4..8].try_into().unwrap()) as usize;
+        assert!(block_len > LZ4_LEGACY_BLOCK, "block expanded past 8 MiB: {block_len}");
+        assert_eq!(unlz4_legacy(&packed).unwrap(), incompressible);
+
+        // Concatenated LZ4 legacy streams + concatenated CPIO archives.
+        let mut a = Ramdisk { entries: Vec::new() };
+        a.add("lib/modules/ufs.ko", 0o644, b"mod".to_vec()).unwrap();
+        let mut b = Ramdisk { entries: Vec::new() };
+        b.add("init", 0o755, b"init-bin".to_vec()).unwrap();
+        let joined_lz4 = [lz4_legacy(&a.archive().unwrap()), vec![0, 0, 0, 0], lz4_legacy(&b.archive().unwrap())].concat();
+        let decoded = Ramdisk::decode(&joined_lz4).unwrap();
+        assert_eq!(decoded.find("lib/modules/ufs.ko").unwrap().data, b"mod");
+        assert_eq!(decoded.find("init").unwrap().data, b"init-bin");
+
+        let joined_cpio = [a.archive().unwrap(), vec![0, 0, 0, 0], b.archive().unwrap()].concat();
+        let decoded_cpio = Ramdisk::decode_cpio(&joined_cpio).unwrap();
+        assert_eq!(decoded_cpio.find("lib/modules/ufs.ko").unwrap().data, b"mod");
+        assert_eq!(decoded_cpio.find("init").unwrap().data, b"init-bin");
+    }
+
+    #[test]
+    fn hardlinks_preserve_shared_inode_on_round_trip() {
+        let mut cpio = Vec::new();
+        // SVR4 newc hardlinks: first link has file_size 0, second carries data, both share ino 42.
+        NewcBuilder::new("bin/a").ino(42).mode(S_IFREG | 0o755).nlink(2).write(&mut cpio, 0).finish().unwrap();
+        let mut w = NewcBuilder::new("bin/b").ino(42).mode(S_IFREG | 0o755).nlink(2).write(&mut cpio, 5);
+        w.write_all(b"hello").unwrap();
+        w.finish().unwrap();
+        cpio::newc::trailer(&mut cpio).unwrap();
+
+        let rd = Ramdisk::decode_cpio(&cpio).unwrap();
+        let repacked = rd.archive().unwrap();
+        let mut cur = Cursor::new(repacked.as_slice());
+        let r1 = NewcReader::new(cur).unwrap();
+        let ino1 = r1.entry().ino();
+        cur = r1.finish().unwrap();
+        let r2 = NewcReader::new(cur).unwrap();
+        let ino2 = r2.entry().ino();
+        assert_eq!(ino1, ino2, "hardlinks must keep the same inode");
+    }
+
+    #[test]
+    fn malformed_cpio_huge_file_size_does_not_oom() {
+        // Craft a minimal valid-looking 110-byte newc header claiming file_size = 0xFFFF_FFFF.
+        let header = b"07070100000001000081a400000000000000000000000100000000ffffffff000000000000000000000000000000000000000500000000test\0\0\0";
+        assert!(Ramdisk::decode_cpio(header).is_err());
+    }
+
+    #[test]
+    fn unpack_rejects_cpio_slip_and_symlink_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+
+        for bad in ["/etc/evil", "../outside/evil", "a/../../outside/evil", ".", ""] {
+            let rd = Ramdisk { entries: vec![mine(bad, S_IFREG | 0o644, b"x")] };
+            assert!(rd.unpack(&root).is_err(), "{bad:?} must be rejected");
+        }
+        let rd = Ramdisk {
+            entries: vec![
+                mine("escape", S_IFLNK | 0o777, outside.to_str().unwrap().as_bytes()),
+                mine("escape/pwned", S_IFREG | 0o644, b"x"),
+            ],
+        };
+        assert!(rd.unpack(&root).is_err(), "symlink traversal must be rejected");
+        assert!(!outside.join("pwned").exists());
+
+        let mut rd2 = Ramdisk { entries: Vec::new() };
+        assert!(rd2.add("/leading", 0o644, Vec::new()).is_err());
+        assert!(rd2.add("a//b", 0o644, Vec::new()).is_err());
+        assert!(rd2.add("a/../b", 0o644, Vec::new()).is_err());
     }
 }

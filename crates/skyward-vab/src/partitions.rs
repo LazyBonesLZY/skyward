@@ -2,8 +2,9 @@ use crate::snapshots::{self, Merge, SnapshotStatus, Snapshots};
 use crate::{snapshot_state, MergeStatus, Slot, SnapshotState, METADATA};
 use anyhow::{ensure, Context, Result};
 use skyward_block::{devnum, dm, mount, BY_NAME};
-use skyward_lp::{Extent, Metadata, Partition, ATTR_DISABLED};
+use skyward_lp::{Extent, Metadata, Partition, ATTR_DISABLED, HEADER_FLAG_VIRTUAL_AB_DEVICE};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// A logical partition of super, mapped and mounted read-only.
@@ -298,6 +299,18 @@ pub fn remake(slot: Slot, base_name: &str, bytes: u64) -> Result<Remade> {
     remake_on(&super_device(), slot, base_name, bytes)
 }
 
+/// Which metadata slots receive an updated LP table when resizing a
+/// partition in `slot`: Virtual A/B devices keep independent per-slot
+/// tables (`_a` in slot 0, `_b` in slot 1), so only `slot` is updated;
+/// non-VAB devices keep a shared table across both slots.
+fn metadata_write_slots(md: &Metadata, slot: Slot) -> Vec<u32> {
+    if md.header_flags & HEADER_FLAG_VIRTUAL_AB_DEVICE != 0 {
+        vec![slot.number()]
+    } else {
+        vec![Slot::A.number(), Slot::B.number()]
+    }
+}
+
 fn remake_on(super_dev: &Path, slot: Slot, base_name: &str, bytes: u64) -> Result<Remade> {
     let mut md = skyward_lp::read(super_dev, slot.number())?;
     let name = format!("{base_name}{}", slot.suffix());
@@ -310,7 +323,8 @@ fn remake_on(super_dev: &Path, slot: Slot, base_name: &str, bytes: u64) -> Resul
     md.resize(&name, bytes)?;
     let p = md.partition(&name).expect("resizing keeps the partition");
     if p.extents != before {
-        skyward_lp::write(super_dev, &md, &[Slot::A.number(), Slot::B.number()])?;
+        let write_slots = metadata_write_slots(&md, slot);
+        skyward_lp::write(super_dev, &md, &write_slots)?;
     }
     let table = targets(p, &block_devices(&md, super_dev)?);
     let (device, held) = match mapped {
@@ -378,15 +392,36 @@ fn map_writable(p: &Partition, table: Vec<dm::Target>, maps: &mut SlotMaps) -> R
 }
 
 /// Undo [`map_slot`]: remove the mappings it made, and make those it made
-/// writable read-only again.
+/// writable read-only again. Attempts every step even if an earlier one fails.
 pub fn unmap_slot(maps: &SlotMaps) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
     for name in &maps.made {
-        dm::remove(name)?;
+        if let Err(e) = dm::remove(name)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
     }
     for (name, table) in &maps.opened {
-        dm::reload(name, table, true)?;
+        if let Err(e) = dm::reload(name, table, true)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Mount an already-mapped device without unmapping it on error (for active
+/// merging snapshots that must remain mapped even if mounting fails).
+fn mount_existing(p: &Partition, device: PathBuf, slot: Slot) -> Result<Mounted> {
+    let mount_point = mount_point(base(p, slot));
+    fs::create_dir_all(&mount_point).with_context(|| format!("create {}", mount_point.display()))?;
+    let filesystem = mount::mount_ro_over(&device, &mount_point).with_context(|| format!("mount {}", p.name))?.to_string();
+    Ok(Mounted { partition: p.name.clone(), device, mount_point, filesystem })
 }
 
 /// Map and mount one of the slot's logical partitions read-only by its base
@@ -408,7 +443,7 @@ pub fn mount_one(slot: Slot, base_name: &str) -> Result<Mounted> {
         _ => None,
     };
     match status {
-        Some(_) if dm::status(&name)?.is_some() => mount_mapped(p, Path::new("/dev/block").join(dm_node(&name)?), slot),
+        Some(_) if dm::status(&name)?.is_some() => mount_existing(p, Path::new("/dev/block").join(dm_node(&name)?), slot),
         Some((s, status)) => mount_snapshot(s, &md, &devices, p, &status, slot),
         None => map_and_mount(p, &devices, slot),
     }
@@ -458,13 +493,22 @@ pub fn mounted_partitions(slot: Slot) -> Result<Vec<Mounted>> {
         let node = entry.file_name().to_string_lossy().into_owned();
         let Some(minor) = node.strip_prefix("dm-") else { continue };
         let name_file = entry.path().join("dm/name");
-        let name = fs::read_to_string(&name_file).with_context(|| format!("read {}", name_file.display()))?;
+        let name = match fs::read_to_string(&name_file) {
+            Ok(name) => name,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", name_file.display())),
+        };
         let name = name.trim();
         let Some(base) = name.strip_suffix(slot.suffix()) else { continue };
         let device = Path::new("/dev/block").join(&node);
         let mount_point = mount_point(base);
         let Some(shown) = mount::visible(&mount_point)? else { continue };
-        if shown.device != devnum(&device)? {
+        let dev = match devnum(&device) {
+            Ok(dev) => dev,
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::NotFound) => continue,
+            Err(e) => return Err(e),
+        };
+        if shown.device != dev {
             continue;
         }
         let m = Mounted { partition: name.to_string(), device, mount_point, filesystem: shown.filesystem };
@@ -505,6 +549,42 @@ pub fn unmount_partitions(slot: Slot) -> Result<()> {
         mount::umount(metadata)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn vab_resizing_slot_b_updates_only_slot_b_and_preserves_slot_a() {
+        let fixture = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../skyward-lp/tests/ishtar-super-metadata.bin"));
+        let super_copy = std::env::temp_dir().join(format!("skyward-vab-remake-{}.img", std::process::id()));
+        fs::copy(fixture, &super_copy).unwrap();
+        let slot_a_before = skyward_lp::read(&super_copy, Slot::A.number()).unwrap();
+        let mut slot_b = skyward_lp::read(&super_copy, Slot::B.number()).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&super_copy)
+            .unwrap()
+            .set_len(slot_b.block_devices[0].size)
+            .unwrap();
+
+        assert_eq!(metadata_write_slots(&slot_b, Slot::B), [Slot::B.number()]);
+        slot_b.resize("odm_b", 1_073_741_824).unwrap();
+        let write_slots = metadata_write_slots(&slot_b, Slot::B);
+        skyward_lp::write(&super_copy, &slot_b, &write_slots).unwrap();
+
+        let slot_a_after = skyward_lp::read(&super_copy, Slot::A.number()).unwrap();
+        let slot_b_after = skyward_lp::read(&super_copy, Slot::B.number()).unwrap();
+        fs::remove_file(&super_copy).unwrap();
+
+        assert_eq!(slot_a_after, slot_a_before, "Slot A metadata must stay intact on VAB");
+        assert_eq!(slot_b_after.partition("odm_b").unwrap().bytes(), 1_073_741_824);
+
+        let mut non_vab = slot_b_after;
+        non_vab.header_flags &= !HEADER_FLAG_VIRTUAL_AB_DEVICE;
+        assert_eq!(metadata_write_slots(&non_vab, Slot::B), [Slot::A.number(), Slot::B.number()]);
+    }
 }
 
 #[cfg(all(test, target_os = "android"))]
@@ -575,9 +655,10 @@ mod tests {
         assert_eq!(read_at(&device, sector * 512, small.len()), small, "what is written to it lies where its first extent is");
         settle(&remade).unwrap();
         assert!(dm::status(&name).unwrap().is_none(), "a mapping made for the image goes with it");
-        for number in [0, 1] {
+        let expected_slots = metadata_write_slots(&md, slot);
+        for number in expected_slots {
             let written = skyward_lp::read(&device, number).unwrap();
-            assert_eq!(written.partition(&name).unwrap().bytes(), 8 << 20, "both slots read the new size");
+            assert_eq!(written.partition(&name).unwrap().bytes(), 8 << 20, "updated slot reads the new size");
         }
 
         // Larger again, while something holds the mapping it had: the

@@ -6,7 +6,7 @@
 
 use crate::image::{self, Image};
 use crate::Refusal;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use zip::{CompressionMethod, ZipArchive};
@@ -114,10 +114,16 @@ fn update<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Update> {
     Ok(Update { payload_offset, payload_size: payload.size(), properties, metadata })
 }
 
+const MAX_METADATA_BYTES: u64 = 4 << 20;
+
 fn text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<String> {
-    let mut entry = zip.by_name(name).with_context(|| format!("open {name}"))?;
+    let entry = zip.by_name(name).with_context(|| format!("open {name}"))?;
     let mut s = String::new();
-    entry.read_to_string(&mut s).with_context(|| format!("read {name}"))?;
+    entry
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_string(&mut s)
+        .with_context(|| format!("read {name}"))?;
+    ensure!(s.len() as u64 <= MAX_METADATA_BYTES, "{name} exceeds {MAX_METADATA_BYTES} bytes");
     Ok(s)
 }
 
@@ -182,7 +188,7 @@ pub fn check(update: &Update, phone: &Phone) -> Result<(), Refusal> {
 
 /// Whether `name` is one of the `|`-separated names in `list`.
 fn listed(name: &str, list: &str) -> bool {
-    list.split('|').any(|n| n.trim() == name)
+    !name.is_empty() && list.split('|').map(str::trim).any(|n| !n.is_empty() && n == name)
 }
 
 #[cfg(test)]
@@ -270,6 +276,9 @@ METADATA_SIZE=1024
         assert_eq!(check(&update_with(&listed, PROPERTIES_TEXT), &phone()), Ok(()));
         let serial = format!("{METADATA_TEXT}serialno=abc|def\n");
         assert_eq!(check(&update_with(&serial, PROPERTIES_TEXT), &phone()), Err(Refusal::OtherSerial));
+        let empty_serial = Phone { serial: String::new(), ..phone() };
+        let trailing_pipe = format!("{METADATA_TEXT}serialno=abc|\n");
+        assert_eq!(check(&update_with(&trailing_pipe, PROPERTIES_TEXT), &empty_serial), Err(Refusal::OtherSerial));
         let ours = format!("{METADATA_TEXT}serialno=abc|2674dc3e\n");
         assert_eq!(check(&update_with(&ours, PROPERTIES_TEXT), &phone()), Ok(()));
         let block = METADATA_TEXT.replace("ota-type=AB", "ota-type=BLOCK");

@@ -30,7 +30,11 @@ pub enum Request {
 pub fn parse(line: &str) -> Option<Request> {
     let line = line.trim_end_matches(['\r', '\n']);
     let (command, args) = line.split_once(' ').unwrap_or((line, ""));
-    let numbers = || args.split_whitespace().map(|n| n.parse::<f32>().ok()).collect::<Option<Vec<f32>>>();
+    let numbers = || {
+        args.split_whitespace()
+            .map(|n| n.parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect::<Option<Vec<f32>>>()
+    };
     match command {
         "progress" => match numbers()?.as_slice() {
             [share, seconds] => Some(Request::Progress { share: *share, seconds: *seconds }),
@@ -121,6 +125,8 @@ mod tests {
     fn what_does_not_read_asks_for_nothing() {
         assert_eq!(parse("progress 0.5"), None);
         assert_eq!(parse("progress half 10"), None);
+        assert_eq!(parse("progress NaN 10"), None);
+        assert_eq!(parse("set_progress inf"), None);
         assert_eq!(parse("set_progress"), None);
         assert_eq!(parse("set_progress 0.1 0.2"), None);
         assert_eq!(parse("reboot_now"), None);
