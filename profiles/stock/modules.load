@@ -6,6 +6,7 @@ pmic_glink
 qseecom-mod
 smcinvoke_mod
 hdcp_qseecom
+gpi
 i2c-msm-geni
 repeater
 repeater-i2c-eusb2
@@ -16,7 +17,6 @@ redriver
 dwc3-msm
 panel_event_notifier
 msm_drm
-gpi
 spi-msm-geni
 xiaomi_touch
 goodix_core

@@ -28,6 +28,7 @@ sources = ["vendor_dlkm", "vendor", "system_dlkm"]
 load = [
     "msm_dma_iommu_mapping",
     "spmi-pmic-arb",
+    "qti-regmap-debugfs",
     # The PMIC creates the GPIO provider for Volume Up and the PON parent
     # for the Power and Volume Down input devices.
     "qcom-spmi-pmic",
@@ -84,15 +85,14 @@ load = [
     "altmode-glink",
     "secure_buffer",
     "mem_buf_dev",
-    "smcinvoke_dlkm",
     # qseecomd waits for /dev/qseecom before starting the key services.
     "qseecom_dlkm",
+    "smcinvoke_dlkm",
     "hdcp_qseecom_dlkm",
     "drm_display_helper",
     "panel_event_notifier",
     "ucsi_qti_glink",
     "qti_battery_charger_main",
-    "qti-regmap-debugfs",
     "msm_gpi",
     "i2c-msm-geni",
     "fsa4480-i2c",
@@ -124,22 +124,10 @@ load = [
 partition = "modem"
 
 # The persist partition holds the secure world's own files and the key
-# service's anti-rollback state.
+# service's anti-rollback state. KeyMint and Gatekeeper services are
+# discovered dynamically from the installed system's vendor init scripts.
 [partitions]
 mounted = ["persist"]
-
-# The security services a recovery needs to decrypt the data partition.
-[[services]]
-path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
-libraries = ["/vendor/lib64", "/system/lib64"]
-ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
-user = "system"
-
-[[services]]
-path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
-libraries = ["/vendor/lib64", "/system/lib64"]
-ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
-user = "system"
 
 [stock]
 version = "OS3.0.5.0.VMRCNXM"

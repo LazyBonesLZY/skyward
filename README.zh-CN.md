@@ -6,26 +6,25 @@
 
 **Redmi Note 12 Turbo / POCO F5** · 设备维护者 **LazyBones** · 基于 [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
 
-这份 Recovery 按手机实际启动的 5.10 或 6.6 内核选择驱动。**当前交付源码和构建工具，已完成离线验证，双内核版本仍待真机验收。** [构建步骤、驱动来源和验证记录](docs/marble-recovery.md)
+这份 Recovery 面向 Marble Linux 6.6（并在系统分区提供 5.10 模块时保留动态 5.10 配置回退）。**GitHub Actions 会自动从 [`LazyBonesLZY/Marble-6.6-Porting`](https://github.com/LazyBonesLZY/Marble-6.6-Porting) 编译并签名 6.6 驱动、内置官方 `tiann/KernelSU` v3.3.2（`kernelsu.ko` + `ksuinit`），并直接产出 AVB RSA-2048 签名的 100 MiB `recovery.img`。** [构建步骤、驱动来源和验证记录](docs/marble-recovery.md)
 
 ## 已实现
 
 | 功能 | Marble 适配 |
 |---|---|
-| 驱动加载 | 从当前槽位的 `vendor_boot` 提取驱动，按依赖从已挂载的模块分区补齐，缺件时才查静态目录。保留内核签名与 ABI 检查。 |
-| 屏幕和外设 | 接入 Goodix 触控、屏幕背光、振动、电池、USB 和 QCA6490 无线网络。关于本机按认证型号显示 REDMI Note 12 Turbo 或 POCO F5，动态读取容量，修正底部裁切。 |
-| 数据与安装 | 多用户文件级加密解锁、安装时暂存挂载、动态分区、A/B 槽位、fastbootd、MTP、sideload、rescue 和可选重刷 Recovery。 |
-| 备份与双系统 | 按现有分区列出备份项，保护 modem 和 persist。适配没有独立 `init_boot` 的启动布局，集成静态 `system-init` 和分区映射器。 |
+| 驱动与 OTG | 从当前槽位的 `vendor_boot` 提取驱动并按依赖补齐，加载前自动映射 `vendor`/`odm` 触控固件至 `/system/etc/firmware`；拉起 6.6 ADSP remoteproc（`qcom_q6v5_pas`/`ucsi_qti_glink`/`nb7vpq904m`）并保留 `dwc3-msm` DRD 支持 USB OTG 主机与 MTP/ADB 切换，缺件时回退内置签名 6.6 驱动。保留内核签名与 ABI 检查，Marble 已移除 WLAN 驱动冗余。 |
+| 屏幕和外设 | 接入 Goodix 触控与双击亮屏（DT2W）、Linux 6.6 DRM 原子显示/背光、振动、电池与 USB；默认深色模式与 `mtp,adb`，支持底部固定安装完成栏、刷机脚本自动滚屏（手动拖动暂停/回底恢复），关于本机按认证型号显示 REDMI Note 12 Turbo 或 POCO F5。 |
+| 数据、KernelSU 与安装 | 启动期 FBEv2 `default_password` 自动解密与多用户解密、独立格式化 Data、内置官方 `tiann/KernelSU` v3.3.2 6.6 LKM + `ksuinit` 直修 `boot_a`/`boot_b`（支持手动与刷机后自动修补）、安装时暂存挂载、动态分区、A/B 槽位、fastbootd、MTP、sideload、rescue 和可选重刷 Recovery。 |
+| 备份、双系统与自动构建 | 动态 fstab 备份发现并保护 modem/persist，适配无独立 `init_boot` 的启动布局并集成静态 `system-init` 与分区映射器；GitHub Actions 自动构建并输出 AVB 签名的 100 MiB `recovery.img` 与 `.zip`。 |
 
 ## 待实现
 
-- 联网检测可识别需要网页认证的网络，尚无内置网页登录界面。
 - 第二系统启动失败时尝试回到 Recovery，尚无自动切回主系统的机制。
-- 更新检查仍查询上游。此 Fork 暂无独立更新渠道和自动签名镜像发布流程。
+- Fork 独立在线更新通道（Marble 版本已精简 WLAN 与在线更新）。
 
-## 待实机验证
+## 实机验收要点
 
-依次验证两代内核的启动与驱动加载、触控显示、充电、USB、无线网络和 Android 14–16 解密，再验证安装、备份恢复、OTA 及双系统切换。请勿把其他机型的镜像用于 Marble。
+依次验证显示与双击亮屏、触控固件加载、充电、USB OTG 主机与 MTP/ADB 切换、Android 14–16 解密、内置 6.6 KernelSU `boot_a`/`boot_b` 修补、刷机安装、备份恢复及双系统切换。请勿把其他机型的镜像用于 Marble。
 
 <details>
 <summary>上游 Skyward 通用说明和其他机型的安装方法（Marble 请使用上方构建说明）</summary>

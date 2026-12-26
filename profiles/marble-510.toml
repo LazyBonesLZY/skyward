@@ -19,25 +19,13 @@ corner_radius = 96
 [modules]
 kernel_series = "5.10"
 sources = ["vendor_dlkm", "vendor", "vendor_boot"]
-load = ["pinctrl-spmi-gpio", "qcom-pon", "pm8941-pwrkey", "sg", "pmic_glink", "qseecom-mod", "smcinvoke_mod", "hdcp_qseecom", "i2c-msm-geni", "repeater", "repeater-i2c-eusb2", "phy-msm-snps-eusb2", "phy-msm-snps-hs", "phy-msm-ssusb-qmp", "redriver", "dwc3-msm", "panel_event_notifier", "msm_drm", "gpi", "spi-msm-geni", "xiaomi_touch", "goodix_core", "goodix_3626"]
+load = ["pinctrl-spmi-gpio", "qcom-pon", "pm8941-pwrkey", "sg", "pmic_glink", "qseecom-mod", "smcinvoke_mod", "hdcp_qseecom", "gpi", "i2c-msm-geni", "repeater", "repeater-i2c-eusb2", "phy-msm-snps-eusb2", "phy-msm-snps-hs", "phy-msm-ssusb-qmp", "redriver", "dwc3-msm", "panel_event_notifier", "msm_drm", "spi-msm-geni", "xiaomi_touch", "goodix_core", "goodix_3626"]
 
 [firmware]
 partition = "modem"
 
 [partitions]
 mounted = ["persist"]
-
-[[services]]
-path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
-libraries = ["/vendor/lib64", "/system/lib64"]
-ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
-user = "system"
-
-[[services]]
-path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
-libraries = ["/vendor/lib64", "/system/lib64"]
-ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
-user = "system"
 
 [stock]
 version = "OS3.0.5.0.VMRCNXM"

@@ -78,6 +78,7 @@ pub fn take(package: &str, partitions: &[String], out: &Path) -> Result<()> {
     };
     for path in &named.put {
         let Some(((name, filesystem, to), within)) = on(path) else { continue };
+        ensure!(is_safe_relative(Path::new(&within)), "unsafe path {path:?} referenced by init script");
         if to.join(&within).exists() {
             continue;
         }
@@ -88,6 +89,7 @@ pub fn take(package: &str, partitions: &[String], out: &Path) -> Result<()> {
     let mut carried = 0;
     for path in &named.programs {
         let Some(((name, filesystem, to), within)) = on(path) else { continue };
+        ensure!(is_safe_relative(Path::new(&within)), "unsafe program path {path:?} referenced by init script");
         match filesystem.lookup_path(&within) {
             Ok(_) => {}
             // A path through a link that leads off the partition is not
@@ -187,11 +189,43 @@ fn copy(filesystem: &Filesystem, inode: &Inode, to: &Path) -> Result<usize> {
                     continue;
                 }
                 let name = std::str::from_utf8(&entry.name).with_context(|| format!("a name that is not text: {:?}", String::from_utf8_lossy(&entry.name)))?;
+                ensure!(is_safe_entry_name(name), "unsafe EROFS directory entry name: {name:?}");
                 let child = filesystem.read_inode(entry.nid).with_context(|| format!("read {name}"))?;
                 written += copy(filesystem, &child, &to.join(name)).with_context(|| format!("in {name}"))?;
             }
             Ok(written)
         }
         other => bail!("{} is a {other:?}, neither a file nor a folder", to.display()),
+    }
+}
+
+fn is_safe_relative(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn is_safe_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_traversal_guards_reject_escaping_paths() {
+        assert!(is_safe_relative(Path::new("bin/hw/service")));
+        for bad in ["", "/", "/etc/init", "../escape", "a/../b", "./a"] {
+            assert!(!is_safe_relative(Path::new(bad)), "relative path {bad:?} must be rejected");
+        }
+        assert!(is_safe_entry_name("init.qcom.rc"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(!is_safe_entry_name(bad), "entry name {bad:?} must be rejected");
+        }
     }
 }

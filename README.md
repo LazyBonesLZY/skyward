@@ -6,26 +6,25 @@ English | [简体中文](README.zh-CN.md)
 
 **Redmi Note 12 Turbo / POCO F5** · Maintained by **LazyBones** · Based on [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
 
-This port selects drivers for the running 5.10 or 6.6 kernel. **Source and tools are available. The dual-kernel build has passed offline checks and still needs device testing.** See the [Marble build guide and validation notes](docs/marble-recovery.md).
+This port targets Linux 6.6 on Marble (with a dynamic 5.10 profile fallback when the installed partitions provide 5.10 modules). **GitHub Actions automatically compiles signed 6.6 modules from [`LazyBonesLZY/Marble-6.6-Porting`](https://github.com/LazyBonesLZY/Marble-6.6-Porting), bundles official `tiann/KernelSU` v3.3.2 (`kernelsu.ko` + `ksuinit`), and outputs AVB-signed 100 MiB `recovery.img` images.** See the [Marble build guide and validation notes](docs/marble-recovery.md).
 
 ## Implemented
 
 | Area | Marble support |
 |---|---|
-| Drivers | Read the active slot’s `vendor_boot`, resolve dependencies from mounted module partitions and use bundled files for missing modules. Kernel signature and ABI checks stay enabled. |
-| Hardware and UI | Goodix touch, backlight, haptics, battery, USB and QCA6490 Wi-Fi paths. About shows REDMI Note 12 Turbo or POCO F5 by model code, reads memory and storage at runtime and leaves room below the last row. |
-| Data and installation | Multi-user file-based encryption, mount parking during installs, dynamic partitions, A/B slots, fastbootd, MTP, sideload, rescue and optional Recovery reinstallation. |
-| Backup and dual boot | Enumerate available backup targets and protect modem and persist. Include static `system-init` and the partition mapper for devices without a separate `init_boot`. |
+| Drivers & OTG | Read the active slot's `vendor_boot`, resolve dependencies from mounted module partitions, stage vendor/odm touch firmware into `/system/etc/firmware`, boot 6.6 ADSP remoteproc (`qcom_q6v5_pas`/`ucsi_qti_glink`/`nb7vpq904m`) while preserving `dwc3-msm` DRD for USB OTG host/MTP+ADB gadget switching, and fall back to bundled signed 6.6 modules. Kernel signature and ABI checks stay enabled; WLAN modules are intentionally omitted on Marble. |
+| Hardware and UI | Goodix touch with DT2W wake, Linux 6.6 DRM atomic display/backlight, haptics, battery, and USB. Dark mode and `mtp,adb` default on; pinned install completion dock, auto-scrolling ZIP script output with drag pause/resume, and About shows REDMI Note 12 Turbo or POCO F5 by model code. |
+| Data, KernelSU & installation | Startup FBEv2 `default_password` auto-decrypt and multi-user FBE, direct Format Data, built-in official `tiann/KernelSU` v3.3.2 6.6 LKM + `ksuinit` direct `boot_a`/`boot_b` patcher (manual + optional auto-patch), mount parking during installs, dynamic partitions, A/B slots, fastbootd, MTP, sideload, rescue and optional Recovery reinstallation. |
+| Backup, dual boot & CI | Dynamic fstab backup discovery protecting modem and persist, static `system-init` and partition mapper for devices without a separate `init_boot`, and automated GitHub Actions builds producing AVB RSA-2048 signed 100 MiB `recovery.img` + `.zip` artifacts. |
 
 ## Still to implement
 
-- A web sign-in screen for captive portals. Detection is available.
 - Automatic return to the primary OS after a failed secondary boot. The current fallback attempts to enter Recovery.
-- Fork-specific updates and automated signed images. The updater still checks upstream releases.
+- Fork-specific online OTA channel (online updates and WLAN are intentionally disabled on Marble).
 
-## Device testing pending
+## Device testing notes
 
-Verify both kernel families with display, touch, charging, USB, Wi-Fi and Android 14–16 decryption, followed by installation, backup and restore, OTA and dual boot. Do not use images for other devices on Marble.
+Verify display/DT2W wake, touch firmware loading, charging, USB OTG host <-> MTP/ADB switching, Android 14–16 decryption, built-in KernelSU 6.6 `boot_a`/`boot_b` patching, installation, backup/restore, and dual boot on Marble. Do not use images for other devices on Marble.
 
 <details>
 <summary>Upstream overview and instructions for other devices. For Marble, use the build guide above.</summary>

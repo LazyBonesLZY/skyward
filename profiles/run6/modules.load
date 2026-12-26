@@ -1,5 +1,6 @@
 msm_dma_iommu_mapping
 spmi-pmic-arb
+qti-regmap-debugfs
 qcom-spmi-pmic
 pinctrl-spmi-gpio
 qcom-pon
@@ -53,14 +54,13 @@ qti_pmic_glink
 altmode-glink
 secure_buffer
 mem_buf_dev
-smcinvoke_dlkm
 qseecom_dlkm
+smcinvoke_dlkm
 hdcp_qseecom_dlkm
 drm_display_helper
 panel_event_notifier
 ucsi_qti_glink
 qti_battery_charger_main
-qti-regmap-debugfs
 msm_gpi
 i2c-msm-geni
 fsa4480-i2c

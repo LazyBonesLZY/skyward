@@ -6,7 +6,7 @@
 //! anything but a vbmeta image, as a stock footer left behind an image
 //! written over the start of the partition does.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 /// The unit avbtool lays an image and its vbmeta image out in.
@@ -23,12 +23,19 @@ const RELEASE: &[u8] = b"skyward-pack";
 /// its stored one per partition: a stock recovery written there first set
 /// the bar, and a lower image is refused as a rollback even unlocked.
 pub fn footed(image: &[u8], partition: &str, partition_size: usize, salt: &[u8], rollback_index: u64) -> Result<Vec<u8>> {
+    ensure!(
+        partition_size >= 2 * BLOCK && partition_size.is_multiple_of(BLOCK),
+        "partition size {partition_size} for {partition} must be a multiple of {BLOCK} bytes (at least {})",
+        2 * BLOCK
+    );
     let digest = Sha256::new().chain_update(salt).chain_update(image).finalize();
     let vbmeta = vbmeta(&hash_descriptor(image.len() as u64, partition, salt, &digest), rollback_index);
-    let offset = image.len().next_multiple_of(BLOCK);
-    let end = offset + vbmeta.len().next_multiple_of(BLOCK);
+    let offset = image.len().checked_next_multiple_of(BLOCK).context("image size overflow")?;
+    let vbmeta_padded = vbmeta.len().checked_next_multiple_of(BLOCK).context("vbmeta size overflow")?;
+    let end = offset.checked_add(vbmeta_padded).context("vbmeta offset overflow")?;
+    let required = end.checked_add(BLOCK).context("partition size overflow")?;
     ensure!(
-        end + BLOCK <= partition_size,
+        required <= partition_size,
         "a {}-byte image and its vbmeta image do not fit a {partition_size}-byte {partition} partition beside its footer",
         image.len()
     );
@@ -112,9 +119,19 @@ pub fn stock_rollback_index(stock: &[u8]) -> Option<u64> {
     if stock.get(footer..footer + 4)? != b"AVBf" {
         return None;
     }
-    let offset = u64::from_be_bytes(stock[footer + 20..footer + 28].try_into().ok()?) as usize;
-    let header = stock.get(offset..offset + HEADER_LEN)?;
+    let f_maj = u32::from_be_bytes(stock.get(footer + 4..footer + 8)?.try_into().ok()?);
+    let f_min = u32::from_be_bytes(stock.get(footer + 8..footer + 12)?.try_into().ok()?);
+    if (f_maj, f_min) != (1, 0) {
+        return None;
+    }
+    let offset = usize::try_from(u64::from_be_bytes(stock.get(footer + 20..footer + 28)?.try_into().ok()?)).ok()?;
+    let end = offset.checked_add(HEADER_LEN)?;
+    let header = stock.get(offset..end)?;
     if header.get(..4)? != b"AVB0" {
+        return None;
+    }
+    let v_maj = u32::from_be_bytes(header.get(4..8)?.try_into().ok()?);
+    if v_maj != 1 {
         return None;
     }
     Some(u64::from_be_bytes(header[112..120].try_into().ok()?))
@@ -164,5 +181,32 @@ mod tests {
         raised[offset + 112..offset + 120].copy_from_slice(&1u64.to_be_bytes());
         assert_eq!(stock_rollback_index(&raised), Some(1), "a stock image set at 1");
         assert_eq!(stock_rollback_index(&[0; 512]), None, "not an image with a footer");
+    }
+
+    #[test]
+    fn footed_rejects_unaligned_or_tiny_partition_sizes() {
+        let image = vec![b'S'; 4096];
+        for bad in [0, 4096, 12287, 16385] {
+            assert!(footed(&image, "recovery", bad, &SALT, 0).is_err(), "size {bad} must fail");
+        }
+    }
+
+    #[test]
+    fn stock_rollback_index_rejects_overflow_offsets_and_bad_versions() {
+        let mut corrupt = vec![0u8; 4096];
+        let footer = corrupt.len() - FOOTER_LEN;
+        corrupt[footer..footer + 4].copy_from_slice(b"AVBf");
+        corrupt[footer + 4..footer + 8].copy_from_slice(&1u32.to_be_bytes());
+        corrupt[footer + 8..footer + 12].copy_from_slice(&0u32.to_be_bytes());
+        corrupt[footer + 20..footer + 28].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(stock_rollback_index(&corrupt), None, "u64::MAX offset does not overflow");
+
+        corrupt[footer + 20..footer + 28].copy_from_slice(&(u64::MAX - 10).to_be_bytes());
+        assert_eq!(stock_rollback_index(&corrupt), None, "near-MAX offset does not overflow");
+
+        let mut bad_ver = avbtool(4096).to_vec();
+        let f = bad_ver.len() - FOOTER_LEN;
+        bad_ver[f + 4..f + 8].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(stock_rollback_index(&bad_ver), None, "unknown AVBf major version rejected");
     }
 }

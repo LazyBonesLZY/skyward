@@ -14,6 +14,10 @@ use skyward_bootimg::{BootImage, Ramdisk};
 
 /// Default Marble recovery partition size (100 MiB).
 const MARBLE_RECOVERY_PARTITION_BYTES: usize = 104_857_600;
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+const QCOM_TUNING_BEGIN: &str = "# BEGIN SKYWARD QCOM TUNING";
+const QCOM_TUNING_END: &str = "# END SKYWARD QCOM TUNING";
 
 /// Pinned official `tiann/KernelSU` v3.3.2 (`32767`) prebuilt Linux 6.6 `android15-6.6` LKM & `ksuinit`
 /// bundled inside the Marble 6.6 recovery ramdisk when not overridden on the CLI.
@@ -43,7 +47,8 @@ enum Cmd {
     /// Unpack and pack an image's ramdisk unchanged, to check that a rebuilt
     /// archive keeps every entry.
     Repack { image: PathBuf, out: PathBuf },
-    /// Refresh an audited Marble r2, retaining the original init and HAL environment.
+    /// Legacy dual-series Marble r2 refresher (requires `.ko` modules pre-staged
+    /// inside `profiles/stock` and `profiles/run6`). Prefer `marble-66`.
     MarbleRefresh {
         base: PathBuf,
         binary: PathBuf,
@@ -58,7 +63,9 @@ enum Cmd {
     /// LazyBonesLZY/Marble-6.6-Porting.
     #[command(name = "marble-66", visible_alias = "marble66")]
     Marble66 {
-        /// Kernel-less Marble recovery base image (r2, ota3, or stock Marble recovery).
+        /// Kernel-less Marble recovery base image (r2, ota3, or stock Marble
+        /// recovery; pass `--font`, `--mono`, and `--mono-license` when the base
+        /// image does not already carry Skyward's fonts).
         #[arg(long)]
         base: PathBuf,
         /// Skyward recovery binary built for aarch64-linux-android.
@@ -79,6 +86,15 @@ enum Cmd {
         /// Flat directory holding staged 6.6 `.ko` modules, `modules.dep`, and `modules.load`.
         #[arg(long)]
         modules_66: PathBuf,
+        /// Optional UI typeface (`resources/fonts/MiSansVF.ttf`); required when the base lacks it.
+        #[arg(long)]
+        font: Option<PathBuf>,
+        /// Optional terminal monospaced typeface (`resources/fonts/KirkMono-Regular.ttf`); required when the base lacks it.
+        #[arg(long)]
+        mono: Option<PathBuf>,
+        /// Optional monospaced typeface licence (`resources/fonts/KirkMono-OFL.txt`).
+        #[arg(long)]
+        mono_license: Option<PathBuf>,
         /// Optional pre-staged Linux 6.6 `kernelsu.ko` to bundle at `/skyward/lkm/kernelsu.ko`.
         #[arg(long)]
         ksu_lkm: Option<PathBuf>,
@@ -233,8 +249,14 @@ fn main() -> Result<()> {
             }
             ensure!(rd.find("init.recovery.hardware.rc").is_some_and(|e| e.data.is_empty()), "unexpected hardware init");
             rd.replace("init.recovery.hardware.rc", b"import /init.recovery.marble.rc\n".to_vec())?;
+            strip_marble_module_trees(&mut rd);
             for (name, series) in [("stock", "5.10"), ("run6", "6.6")] {
                 let directory = profiles.join(name);
+                ensure!(
+                    directory.join("msm_drm.ko").is_file(),
+                    "marble-refresh requires pre-staged .ko modules inside {} (use `skyward-pack marble-66` for 6.6 builds)",
+                    directory.display()
+                );
                 let at = format!("lib/modules/{series}");
                 add_driver_set(&mut rd, &directory, &at)?;
             }
@@ -249,6 +271,9 @@ fn main() -> Result<()> {
             config,
             profiles,
             modules_66,
+            font,
+            mono,
+            mono_license,
             ksu_lkm,
             ksu_init,
             no_builtin_ksu,
@@ -266,9 +291,12 @@ fn main() -> Result<()> {
                 "expected Marble 6.6 device configuration in {}",
                 config.display()
             );
-            verify_run6_coverage(&profiles.join("run6/modules.dep"), &modules_66)?;
+            verify_run6_coverage(&profiles, &profile, &modules_66)?;
 
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
+            if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
+                anyhow::bail!("{} holds {}, which is not a stock or Skyward recovery", base.display(), e.name);
+            }
             ensure!(
                 rd.find("system/etc/recovery.fstab").is_some() && rd.find(paths::RECOVERY).is_some(),
                 "{} is not an Android recovery ramdisk",
@@ -281,6 +309,34 @@ fn main() -> Result<()> {
             }
 
             strip_marble_module_trees(&mut rd);
+
+            if let Some(path) = &font {
+                upsert_file(&mut rd, paths::FONT, 0o644, std::fs::read(path).with_context(|| format!("read {}", path.display()))?)?;
+            }
+            if let Some(path) = &mono {
+                upsert_file(&mut rd, paths::MONO, 0o644, std::fs::read(path).with_context(|| format!("read {}", path.display()))?)?;
+            }
+            if let Some(path) = &mono_license {
+                upsert_file(&mut rd, paths::MONO_LICENSE, 0o644, std::fs::read(path).with_context(|| format!("read {}", path.display()))?)?;
+            }
+            ensure!(
+                rd.find(paths::FONT).is_some(),
+                "{} lacks {}; pass --font <MiSansVF.ttf> when building on a stock Marble recovery base",
+                base.display(),
+                paths::FONT
+            );
+            ensure!(
+                rd.find(paths::MONO).is_some(),
+                "{} lacks {}; pass --mono <KirkMono-Regular.ttf> when building on a stock Marble recovery base",
+                base.display(),
+                paths::MONO
+            );
+            ensure!(
+                rd.find(paths::MONO_LICENSE).is_some(),
+                "{} lacks {}; pass --mono-license <KirkMono-OFL.txt> alongside --mono",
+                base.display(),
+                paths::MONO_LICENSE
+            );
 
             upsert_file(&mut rd, paths::RECOVERY, 0o755, std::fs::read(&binary)?)?;
             upsert_file(&mut rd, paths::SYSTEM_INIT, 0o755, std::fs::read(&system_init)?)?;
@@ -303,7 +359,8 @@ fn main() -> Result<()> {
             if rd.find(paths::TASK_PROFILES).is_none() {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
-            upsert_file(&mut rd, "init.recovery.hardware.rc", 0o750, b"import /init.recovery.marble.rc\n".to_vec())?;
+            ensure_hardware_rc_import(&mut rd, "/init.recovery.marble.rc")?;
+            patch_prop_default(&mut rd)?;
             if diag {
                 upsert_file(&mut rd, "skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
             } else {
@@ -320,10 +377,7 @@ fn main() -> Result<()> {
             add_driver_set(&mut rd, &modules_66, "lib/modules/6.6")?;
             img.ramdisk = rd.encode()?;
             let bytes = img.to_bytes()?;
-            let rb = rollback_index
-                .or_else(|| avb::stock_rollback_index(&original))
-                .unwrap_or(1)
-                .max(1);
+            let rb = resolve_marble_rollback_index(rollback_index, avb::stock_rollback_index(&original));
             write(&out, &img, &avb::footed(&bytes, "recovery", partition_size, &Sha256::digest(&bytes), rb)?)
         }
         Cmd::Repack { image, out } => {
@@ -368,28 +422,17 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
-            let had_qcom_rc = rd.find("init.recovery.qcom.rc").is_some();
-            merge_qcom_rc(&mut rd, QCOM_RC)?;
-            if !had_qcom_rc
-                && let Some(hw) = rd.find("init.recovery.hardware.rc").map(|e| e.data.clone())
-            {
-                let hw_text = String::from_utf8_lossy(&hw);
-                if !hw_text.contains("init.recovery.qcom.rc") {
-                    let mut next = b"import /init.recovery.qcom.rc\n".to_vec();
-                    next.extend_from_slice(&hw);
-                    rd.replace("init.recovery.hardware.rc", next)?;
+            if device.device.codename == "marble" {
+                let had_qcom_rc = rd.find("init.recovery.qcom.rc").is_some();
+                merge_qcom_rc(&mut rd, QCOM_RC)?;
+                if !had_qcom_rc && rd.find("init.recovery.hardware.rc").is_some() {
+                    ensure_hardware_rc_import(&mut rd, "/init.recovery.qcom.rc")?;
                 }
             }
             if diag {
                 rd.add("skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
             }
-            let stock_props = &rd
-                .find(paths::PROP_DEFAULT)
-                .with_context(|| format!("{} is not in the ramdisk", paths::PROP_DEFAULT))?
-                .data;
-            let mut props = without(stock_props, &BUILD_VERSION);
-            props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
-            rd.replace(paths::PROP_DEFAULT, props)?;
+            patch_prop_default(&mut rd)?;
             img.ramdisk = rd.encode()?;
             let bytes = img.to_bytes()?;
             let rollback_index = avb::stock_rollback_index(&std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?)
@@ -412,10 +455,52 @@ fn main() -> Result<()> {
     }
 }
 
+fn resolve_marble_rollback_index(override_idx: Option<u64>, stock_idx: Option<u64>) -> u64 {
+    override_idx.unwrap_or_else(|| stock_idx.unwrap_or(1).max(1))
+}
+
+fn ensure_hardware_rc_import(rd: &mut Ramdisk, target_rc: &str) -> Result<()> {
+    let import_line = format!("import {target_rc}\n");
+    if let Some(existing) = rd.find("init.recovery.hardware.rc").map(|e| e.data.clone()) {
+        let text = String::from_utf8_lossy(&existing);
+        let already = text.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            parts.next() == Some("import") && parts.next() == Some(target_rc)
+        });
+        if !already {
+            let mut next = import_line.into_bytes();
+            next.extend_from_slice(&existing);
+            upsert_file(rd, "init.recovery.hardware.rc", 0o750, next)?;
+        }
+    } else {
+        upsert_file(rd, "init.recovery.hardware.rc", 0o750, import_line.into_bytes())?;
+    }
+    Ok(())
+}
+
+fn patch_prop_default(rd: &mut Ramdisk) -> Result<()> {
+    const OVERRIDES: [&str; 4] = ["ro.secure", "ro.adb.secure", "ro.debuggable", "ro.ota.allow_downgrade"];
+    let stock_props = rd
+        .find(paths::PROP_DEFAULT)
+        .with_context(|| format!("{} is not in the ramdisk", paths::PROP_DEFAULT))?
+        .data
+        .clone();
+    let stripped = without(&stock_props, &BUILD_VERSION);
+    let mut props = without(&stripped, &OVERRIDES);
+    while props.ends_with(b"\n") {
+        props.pop();
+    }
+    if !props.is_empty() {
+        props.extend_from_slice(b"\n\n");
+    }
+    props.extend_from_slice(b"ro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
+    rd.replace(paths::PROP_DEFAULT, props)
+}
+
 fn fetch_verified_asset(url: &str, expected_sha256: &str, label: &str) -> Result<Vec<u8>> {
     let tmp = tempfile::NamedTempFile::new().with_context(|| format!("stage temporary file for {label}"))?;
     let status = Command::new("curl")
-        .args(["-fLsS", "--retry", "3", url, "-o"])
+        .args(["-fLsS", "--connect-timeout", "30", "--max-time", "180", "--retry", "3", "--", url, "-o"])
         .arg(tmp.path())
         .status()
         .with_context(|| format!("invoke curl to fetch {label} from {url}"))?;
@@ -434,6 +519,10 @@ fn load_builtin_ksu_bundle(
     ksu_lkm: Option<&Path>,
     ksu_init: Option<&Path>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        ksu_lkm.is_some() == ksu_init.is_some(),
+        "specify both --ksu-lkm and --ksu-init together, or omit both to use the pinned built-in KernelSU bundle"
+    );
     let default_lkm = profiles.join("run6/lkm/kernelsu.ko");
     let default_init = profiles.join("run6/lkm/ksuinit");
     let lkm_bytes = if let Some(path) = ksu_lkm {
@@ -455,36 +544,82 @@ fn load_builtin_ksu_bundle(
     Ok((lkm_bytes, init_bytes))
 }
 
+fn elf64_aarch64_type(bytes: &[u8], label: &str) -> Result<u16> {
+    ensure!(bytes.len() >= 64 && bytes.starts_with(b"\x7fELF"), "{label} is not a valid ELF binary");
+    ensure!(bytes[4] == 2 && bytes[5] == 1, "{label} must be 64-bit little-endian ELF");
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    ensure!(e_machine == 183, "{label} must target AArch64 (EM_AARCH64=183, got {e_machine})");
+    Ok(e_type)
+}
+
+fn has_vermagic_6_6(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&b| b == 0)
+        .filter_map(|field| field.strip_prefix(b"vermagic="))
+        .any(|val| val.starts_with(b"6.6.") && val.get(4).is_some_and(u8::is_ascii_digit))
+}
+
 fn pack_builtin_ksu_bundle(rd: &mut Ramdisk, lkm_bytes: Vec<u8>, init_bytes: Vec<u8>) -> Result<()> {
-    ensure!(lkm_bytes.starts_with(b"\x7fELF"), "built-in kernelsu.ko is not an ELF kernel module");
-    ensure!(init_bytes.starts_with(b"\x7fELF"), "built-in ksuinit is not an ELF binary");
+    let lkm_type = elf64_aarch64_type(&lkm_bytes, "built-in kernelsu.ko")?;
+    ensure!(
+        lkm_type == 1,
+        "built-in kernelsu.ko must be an ELF relocatable kernel module (ET_REL=1, got {lkm_type}); did you swap --ksu-lkm and --ksu-init?"
+    );
+    ensure!(
+        has_vermagic_6_6(&lkm_bytes),
+        "built-in kernelsu.ko lacks a Linux 6.6.* vermagic string"
+    );
+    let init_type = elf64_aarch64_type(&init_bytes, "built-in ksuinit")?;
+    ensure!(
+        matches!(init_type, 2 | 3),
+        "built-in ksuinit must be an ELF executable (ET_EXEC=2 or ET_DYN=3, got {init_type}); did you swap --ksu-lkm and --ksu-init?"
+    );
     upsert_file(rd, paths::KSU_LKM, 0o644, lkm_bytes)?;
     upsert_file(rd, paths::KSU_INIT, 0o755, init_bytes)?;
     Ok(())
 }
 
-/// Replace an existing regular file in `rd` or add it with `mode`.
+/// Replace an existing regular file in `rd` (updating its mode) or add it with `mode`.
 fn upsert_file(rd: &mut Ramdisk, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
-    if rd.find(name).is_some() {
-        rd.replace(name, data)
+    if let Some(entry) = rd.entries.iter_mut().find(|e| e.name == name) {
+        ensure!(entry.mode & S_IFMT == S_IFREG, "{name} is not a regular file");
+        entry.mode = S_IFREG | (mode & 0o7777);
+        entry.data = data;
+        Ok(())
     } else {
         rd.add(name, mode, data)
+    }
+}
+
+fn should_strip_qcom_rc_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(cmd) = parts.next() else { return false };
+    match cmd {
+        "wait" => parts.next().is_some_and(|target| {
+            target.starts_with("/sys/kernel/boot_adsp")
+                || target.starts_with("/sys/class/power_supply/battery")
+        }),
+        "write" => {
+            let Some(target) = parts.next() else { return false };
+            target.ends_with("/mode")
+                && (target.contains("ssusb")
+                    || target.contains("dwc3")
+                    || target.contains("ro.boot.usb.dwc3_msm"))
+        }
+        _ => false,
     }
 }
 
 fn strip_blocking_qcom_waits(rc: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rc.len());
     for line in rc.split_inclusive(|b| *b == b'\n') {
-        let trimmed = std::str::from_utf8(line).map(str::trim_start).unwrap_or("");
+        let text = std::str::from_utf8(line).unwrap_or("");
         // Strip 10-second unbooted ADSP/battery wait stalls AND stock
-        // `write .../ssusb/mode peripheral` rules that permanently lock
+        // `write .../{ssusb,dwc3}/mode peripheral` rules that permanently lock
         // Qualcomm `dwc3-msm` into `override_mode = USB_DR_MODE_PERIPHERAL`
         // and block UCSI `USB_ROLE_HOST` OTG switching.
-        if trimmed.starts_with("wait /sys/kernel/boot_adsp")
-            || trimmed.starts_with("wait /sys/class/power_supply/battery")
-            || (trimmed.starts_with("write ")
-                && (trimmed.contains("ssusb/mode") || trimmed.contains("dwc3_msm}/mode")))
-        {
+        if should_strip_qcom_rc_line(text) {
             continue;
         }
         out.extend_from_slice(line);
@@ -492,26 +627,73 @@ fn strip_blocking_qcom_waits(rc: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Preserve stock Qualcomm recovery `init.recovery.qcom.rc` rules (such as
-/// `/dev/block/bootdevice` symlink and USB peripheral mode) while stripping
-/// 10-second unbooted ADSP/battery `wait` stalls and idempotently appending
-/// Skyward's CPU, UFS, and block-queue performance boost.
-fn merge_qcom_rc(rd: &mut Ramdisk, tuning: &[u8]) -> Result<()> {
-    const MARKER: &[u8] = b"policy0/scaling_governor performance";
-    if let Some(existing) = rd.find("init.recovery.qcom.rc").map(|e| e.data.clone()) {
-        let mut cleaned = strip_blocking_qcom_waits(&existing);
-        if !cleaned.windows(MARKER.len()).any(|w| w == MARKER) {
-            if !cleaned.ends_with(b"\n") {
-                cleaned.push(b'\n');
-            }
-            cleaned.push(b'\n');
-            cleaned.extend_from_slice(tuning);
+fn strip_previous_skyward_qcom_tuning(rc: &[u8]) -> Vec<u8> {
+    const LEGACY_HEADER: &str = "# Qualcomm recovery performance & storage I/O tuning";
+    let mut out = Vec::with_capacity(rc.len());
+    let mut in_block = false;
+    let mut saw_delimited = false;
+    for line in rc.split_inclusive(|b| *b == b'\n') {
+        let trimmed = std::str::from_utf8(line).map(str::trim).unwrap_or("");
+        if trimmed == QCOM_TUNING_BEGIN {
+            in_block = true;
+            saw_delimited = true;
+            continue;
         }
-        if cleaned != existing {
-            rd.replace("init.recovery.qcom.rc", cleaned)?;
+        if in_block {
+            if trimmed == QCOM_TUNING_END {
+                in_block = false;
+            }
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    if !saw_delimited {
+        let text = String::from_utf8_lossy(&out);
+        if let Some(pos) = text.find(LEGACY_HEADER) {
+            out.truncate(pos);
+        }
+    }
+    while out.ends_with(b"\n\n") {
+        out.pop();
+    }
+    out
+}
+
+fn format_qcom_tuning_block(tuning: &[u8]) -> Vec<u8> {
+    let clean_tuning = strip_blocking_qcom_waits(tuning);
+    let mut block = Vec::with_capacity(clean_tuning.len() + QCOM_TUNING_BEGIN.len() + QCOM_TUNING_END.len() + 4);
+    block.extend_from_slice(QCOM_TUNING_BEGIN.as_bytes());
+    block.push(b'\n');
+    block.extend_from_slice(&clean_tuning);
+    if !block.ends_with(b"\n") {
+        block.push(b'\n');
+    }
+    block.extend_from_slice(QCOM_TUNING_END.as_bytes());
+    block.push(b'\n');
+    block
+}
+
+/// Preserve stock Qualcomm recovery `init.recovery.qcom.rc` rules (such as
+/// `/dev/block/bootdevice` symlink) while stripping blocking ADSP/battery
+/// `wait` stalls and DRD-locking `*/mode` writes, and idempotently writing
+/// Skyward's delimited CPU, UFS, and block-queue performance boost.
+fn merge_qcom_rc(rd: &mut Ramdisk, tuning: &[u8]) -> Result<()> {
+    let block = format_qcom_tuning_block(tuning);
+    if let Some(existing) = rd.find("init.recovery.qcom.rc").map(|e| e.data.clone()) {
+        let base = strip_previous_skyward_qcom_tuning(&strip_blocking_qcom_waits(&existing));
+        let mut merged = base;
+        if !merged.is_empty() {
+            if !merged.ends_with(b"\n") {
+                merged.push(b'\n');
+            }
+            merged.push(b'\n');
+        }
+        merged.extend_from_slice(&block);
+        if merged != existing {
+            rd.replace("init.recovery.qcom.rc", merged)?;
         }
     } else {
-        rd.add("init.recovery.qcom.rc", 0o750, strip_blocking_qcom_waits(tuning))?;
+        rd.add("init.recovery.qcom.rc", 0o750, block)?;
     }
     Ok(())
 }
@@ -527,26 +709,67 @@ fn strip_marble_module_trees(rd: &mut Ramdisk) {
     });
 }
 
-/// Verify that `modules_66` supplies every `.ko` listed in `run6_dep`.
-fn verify_run6_coverage(run6_dep: &Path, modules_66: &Path) -> Result<()> {
-    let dep_text = std::fs::read_to_string(run6_dep)
-        .with_context(|| format!("read {}", run6_dep.display()))?;
+fn check_dep_file_coverage(dep_path: &Path, modules_66: &Path) -> Result<()> {
+    let dep_text = std::fs::read_to_string(dep_path)
+        .with_context(|| format!("read {}", dep_path.display()))?;
     for line in dep_text.lines() {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((lhs, _)) = line.split_once(':') {
-            let ko = lhs.trim();
-            if ko.ends_with(".ko") {
-                ensure!(
-                    modules_66.join(ko).is_file(),
-                    "staged 6.6 module directory {} lacks required module {ko}",
-                    modules_66.display()
-                );
+        if let Some((lhs, rhs)) = line.split_once(':') {
+            for tok in std::iter::once(lhs.trim()).chain(rhs.split_whitespace()) {
+                let ko = Path::new(tok).file_name().and_then(|n| n.to_str()).unwrap_or(tok);
+                if ko.ends_with(".ko") {
+                    ensure!(
+                        modules_66.join(ko).is_file(),
+                        "staged 6.6 module directory {} lacks required module {ko} (referenced by {})",
+                        modules_66.display(),
+                        dep_path.display()
+                    );
+                }
             }
         }
     }
+    Ok(())
+}
+
+/// Verify that `modules_66` supplies every `.ko` listed in `config.modules.load`,
+/// `profiles/run6/modules.load`, `profiles/run6/modules.dep` (LHS + RHS), and
+/// `modules_66/modules.dep` (LHS + RHS).
+fn verify_run6_coverage(profiles: &Path, config: &skyward_config::DeviceConfig, modules_66: &Path) -> Result<()> {
+    for name in &config.modules.load {
+        let ko = format!("{}.ko", name.trim().trim_end_matches(".ko"));
+        ensure!(
+            modules_66.join(&ko).is_file(),
+            "staged 6.6 module directory {} lacks module {ko} from device config",
+            modules_66.display()
+        );
+    }
+    let run6_load = profiles.join("run6/modules.load");
+    let load_text = std::fs::read_to_string(&run6_load)
+        .with_context(|| format!("read {}", run6_load.display()))?;
+    for line in load_text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let ko = format!("{}.ko", line.trim_end_matches(".ko"));
+        ensure!(
+            modules_66.join(&ko).is_file(),
+            "staged 6.6 module directory {} lacks module {ko} from {}",
+            modules_66.display(),
+            run6_load.display()
+        );
+    }
+    check_dep_file_coverage(&profiles.join("run6/modules.dep"), modules_66)?;
+    let staged_dep = modules_66.join("modules.dep");
+    ensure!(
+        staged_dep.is_file(),
+        "staged 6.6 module directory {} lacks modules.dep",
+        modules_66.display()
+    );
+    check_dep_file_coverage(&staged_dep, modules_66)?;
     Ok(())
 }
 
@@ -559,24 +782,25 @@ fn add_marble_fastboot_modules(rd: &mut Ramdisk, directory: &Path) -> Result<()>
 
 fn add_driver_set(rd: &mut Ramdisk, directory: &Path, at: &str) -> Result<()> {
     for name in ["modules.load", "modules.dep", "msm_drm.ko", "dwc3-msm.ko"] {
-        ensure!(directory.join(name).is_file(), "Marble Fastbootd modules lack {name}");
+        ensure!(directory.join(name).is_file(), "driver set in {} lacks {name}", directory.display());
     }
     let mut files = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
     files.sort_by_key(|entry| entry.file_name());
     for entry in files {
-        ensure!(entry.file_type()?.is_file(), "not a regular file: {}", entry.path().display());
+        let path = entry.path();
+        ensure!(path.is_file(), "not a regular file: {}", path.display());
         let name = entry.file_name();
-        let name = name.to_str().context("invalid Fastbootd module filename")?;
+        let name = name.to_str().context("invalid driver set filename")?;
         ensure!(
             name.ends_with(".ko") || matches!(name, "modules.load" | "modules.dep" | "modules.options"),
-            "unexpected Fastbootd module file {name}"
+            "unexpected driver set file {name}"
         );
         let name = if at.starts_with("lib/modules/") && name == "modules.load" {
             "modules.skyward"
         } else {
             name
         };
-        rd.add(&format!("{at}/{name}"), 0o644, std::fs::read(entry.path())?)?;
+        rd.add(&format!("{at}/{name}"), 0o644, std::fs::read(&path)?)?;
     }
     Ok(())
 }
@@ -587,8 +811,10 @@ fn add_marble_runtime(rd: &mut Ramdisk) -> Result<()> {
     rd.link("system/bin/bootstrap/linker64", "/apex/com.android.runtime/bin/linker64")?;
     const FSTAB: &str = "system/etc/recovery.fstab";
     let mut fstab = rd.find(FSTAB).context("stock Marble Recovery has no fstab")?.data.clone();
-    fstab.extend_from_slice(b"\n/dev/block/bootdevice/by-name/modem /vendor/firmware_mnt vfat ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:firmware_file:s0 wait,slotselect\n");
-    rd.replace(FSTAB, fstab)?;
+    if !String::from_utf8_lossy(&fstab).contains("/vendor/firmware_mnt") {
+        fstab.extend_from_slice(b"\n/dev/block/bootdevice/by-name/modem /vendor/firmware_mnt vfat ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:firmware_file:s0 wait,slotselect\n");
+        rd.replace(FSTAB, fstab)?;
+    }
     let entry = rd.find(INIT).context("stock Recovery has no init.rc")?;
     let init = std::str::from_utf8(&entry.data).context("read stock Recovery init.rc")?;
     anyhow::ensure!(
@@ -762,21 +988,116 @@ mod tests {
         ));
     }
 
+    fn fake_elf64_aarch64(e_type: u16, e_machine: u16, tail: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf.extend_from_slice(tail);
+        buf
+    }
+
     #[test]
     fn pack_builtin_ksu_bundle_injects_lkm_and_ksuinit_into_ramdisk() {
         let mut rd = Ramdisk { entries: Vec::new() };
-        pack_builtin_ksu_bundle(
-            &mut rd,
-            b"\x7fELF66-kernelsu.ko".to_vec(),
-            b"\x7fELFksuinit-aarch64".to_vec(),
+        let lkm = fake_elf64_aarch64(1, 183, b"\0vermagic=6.6.144-android15 SMP preempt mod_unload modversions aarch64\0");
+        let init = fake_elf64_aarch64(3, 183, b"ksuinit");
+        pack_builtin_ksu_bundle(&mut rd, lkm.clone(), init.clone()).unwrap();
+        let ko = rd.find(paths::KSU_LKM).expect("kernelsu.ko packed");
+        let ksuinit = rd.find(paths::KSU_INIT).expect("ksuinit packed");
+        assert_eq!(ko.mode & 0o777, 0o644);
+        assert_eq!(ksuinit.mode & 0o777, 0o755);
+        assert_eq!(ko.data, lkm);
+        assert_eq!(ksuinit.data, init);
+    }
+
+    #[test]
+    fn pack_builtin_ksu_bundle_rejects_swapped_wrong_arch_and_wrong_vermagic_elfs() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        let good_lkm = fake_elf64_aarch64(1, 183, b"\0vermagic=6.6.144-4k\0");
+        let good_init = fake_elf64_aarch64(2, 183, b"ksuinit");
+        let x86_lkm = fake_elf64_aarch64(1, 62, b"\0vermagic=6.6.144-4k\0");
+        let k510_lkm = fake_elf64_aarch64(1, 183, b"\0vermagic=5.10.209\0");
+
+        assert!(pack_builtin_ksu_bundle(&mut rd, good_init.clone(), good_lkm.clone()).is_err(), "swapped args rejected");
+        assert!(pack_builtin_ksu_bundle(&mut rd, x86_lkm, good_init.clone()).is_err(), "x86_64 LKM rejected");
+        assert!(pack_builtin_ksu_bundle(&mut rd, k510_lkm, good_init.clone()).is_err(), "5.10 vermagic rejected");
+        assert!(pack_builtin_ksu_bundle(&mut rd, good_lkm, fake_elf64_aarch64(3, 62, b"x86")).is_err(), "x86_64 ksuinit rejected");
+    }
+
+    #[test]
+    fn load_builtin_ksu_bundle_rejects_half_specified_cli_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("dummy");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(load_builtin_ksu_bundle(dir.path(), Some(&f), None).is_err());
+        assert!(load_builtin_ksu_bundle(dir.path(), None, Some(&f)).is_err());
+    }
+
+    #[test]
+    fn upsert_file_updates_mode_on_replacement_and_rejects_non_regular() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add("skyward/load-marble.sh", 0o644, b"old".to_vec()).unwrap();
+        upsert_file(&mut rd, "skyward/load-marble.sh", 0o750, b"new".to_vec()).unwrap();
+        let entry = rd.find("skyward/load-marble.sh").unwrap();
+        assert_eq!(entry.mode, S_IFREG | 0o750);
+        assert_eq!(entry.data, b"new");
+        rd.link("skyward/map", "system-init").unwrap();
+        assert!(upsert_file(&mut rd, "skyward/map", 0o755, b"bin".to_vec()).is_err());
+    }
+
+    #[test]
+    fn resolve_marble_rollback_index_honors_explicit_zero() {
+        assert_eq!(resolve_marble_rollback_index(Some(0), Some(3)), 0);
+        assert_eq!(resolve_marble_rollback_index(Some(5), Some(1)), 5);
+        assert_eq!(resolve_marble_rollback_index(None, Some(0)), 1);
+        assert_eq!(resolve_marble_rollback_index(None, Some(2)), 2);
+        assert_eq!(resolve_marble_rollback_index(None, None), 1);
+    }
+
+    #[test]
+    fn patch_prop_default_is_idempotent_and_strips_build_version() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        rd.add(
+            paths::PROP_DEFAULT,
+            0o644,
+            b"ro.build.version.release=15\nro.secure=1\nro.product.name=marble".to_vec(),
         )
         .unwrap();
-        let ko = rd.find(paths::KSU_LKM).expect("kernelsu.ko packed");
-        let init = rd.find(paths::KSU_INIT).expect("ksuinit packed");
-        assert_eq!(ko.mode & 0o777, 0o644);
-        assert_eq!(init.mode & 0o777, 0o755);
-        assert_eq!(ko.data, b"\x7fELF66-kernelsu.ko");
-        assert_eq!(init.data, b"\x7fELFksuinit-aarch64");
+        patch_prop_default(&mut rd).unwrap();
+        let once = rd.find(paths::PROP_DEFAULT).unwrap().data.clone();
+        let text = std::str::from_utf8(&once).unwrap();
+        assert!(!text.contains("ro.build.version.release="));
+        assert!(!text.contains("ro.secure=1"));
+        assert_eq!(text.matches("ro.secure=0").count(), 1);
+        assert_eq!(text.matches("ro.adb.secure=0").count(), 1);
+        assert_eq!(text.matches("ro.debuggable=1").count(), 1);
+        assert_eq!(text.matches("ro.ota.allow_downgrade=true").count(), 1);
+        patch_prop_default(&mut rd).unwrap();
+        assert_eq!(rd.find(paths::PROP_DEFAULT).unwrap().data, once);
+    }
+
+    #[test]
+    fn verify_run6_coverage_checks_config_load_and_dep_lhs_and_rhs() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        let run6 = profiles.join("run6");
+        let mods = dir.path().join("mods");
+        std::fs::create_dir_all(&run6).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(run6.join("modules.load"), "a\nb\n").unwrap();
+        std::fs::write(run6.join("modules.dep"), "a.ko: c.ko\nb.ko:\nc.ko:\n").unwrap();
+        std::fs::write(mods.join("modules.dep"), "a.ko: c.ko d.ko\nb.ko:\nc.ko:\nd.ko:\n").unwrap();
+        let cfg = skyward_config::DeviceConfig::parse("[device]\ncodename = \"marble\"\n[modules]\nload = [\"a\", \"b\"]\n").unwrap();
+
+        for name in ["a.ko", "b.ko", "c.ko"] {
+            std::fs::write(mods.join(name), b"ko").unwrap();
+        }
+        assert!(verify_run6_coverage(&profiles, &cfg, &mods).is_err(), "missing RHS d.ko in staged modules.dep");
+        std::fs::write(mods.join("d.ko"), b"ko").unwrap();
+        assert!(verify_run6_coverage(&profiles, &cfg, &mods).is_ok());
     }
 
     #[test]
@@ -862,19 +1183,29 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
     #[test]
     fn merge_qcom_rc_preserves_stock_bootdevice_strips_blocking_waits_and_is_idempotent() {
         let mut rd = Ramdisk { entries: Vec::new() };
-        let stock = b"on fs\n    wait /dev/block/platform/soc/${ro.boot.bootdevice}\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n    write /sys/bus/platform/devices/a600000.ssusb/mode peripheral\n    write /sys/bus/platform/devices/${ro.boot.usb.dwc3_msm}/mode peripheral\n    wait /sys/kernel/boot_adsp/boot\n    wait /sys/class/power_supply/battery\n";
+        let stock = b"on fs\n    wait /dev/block/platform/soc/${ro.boot.bootdevice}\n    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice\n    write /sys/bus/platform/devices/a600000.ssusb/mode peripheral\n    write /sys/bus/platform/devices/${ro.boot.usb.dwc3_msm}/mode peripheral\n    write\t/sys/bus/platform/devices/${ro.boot.usb.dwc3_msm:-a600000.dwc3}/mode peripheral\n    write /sys/devices/platform/soc/a600000.dwc3/mode peripheral\n    wait\t/sys/kernel/boot_adsp/boot\n    wait /sys/class/power_supply/battery\n";
         rd.add("init.recovery.qcom.rc", 0o750, stock.to_vec()).unwrap();
         merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
         let once = rd.find("init.recovery.qcom.rc").unwrap().data.clone();
         let text = std::str::from_utf8(&once).unwrap();
         assert!(text.contains("/dev/block/bootdevice"));
-        assert!(!text.contains("wait /sys/kernel/boot_adsp"));
+        assert!(!text.contains("wait\t/sys/kernel/boot_adsp"));
         assert!(!text.contains("wait /sys/class/power_supply/battery"));
         assert!(!text.contains("ssusb/mode"));
         assert!(!text.contains("dwc3_msm}/mode"));
+        assert!(!text.contains("dwc3_msm:-a600000.dwc3}/mode"));
+        assert!(!text.contains("a600000.dwc3/mode"));
+        assert!(text.contains(QCOM_TUNING_BEGIN));
+        assert!(text.contains(QCOM_TUNING_END));
         assert!(text.contains("policy0/scaling_governor performance"));
         merge_qcom_rc(&mut rd, QCOM_RC).unwrap();
         assert_eq!(rd.find("init.recovery.qcom.rc").unwrap().data, once);
+
+        // Upgrading tuning replaces the delimited block rather than freezing stale rules.
+        merge_qcom_rc(&mut rd, b"on boot\n    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor performance\n    # updated\n").unwrap();
+        let updated = std::str::from_utf8(&rd.find("init.recovery.qcom.rc").unwrap().data).unwrap();
+        assert!(updated.contains("# updated"));
+        assert_eq!(updated.matches(QCOM_TUNING_BEGIN).count(), 1);
     }
 
     #[test]
