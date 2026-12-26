@@ -11,20 +11,28 @@ pub const DATABASE: &str = "/data/misc/keystore/persistent.sqlite";
 /// The kind of thing a row holds: the key itself rather than a certificate.
 const KEY_BLOB: i64 = 0;
 
-/// The handle the secure world knows the key named `alias` by. The
-/// database is opened as it lies, without being written to or waiting on
-/// anyone, since the phone it belongs to is not running.
+/// The handle the secure world knows the key named `alias` by. Only live
+/// lock-settings / system-owned keys (`state = 1`) are returned so an app key
+/// with a colliding alias cannot shadow a system protector key.
 pub fn key_blob(database: &Path, alias: &str) -> Result<Vec<u8>> {
-    let at = format!("file:{}?immutable=1", database.display());
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-    let db = rusqlite::Connection::open_with_flags(&at, flags).with_context(|| format!("open {}", database.display()))?;
+    let (db, _scratch) = crate::secret::open_readonly_sqlite(database)?;
     let mut query = db
         .prepare(
             "SELECT b.blob FROM blobentry b JOIN keyentry k ON b.keyentryid = k.id
-             WHERE k.alias = ?1 AND b.subcomponent_type = ?2 ORDER BY b.id DESC LIMIT 1",
+             WHERE k.alias = ?1
+               AND b.subcomponent_type = ?2
+               AND k.state = 1
+               AND k.key_type = ?3
+               AND (
+                   (k.domain = ?4 AND k.namespace = ?5)
+                   OR (k.domain = ?6 AND (k.namespace % ?7) = ?8)
+               )
+             ORDER BY b.id DESC LIMIT 1",
         )
         .context("ask the key service's store for a key")?;
-    let mut rows = query.query((alias, KEY_BLOB)).context("ask the key service's store for a key")?;
+    let mut rows = query
+        .query((alias, KEY_BLOB, OF_A_PROGRAM, BY_RULE, LOCK_SETTINGS, BY_NUMBER, NUMBERS_PER_USER, SYSTEM))
+        .context("ask the key service's store for a key")?;
     let row = rows
         .next()
         .with_context(|| format!("read what {} says about {alias}", database.display()))?
@@ -195,5 +203,20 @@ mod tests {
     fn a_database_that_is_not_there_is_not_made() {
         assert!(forget_all_but_lock(Path::new("/nowhere/persistent.sqlite"), 0).is_err());
         assert!(!Path::new("/nowhere/persistent.sqlite").exists());
+    }
+
+    #[test]
+    fn untrusted_app_or_inactive_keys_cannot_shadow_locksettings_keys() {
+        let (at, db) = scratch("shadow", true);
+        // Real locksettings key id=1.
+        key(&db, 1, OF_A_PROGRAM, BY_RULE, LOCK_SETTINGS, Some("synthetic_password_abcd"));
+        // App uid 10135 inserts a newer key with the exact same alias.
+        key(&db, 2, OF_A_PROGRAM, BY_NUMBER, 10135, Some("synthetic_password_abcd"));
+        // Inactive (state = 2) locksettings key with newer id=3.
+        db.execute("INSERT INTO keyentry VALUES (3, 0, 2, 103, 'synthetic_password_abcd', 2, x'00')", ()).unwrap();
+        db.execute("INSERT INTO blobentry (subcomponent_type, keyentryid, blob) VALUES (0, 3, ?1)", (b"stale".as_slice(),)).unwrap();
+        drop(db);
+        assert_eq!(key_blob(&at, "synthetic_password_abcd").unwrap(), b"handle 1");
+        std::fs::remove_file(&at).unwrap();
     }
 }

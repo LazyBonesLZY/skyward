@@ -1,9 +1,11 @@
+use anyhow::Context;
 use std::{collections::BTreeSet, path::PathBuf};
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let names = args
         .next()
-        .unwrap()
+        .context("usage: marble-plan <comma-separated-modules> <dir>...")?
         .split(',')
         .map(str::to_owned)
         .collect::<Vec<_>>();

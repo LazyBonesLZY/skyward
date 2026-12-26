@@ -49,6 +49,7 @@ pub fn cmdline_options(cmdline: &str) -> Vec<(String, String)> {
                 }
                 module.clear();
                 option.clear();
+                in_option = false;
                 in_value = false;
                 start = i + 1;
                 in_module = true;
@@ -58,16 +59,19 @@ pub fn cmdline_options(cmdline: &str) -> Vec<(String, String)> {
                     module = cmdline[start..i].to_string();
                     start = i + 1;
                     in_module = false;
+                    in_option = true;
                 }
-                in_option = true;
             }
             b'=' => {
                 if in_option {
                     option = cmdline[start..i].to_string();
                     start = i + 1;
                     in_option = false;
+                    in_value = true;
+                } else if in_module {
+                    // Kernel parameter without a module prefix (e.g. `param=a.b=c`).
+                    in_module = false;
                 }
-                in_value = true;
             }
             _ => {}
         }
@@ -86,7 +90,12 @@ fn config(path: &str) -> Result<Vec<Vec<String>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("read {path}")),
     };
-    Ok(text.split('\n').filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.split(' ').map(str::to_string).collect()).collect())
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_whitespace().map(str::to_string).collect())
+        .collect())
 }
 
 /// Whether `name` matches the shell pattern `pattern`.
@@ -111,6 +120,8 @@ pub struct Modprobe {
     blocklist: BTreeSet<String>,
     /// Modules still loading from an earlier try, left out.
     skip: BTreeSet<String>,
+    /// Modules currently on the active recursion stack (guards against cyclic deps).
+    visiting: BTreeSet<String>,
     loaded: BTreeSet<String>,
     count: usize,
 }
@@ -311,20 +322,27 @@ impl Modprobe {
     }
 
     fn insmod_with_deps(&mut self, module: &str) -> Result<()> {
-        let files = self.deps.get(module).cloned().with_context(|| format!("{module} is not in modules.dep"))?;
-        for dep in files[1..].iter().rev() {
-            self.load(dep).with_context(|| format!("{module} depends on it"))?;
+        if !self.visiting.insert(module.to_string()) {
+            bail!("dependency cycle involving {module}");
         }
-        let pre: Vec<String> = self.pre.iter().filter(|(m, _)| m == module).map(|(_, d)| d.clone()).collect();
-        for dep in &pre {
-            self.load_soft(dep);
-        }
-        self.insmod(&files[0])?;
-        let post: Vec<String> = self.post.iter().filter(|(m, _)| m == module).map(|(_, d)| d.clone()).collect();
-        for dep in &post {
-            self.load_soft(dep);
-        }
-        Ok(())
+        let result = (|| -> Result<()> {
+            let files = self.deps.get(module).cloned().with_context(|| format!("{module} is not in modules.dep"))?;
+            for dep in files[1..].iter().rev() {
+                self.load(dep).with_context(|| format!("{module} depends on it"))?;
+            }
+            let pre: Vec<String> = self.pre.iter().filter(|(m, _)| m == module).map(|(_, d)| d.clone()).collect();
+            for dep in &pre {
+                self.load_soft(dep);
+            }
+            self.insmod(&files[0])?;
+            let post: Vec<String> = self.post.iter().filter(|(m, _)| m == module).map(|(_, d)| d.clone()).collect();
+            for dep in &post {
+                self.load_soft(dep);
+            }
+            Ok(())
+        })();
+        self.visiting.remove(module);
+        result
     }
 
     fn insmod(&mut self, path: &str) -> Result<()> {
@@ -605,5 +623,36 @@ mod tests {
         write(dir.path(), "modules.load.charger", "");
         assert_eq!(load_file(&base, true), "modules.load.charger");
         assert_eq!(load_file(&base, false), "modules.load");
+    }
+
+    #[test]
+    fn cmdline_options_keeps_dots_and_equals_in_values_and_ignores_kernel_params() {
+        assert_eq!(
+            cmdline_options("param=a.b=c foo.bar baz.opt=x.y=z"),
+            [("baz".to_string(), "opt=x.y=z".to_string())],
+            "non-module params and values containing '.' and '=' parse cleanly"
+        );
+    }
+
+    #[test]
+    fn trailing_whitespace_and_crlf_in_modules_dep_do_not_create_empty_deps() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = folder(dir.path());
+        write(dir.path(), "modules.dep", "kernel/hwid.ko:   \r\nkernel/foo.ko:\tbar.ko  \r\n");
+        let m = Modprobe::new(std::slice::from_ref(&base), "modules.load", "").unwrap();
+        assert_eq!(m.deps["hwid"], [format!("{base}/kernel/hwid.ko")]);
+        assert_eq!(m.deps["foo"], [format!("{base}/kernel/foo.ko"), format!("{base}/bar.ko")]);
+    }
+
+    #[test]
+    fn cyclic_dependencies_fail_cleanly_without_stack_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = folder(dir.path());
+        write(dir.path(), "mod_a.ko", "");
+        write(dir.path(), "mod_b.ko", "");
+        write(dir.path(), "modules.dep", "mod_a.ko: mod_b.ko\nmod_b.ko: mod_a.ko\n");
+        let mut m = Modprobe::new(std::slice::from_ref(&base), "modules.load", "").unwrap();
+        let e = m.load("mod_a").unwrap_err();
+        assert!(format!("{e:#}").contains("dependency cycle"), "{e:#}");
     }
 }

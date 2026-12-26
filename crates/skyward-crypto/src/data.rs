@@ -10,6 +10,7 @@ use crate::encryption::{self, key_dir, target, Encryption};
 use crate::gatekeeper::Gatekeeper;
 use crate::keymint::KeyMint;
 use crate::keystore::{StoredKey, Unwrap};
+use crate::secret::SecretBytes;
 use crate::token::Token;
 use crate::user::Bound;
 use crate::weaver::Weaver;
@@ -46,10 +47,10 @@ pub fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption) ->
 /// itself: what comes back is wrapped again, for this start only.
 fn hardware_key(service: &KeyMint, dir: &Path, wrapped: bool) -> Result<Vec<u8>> {
     let stored = StoredKey::load(dir).with_context(|| format!("read the key in {}", dir.display()))?;
-    let key = stored.unwrap(Unwrap::Hardware(service)).with_context(|| format!("unwrap the key in {}", dir.display()))?;
+    let key = SecretBytes::new(stored.unwrap(Unwrap::Hardware(service)).with_context(|| format!("unwrap the key in {}", dir.display()))?);
     match wrapped {
         true => service.ephemeral_storage_key(&key).with_context(|| format!("make the key in {} usable now", dir.display())),
-        false => Ok(key),
+        false => Ok(key.to_vec()),
     }
 }
 
@@ -161,8 +162,9 @@ fn reach(keys: Option<&KeyMint>, entries: &[Entry], read_only: bool) -> Result<R
     let Some((entry, encryption)) = encryption::whole(entries)? else {
         return Ok(Reached { device: PathBuf::from(device), mapped: false });
     };
-    let key = storage_key(key_service(keys)?, entry, &encryption)?;
+    let key = SecretBytes::new(storage_key(key_service(keys)?, entry, &encryption)?);
     let sectors = skyward_block::size_bytes(&device)? / 512;
+    anyhow::ensure!(sectors >= 8, "data partition {device} is too small ({sectors} sectors) for encryption");
     let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], read_only)?;
     Ok(Reached { device: mapped, mapped: true })
 }
@@ -257,19 +259,32 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     let mut owner = Note::default();
     for user in open_users(service)? {
         // HyperOS can provision DE keys before a secondary profile has a
-        // credential directory. Leave its CE storage locked and continue.
+        // complete credential directory, or leave an empty/legacy spblob dir.
+        // Leave that secondary profile locked rather than blocking Owner.
         if user != OWNER && missing_secondary_dir(user, std::fs::symlink_metadata(blobs(user))) {
             eprintln!("Skyward: leaving user {user} locked (no spblob directory)");
             continue;
         }
-        let protector = protector(user)?;
-        match protector.lock {
-            None => {
-                let note = open_user_files(service, user, None, None)?;
-                if user == OWNER {
-                    owner = note;
-                }
+        let protector = match protector(user) {
+            Ok(p) => p,
+            Err(e) if user != OWNER => {
+                eprintln!("Skyward: leaving user {user} locked ({e:#})");
+                continue;
             }
+            Err(e) => return Err(e),
+        };
+        match protector.lock {
+            None => match open_user_files(service, user, None, None) {
+                Ok(note) => {
+                    if user == OWNER {
+                        owner = note;
+                    }
+                }
+                Err(e) if user != OWNER => {
+                    eprintln!("Skyward: leaving user {user} locked ({e:#})");
+                }
+                Err(e) => return Err(e),
+            },
             Some(lock) => closed.push(Closed { user, lock: lock.kind, made_up: made_up(user, &protector.id), why: None }),
         }
     }
@@ -336,7 +351,7 @@ const USER_KEYS: &str = "/data/misc/vold/user_keys";
 fn open_shared(service: &KeyMint) -> Result<[u8; crate::fscrypt::NAME_BYTES]> {
     let mode = std::fs::read_to_string(FILE_MODE).with_context(|| format!("read {FILE_MODE}"))?;
     let wrapped = crate::fscrypt::hardware_wrapped(mode.trim());
-    let raw = hardware_key(service, Path::new(SHARED_KEY), wrapped)?;
+    let raw = SecretBytes::new(hardware_key(service, Path::new(SHARED_KEY), wrapped)?);
     let name = crate::fscrypt::add_key(Path::new(MOUNT), &raw, wrapped)?;
     let recorded = crate::fscrypt::recorded_name(Path::new(SHARED_NAME))?;
     if name != recorded {
@@ -363,13 +378,23 @@ fn users() -> Result<Vec<u32>> {
 fn open_users(service: &KeyMint) -> Result<Vec<u32>> {
     let mode = std::fs::read_to_string(FILE_MODE).with_context(|| format!("read {FILE_MODE}"))?;
     let wrapped = crate::fscrypt::hardware_wrapped(mode.trim());
-    let users = users()?;
-    for user in &users {
+    let mut opened = Vec::new();
+    for user in users()? {
         let dir = Path::new(USER_KEYS).join("de").join(user.to_string());
-        let raw = hardware_key(service, &dir, wrapped)?;
-        crate::fscrypt::add_key(Path::new(MOUNT), &raw, wrapped)?;
+        let res = (|| -> Result<()> {
+            let raw = SecretBytes::new(hardware_key(service, &dir, wrapped)?);
+            crate::fscrypt::add_key(Path::new(MOUNT), &raw, wrapped)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => opened.push(user),
+            Err(e) if user != OWNER => {
+                eprintln!("Skyward: skipping user {user} DE key ({e:#})");
+            }
+            Err(e) => return Err(e),
+        }
     }
-    Ok(users)
+    Ok(opened)
 }
 
 /// Where a phone keeps what it needs to recover a user's own secret.
@@ -394,7 +419,15 @@ fn protector(user: u32) -> Result<crate::user::Protector> {
             ids.push(id.to_string());
         }
     }
-    let id = match crate::locksettings::current_protector(Path::new(crate::locksettings::DATABASE), user)? {
+    let recorded = match crate::locksettings::current_protector(Path::new(crate::locksettings::DATABASE), user) {
+        Ok(recorded) => recorded,
+        Err(e) if !Path::new(crate::locksettings::DATABASE).exists() => {
+            eprintln!("Skyward: locksettings database absent ({e:#}); falling back to sole spblob");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let id = match recorded {
         Some(recorded) => {
             anyhow::ensure!(
                 ids.contains(&recorded),
@@ -519,18 +552,18 @@ const TAG_BYTES: usize = 16;
 /// shows at /sdcard.
 fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owner: Option<&Token>) -> Result<Note> {
     let protector = protector(user)?;
-    let stretched = match &protector.lock {
+    let stretched = SecretBytes::new(match &protector.lock {
         Some(lock) => {
-            let typed = match made_up_credential(service, user, &protector.id, owner)? {
+            let typed = SecretBytes::new(match made_up_credential(service, user, &protector.id, owner)? {
                 Some(made_up) => made_up,
                 None => credential
                     .with_context(|| format!("user {user} has set a screen lock, and their files do not open without it"))?
                     .to_vec(),
-            };
+            });
             lock.stretched(&typed).context("stretch the credential")?
         }
         None => crate::user::stretched_without_credential(),
-    };
+    });
     let (secret, note) = match (&protector.bound, &protector.lock) {
         // The weaver checks the credential itself, and gives back the value
         // the secret is bound to only for the right one. The key holding
@@ -538,23 +571,29 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         (Bound::Weaver(slot), _) => {
             let binder = Binder::open()?;
             let weaver = Weaver::open(&binder)?;
-            let key = crate::user::weaver_key(&stretched, weaver.config()?.key_bytes)?;
-            let value = weaver.read(*slot, &key)?;
-            (crate::user::weaver_protector_secret(&stretched, &value), None)
+            let key = SecretBytes::new(crate::user::weaver_key(&stretched, weaver.config()?.key_bytes)?);
+            let value = SecretBytes::new(weaver.read(*slot, &key)?);
+            (SecretBytes::new(crate::user::weaver_protector_secret(&stretched, &value)), None)
         }
         // The key holding this user's secret is guarded by the screen lock,
         // so the secure world has to be shown the credential itself before
         // it will use that key.
         (Bound::Secdiscardable(secdiscardable), Some(lock)) => {
-            let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
-            let note = Gatekeeper::open(&binder, &hardware)?.verify(
+            let binder = Binder::open()?;
+            let hardware = if skyward_binder::service::declared(&binder, crate::gatekeeper::SERVICE)? {
+                None
+            } else {
+                Some(Binder::hardware()?)
+            };
+            let gk_password = SecretBytes::new(crate::user::gatekeeper_password(&stretched));
+            let note = Gatekeeper::open_opt(&binder, hardware.as_ref())?.verify(
                 TYPED_SLOT + user,
                 &lock.enrolled,
-                &crate::user::gatekeeper_password(&stretched),
+                &gk_password,
             )?;
-            (crate::user::protector_secret(&stretched, secdiscardable), Some(note))
+            (SecretBytes::new(crate::user::protector_secret(&stretched, secdiscardable)), Some(note))
         }
-        (Bound::Secdiscardable(secdiscardable), None) => (crate::user::protector_secret(&stretched, secdiscardable), None),
+        (Bound::Secdiscardable(secdiscardable), None) => (SecretBytes::new(crate::user::protector_secret(&stretched, secdiscardable)), None),
     };
     let held = crate::keystore2::key_blob(Path::new(crate::keystore2::DATABASE), &protector.key_alias())?;
     let content = crate::user::content(&protector.blob)?;
@@ -562,21 +601,23 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         anyhow::bail!("the user's blob is too short to hold anything");
     }
     let (nonce, body) = content.split_at(NONCE_BYTES);
-    let inner = service
-        .gcm_decrypt(&held, &[], nonce, body, note.as_ref())
-        .context("open what the secure world holds the user's blob closed with")?;
-    let synthetic_password = crate::user::open_inner(&secret, &inner)?;
-    let file_secret = crate::user::file_secret(&synthetic_password);
+    let inner = SecretBytes::new(
+        service
+            .gcm_decrypt(&held, &[], nonce, body, note.as_ref())
+            .context("open what the secure world holds the user's blob closed with")?,
+    );
+    let synthetic_password = SecretBytes::new(crate::user::open_inner(&secret, &inner)?);
+    let file_secret = SecretBytes::new(crate::user::file_secret(&synthetic_password));
 
     let mode = std::fs::read_to_string(FILE_MODE).with_context(|| format!("read {FILE_MODE}"))?;
     let wrapped = crate::fscrypt::hardware_wrapped(mode.trim());
     let dir = Path::new(USER_KEYS).join("ce").join(user.to_string()).join("current");
     let stored = StoredKey::load(&dir).with_context(|| format!("read the key in {}", dir.display()))?;
-    let raw = stored.unwrap(Unwrap::<KeyMint>::Secret(&file_secret)).with_context(|| format!("unwrap the key in {}", dir.display()))?;
-    let raw = match wrapped {
-        true => service.ephemeral_storage_key(&raw).with_context(|| format!("make the key in {} usable now", dir.display()))?,
-        false => raw,
-    };
+    let unwrapped = SecretBytes::new(stored.unwrap(Unwrap::<KeyMint>::Secret(&file_secret)).with_context(|| format!("unwrap the key in {}", dir.display()))?);
+    let raw = SecretBytes::new(match wrapped {
+        true => service.ephemeral_storage_key(&unwrapped).with_context(|| format!("make the key in {} usable now", dir.display()))?,
+        false => unwrapped.to_vec(),
+    });
     crate::fscrypt::add_key(Path::new(MOUNT), &raw, wrapped)?;
     if user == OWNER {
         show_owner_storage()?;
@@ -604,9 +645,14 @@ fn secret_note(user: u32, synthetic_password: &[u8]) -> Result<Note> {
         return Ok(Note::default());
     }
     let enrolled = std::fs::read(&handle).with_context(|| format!("read {}", handle.display()))?;
-    let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
-    let password = crate::user::secret_gatekeeper_password(synthetic_password);
-    let asked = Gatekeeper::open(&binder, &hardware)
+    let binder = Binder::open()?;
+    let hardware = if skyward_binder::service::declared(&binder, crate::gatekeeper::SERVICE)? {
+        None
+    } else {
+        Some(Binder::hardware()?)
+    };
+    let password = SecretBytes::new(crate::user::secret_gatekeeper_password(synthetic_password));
+    let asked = Gatekeeper::open_opt(&binder, hardware.as_ref())
         .and_then(|gatekeeper| gatekeeper.verify(user, &enrolled, &password))
         .with_context(|| format!("have the secure world check the secret behind user {user}'s credential"));
     Ok(match asked {

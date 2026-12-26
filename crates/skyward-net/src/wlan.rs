@@ -140,6 +140,7 @@ pub fn networks(found: &[Bss]) -> Vec<Network> {
                 if bss.signal > n.signal {
                     n.signal = bss.signal;
                     n.frequency = bss.frequency;
+                    n.security = bss.security;
                 }
             }
             None => out.push(Network {
@@ -237,6 +238,11 @@ mod tests {
         assert_eq!(n[1].bands, Bands { ghz2: false, ghz5: true, ghz6: false });
         assert_eq!(Bands::of(5955), Bands { ghz2: false, ghz5: false, ghz6: true });
         assert_eq!(n[2].ssid, b"\xff\xfe", "a name that is not UTF-8 is joined as it is");
+        let mixed = [
+            Bss { security: Security::Open, ..bss(10, b"Dual", -80, 2412) },
+            Bss { security: Security::Sae, ..bss(11, b"Dual", -40, 5180) },
+        ];
+        assert_eq!(networks(&mixed)[0].security, Security::Sae, "stronger AP's security wins");
     }
 
     fn joining() -> Joined {

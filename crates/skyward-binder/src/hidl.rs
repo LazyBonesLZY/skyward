@@ -133,15 +133,41 @@ impl Payload for Message {
     }
 }
 
+/// Validated kernel mmap bounds and driver-translated object offsets for a
+/// Binder reply, required before dereferencing HIDL `BINDER_TYPE_PTR` buffers.
+struct Bounds<'a> {
+    mmap_start: usize,
+    mmap_len: usize,
+    offsets: &'a [u64],
+}
+
 /// Reads back what a hardware service answered.
 pub struct Answer<'a> {
     data: &'a [u8],
     at: usize,
+    bounds: Option<Bounds<'a>>,
 }
 
 impl<'a> Answer<'a> {
     pub fn new(data: &'a [u8]) -> Answer<'a> {
-        Answer { data, at: 0 }
+        Answer { data, at: 0, bounds: None }
+    }
+
+    /// Read a HIDL answer backed by a validated Binder [`Reply`](crate::driver::Reply),
+    /// enabling safe bounds- and offset-checked dereferencing of `pointed()` buffers.
+    #[cfg(target_os = "android")]
+    pub fn from_reply(reply: &'a crate::driver::Reply<'_>) -> Answer<'a> {
+        let (mmap_start, mmap_len) = reply.binder().mmap_range();
+        Answer {
+            data: reply.bytes(),
+            at: 0,
+            bounds: Some(Bounds { mmap_start, mmap_len, offsets: reply.offsets() }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_bounds(data: &'a [u8], mmap_start: usize, mmap_len: usize, offsets: &'a [u64]) -> Answer<'a> {
+        Answer { data, at: 0, bounds: Some(Bounds { mmap_start, mmap_len, offsets }) }
     }
 
     /// Whether the call went through. A service that refused says so first,
@@ -168,8 +194,10 @@ impl<'a> Answer<'a> {
 
     /// The bytes an address in the reply points at. The driver has already
     /// moved them into this program's own room and rewritten the address,
-    /// so they are read where they lie.
+    /// so they are read where they lie after checking that this entry was
+    /// translated by the driver and lies inside the mapped binder region.
     pub fn pointed(&mut self) -> Result<&'a [u8]> {
+        let offset = self.at as u64;
         let raw = self.take(ADDRESS_BYTES)?;
         let kind = u32::from_le_bytes(raw[0..4].try_into().expect("four bytes"));
         if kind != ADDRESS {
@@ -177,10 +205,26 @@ impl<'a> Answer<'a> {
         }
         let at = u64::from_le_bytes(raw[8..16].try_into().expect("eight bytes"));
         let length = u64::from_le_bytes(raw[16..24].try_into().expect("eight bytes"));
+        let Some(bounds) = &self.bounds else {
+            bail!("cannot dereference a HIDL buffer pointer without a validated binder reply");
+        };
+        if !bounds.offsets.contains(&offset) {
+            bail!("the HIDL buffer at offset {offset} was not translated by the binder driver");
+        }
+        if length == 0 {
+            return Ok(&[]);
+        }
         if at == 0 {
             bail!("the service left out something the call asked for");
         }
-        Ok(unsafe { std::slice::from_raw_parts(at as *const u8, length as usize) })
+        let start = usize::try_from(at).context("HIDL buffer address out of range")?;
+        let len = usize::try_from(length).context("HIDL buffer length out of range")?;
+        let end = start.checked_add(len).context("HIDL buffer range overflows")?;
+        let mmap_end = bounds.mmap_start.checked_add(bounds.mmap_len).context("binder mmap range overflows")?;
+        if start < bounds.mmap_start || end > mmap_end {
+            bail!("the HIDL buffer [{start:#x}..{end:#x}) lies outside the binder mapping");
+        }
+        Ok(unsafe { std::slice::from_raw_parts(start as *const u8, len) })
     }
 
     /// Text the far side wrote as its own value rather than as a frame.
@@ -189,7 +233,11 @@ impl<'a> Answer<'a> {
         if units < 0 {
             bail!("text of length {units} was read where some was expected");
         }
-        let raw = self.take((units as usize + 1) * 2)?;
+        let byte_len = (units as usize)
+            .checked_add(1)
+            .and_then(|u| u.checked_mul(2))
+            .with_context(|| format!("text length {units} overflows"))?;
+        let raw = self.take(byte_len)?;
         while !self.at.is_multiple_of(4) && self.at < self.data.len() {
             self.at += 1;
         }
@@ -206,7 +254,7 @@ impl<'a> Answer<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.at + n;
+        let end = self.at.checked_add(n).with_context(|| format!("reading {n} bytes at {} overflows", self.at))?;
         if end > self.data.len() {
             bail!("the reply holds {} bytes, {n} more were read at {}", self.data.len(), self.at);
         }
@@ -231,7 +279,7 @@ pub fn find<'a>(binder: &'a crate::driver::Binder, interface: &str, instance: &s
     call.text(interface);
     call.text(instance);
     let reply = directory.transact(GET, &call).with_context(|| format!("look up {interface}/{instance}"))?;
-    let mut read = Answer::new(reply.bytes());
+    let mut read = Answer::from_reply(&reply);
     read.status().with_context(|| format!("look up {interface}/{instance}"))?;
     match read.object().with_context(|| format!("read what the directory answered for {interface}"))? {
         Some(handle) => Ok(Some(Handle::hold(reply.binder(), handle)?)),
@@ -248,7 +296,7 @@ pub fn describes(service: &crate::driver::Handle) -> Result<String> {
     const BASE: &str = "android.hidl.base@1.0::IBase";
     const DESCRIBE: u32 = 256_136_003;
     let reply = service.transact(DESCRIBE, &Message::call(BASE)).context("ask the service what it serves")?;
-    let mut read = Answer::new(reply.bytes());
+    let mut read = Answer::from_reply(&reply);
     read.status().context("ask the service what it serves")?;
     let frame = read.pointed().context("read the frame of what the service serves")?;
     if frame.len() < FRAME_BYTES {
@@ -355,5 +403,35 @@ mod tests {
         assert!(!read.bool().unwrap());
         assert_eq!(read.i32().unwrap(), 7, "what follows it starts four bytes on");
         assert!(Answer::new(&[1, 0]).bool().is_err());
+    }
+
+    fn ptr_object(at: u64, length: u64) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(ADDRESS_BYTES);
+        raw.extend_from_slice(&ADDRESS.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&at.to_le_bytes());
+        raw.extend_from_slice(&length.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn pointed_requires_validated_bounds_and_driver_offsets() {
+        let backing = [10u8, 20, 30, 40];
+        let base = backing.as_ptr() as usize;
+        let obj = ptr_object(base as u64, 4);
+        // Without validated reply bounds, Answer::new refuses dereferencing.
+        assert!(Answer::new(&obj).pointed().is_err());
+        // Untranslated offset is rejected.
+        assert!(Answer::with_bounds(&obj, base, backing.len(), &[]).pointed().is_err());
+        // Out-of-bounds length is rejected.
+        let oob = ptr_object(base as u64, 8);
+        assert!(Answer::with_bounds(&oob, base, backing.len(), &[0]).pointed().is_err());
+        // Valid translated buffer succeeds.
+        assert_eq!(Answer::with_bounds(&obj, base, backing.len(), &[0]).pointed().unwrap(), &backing);
+        // Empty HIDL buffer with null pointer succeeds as empty slice.
+        let empty = ptr_object(0, 0);
+        assert_eq!(Answer::with_bounds(&empty, base, backing.len(), &[0]).pointed().unwrap(), &[] as &[u8]);
     }
 }

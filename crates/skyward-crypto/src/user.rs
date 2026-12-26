@@ -131,8 +131,23 @@ impl Lock {
     /// Stretch what the user typed into the secret the rest of this works
     /// from. The work is deliberately slow, and the phone chose how slow.
     pub fn stretched(&self, credential: &[u8]) -> Result<Vec<u8>> {
+        const MAX_SCRYPT_BYTES: u64 = 256 * 1024 * 1024;
         let [log_n, log_r, log_p] = self.cost;
-        let cost = scrypt::Params::new(log_n, 1 << log_r, 1 << log_p, STRETCHED_BYTES)
+        let r = 1u32
+            .checked_shl(u32::from(log_r))
+            .ok_or_else(|| anyhow::anyhow!("the phone asks for scrypt block size 2^{log_r}, which overflows"))?;
+        let p = 1u32
+            .checked_shl(u32::from(log_p))
+            .ok_or_else(|| anyhow::anyhow!("the phone asks for scrypt parallelism 2^{log_p}, which overflows"))?;
+        let n = 1u64
+            .checked_shl(u32::from(log_n))
+            .ok_or_else(|| anyhow::anyhow!("the phone asks for scrypt cost 2^{log_n}, which overflows"))?;
+        let mem = 128u64.checked_mul(n).and_then(|v| v.checked_mul(u64::from(r)));
+        ensure!(
+            mem.is_some_and(|m| m <= MAX_SCRYPT_BYTES),
+            "the phone asks for scrypt cost ({log_n}, {log_r}, {log_p}), which exceeds the memory limit"
+        );
+        let cost = scrypt::Params::new(log_n, r, p, STRETCHED_BYTES)
             .map_err(|e| anyhow::anyhow!("the phone asks for stretching this code cannot do: {e}"))?;
         let mut out = vec![0u8; STRETCHED_BYTES];
         scrypt::scrypt(credential, &self.salt, &cost, &mut out).map_err(|e| anyhow::anyhow!("stretch the credential: {e}"))?;
@@ -148,7 +163,7 @@ struct Record<'a> {
 
 impl<'a> Record<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.at + n;
+        let end = self.at.checked_add(n).ok_or_else(|| anyhow::anyhow!("reading {n} bytes at {} overflows", self.at))?;
         if end > self.raw.len() {
             bail!("the phone's record holds {} bytes, {n} more were read at {}", self.raw.len(), self.at);
         }
@@ -235,11 +250,12 @@ pub fn open_inner(secret: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
         bail!("the user's blob is {} bytes, too few to hold anything", blob.len());
     }
     let mut key = personalized_hash(PROTECTOR_SECRET, &[secret]);
-    key.truncate(KEY_BYTES);
     let (nonce, body) = blob.split_at(NONCE_BYTES);
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
+    let plain = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..KEY_BYTES]))
         .decrypt(Nonce::from_slice(nonce), body)
-        .map_err(|_| anyhow::anyhow!("the user's blob did not come apart; the secret is not the one it was closed with"))
+        .map_err(|_| anyhow::anyhow!("the user's blob did not come apart; the secret is not the one it was closed with"));
+    crate::secret::zeroize_bytes(&mut key);
+    plain
 }
 
 /// What the phone put in the blob, past the two bytes that say how it is
@@ -429,5 +445,11 @@ mod tests {
     fn a_cost_no_machine_could_pay_is_an_error_rather_than_a_wait() {
         let lock = Lock { kind: Lock::PIN, cost: [64, 3, 1], salt: b"salt".to_vec(), enrolled: Vec::new() };
         assert!(lock.stretched(b"1234").is_err());
+        let overflow_r = Lock { kind: Lock::PIN, cost: [11, 32, 1], salt: b"salt".to_vec(), enrolled: Vec::new() };
+        assert!(overflow_r.stretched(b"1234").is_err());
+        let overflow_p = Lock { kind: Lock::PIN, cost: [11, 3, 40], salt: b"salt".to_vec(), enrolled: Vec::new() };
+        assert!(overflow_p.stretched(b"1234").is_err());
+        let huge_mem = Lock { kind: Lock::PIN, cost: [22, 3, 1], salt: b"salt".to_vec(), enrolled: Vec::new() };
+        assert!(huge_mem.stretched(b"1234").is_err());
     }
 }

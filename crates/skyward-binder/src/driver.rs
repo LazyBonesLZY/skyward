@@ -10,7 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The driver every program on the phone reaches its neighbours through.
 const DEVICE: &str = "/dev/binder";
@@ -54,6 +54,8 @@ pub struct Binder {
     map: *mut libc::c_void,
     /// The objects this end serves to other programs, where it serves any.
     served: Option<Arc<Objects<Binder>>>,
+    /// Cached service-manager protocol detected on this driver.
+    pub(crate) protocol: OnceLock<crate::service::Protocol>,
 }
 
 // The driver keeps what each thread is in the middle of by the thread that
@@ -69,6 +71,11 @@ unsafe impl Sync for Binder {}
 struct Waiting {
     words: Vec<u8>,
     replies: Vec<Parcel>,
+    /// Lent object numbers carried in `BC_REPLY` parcels queued in `words`.
+    pending_reply_objects: Vec<u64>,
+    /// Lent object numbers carried in the most recently transmitted `BC_REPLY`,
+    /// released if the driver reports `BR_DEAD_REPLY`/`BR_FAILED_REPLY`/`BR_FROZEN_REPLY`.
+    sent_reply_objects: Vec<u64>,
 }
 
 impl Waiting {
@@ -119,7 +126,23 @@ impl Binder {
         if map == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("map the driver's replies");
         }
-        Ok(Binder { file, map, served })
+        Ok(Binder { file, map, served, protocol: OnceLock::new() })
+    }
+
+    /// The mapped reply window `(base, len)` for validating driver pointers.
+    pub(crate) fn mmap_range(&self) -> (usize, usize) {
+        (self.map as usize, MAP_BYTES)
+    }
+
+    /// Validate that `[addr, addr + len)` lies inside this binder's mmap region.
+    fn validate_mmap_slice(&self, addr: u64, len: u64) -> Result<(usize, usize)> {
+        let start = usize::try_from(addr).context("binder pointer out of address range")?;
+        let size = usize::try_from(len).context("binder buffer length out of range")?;
+        let end = start.checked_add(size).context("binder buffer range overflows")?;
+        let mmap_start = self.map as usize;
+        let mmap_end = mmap_start.checked_add(MAP_BYTES).context("binder mmap range overflows")?;
+        ensure!(start >= mmap_start && end <= mmap_end, "binder buffer [{start:#x}..{end:#x}) lies outside mapped region");
+        Ok((start, size))
     }
 
     /// The service directory, which every program reaches at handle 0. The
@@ -160,17 +183,27 @@ impl Binder {
         // the other side sent lands in the mapped room, not here. While the
         // reply is awaited the other side may call back into an object
         // served here, which is answered and the waiting gone on with.
-        let mut waiting = Waiting { words: write, replies: Vec::new() };
+        let mut waiting = Waiting { words: write, ..Waiting::default() };
         let mut said = [0u8; SAID_BYTES];
         loop {
             let heard = self.exchange(&mut waiting, &mut said).context("send a call")?;
-            if let Some(reply) = self.take_in(&said[..heard], &mut waiting, true)? {
-                // What is still waiting to be told is told now: nothing
-                // asks the driver on this thread again for certain.
-                if !waiting.words.is_empty() {
-                    self.exchange(&mut waiting, &mut []).context("answer the driver")?;
+            let result = self.take_in(&said[..heard], &mut waiting, true);
+            match result {
+                Ok(Some(reply)) => {
+                    // What is still waiting to be told is told now: nothing
+                    // asks the driver on this thread again for certain.
+                    if !waiting.words.is_empty() {
+                        self.exchange(&mut waiting, &mut []).context("answer the driver")?;
+                    }
+                    return Ok(reply);
                 }
-                return Ok(reply);
+                Ok(None) => {}
+                Err(e) => {
+                    if !waiting.words.is_empty() {
+                        let _ = self.exchange(&mut waiting, &mut []);
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -205,6 +238,9 @@ impl Binder {
         ensure!(bwr.write_consumed == bwr.write_size, "the driver took {} of the {} bytes it was told", bwr.write_consumed, bwr.write_size);
         waiting.words.clear();
         waiting.replies.clear();
+        if !waiting.pending_reply_objects.is_empty() {
+            waiting.sent_reply_objects.append(&mut waiting.pending_reply_objects);
+        }
         Ok(bwr.read_consumed as usize)
     }
 
@@ -213,7 +249,10 @@ impl Binder {
     fn take_call(&self, td: &TransactionData, waiting: &mut Waiting) {
         let data = match td.data_size {
             0 => &[][..],
-            size => unsafe { std::slice::from_raw_parts(td.buffer as *const u8, size as usize) },
+            size => match self.validate_mmap_slice(td.buffer, size) {
+                Ok((start, len)) => unsafe { std::slice::from_raw_parts(start as *const u8, len) },
+                Err(_) => &[][..],
+            },
         };
         let answer = match &self.served {
             Some(objects) => objects.answer(self, td.cookie, td.code, data),
@@ -239,24 +278,32 @@ impl Binder {
             offsets: reply.addresses().as_ptr() as u64,
             ..TransactionData::default()
         };
+        waiting.pending_reply_objects.extend(reply.local_objects());
         waiting.tell(BC_REPLY, bytes_of(&back));
         waiting.replies.push(reply);
     }
 
     /// What the driver said, taken in: the reply among it if it has come.
     /// What it says of the objects served here is answered, and a call on
-    /// one of them is taken, each answer waiting to be told.
+    /// one of them is taken, each answer waiting to be told. All notices in
+    /// `said` are processed so trailing refcount or transaction commands are
+    /// never discarded when a reply appears earlier in the same buffer.
     ///
     /// `calling` says a call made on this thread awaits its reply. Without
     /// one, what the driver says of a reply that did not arrive is of a
     /// reply this thread gave, to a caller that has gone since: there is
     /// nobody left to tell.
     fn take_in(&self, mut said: &[u8], waiting: &mut Waiting, calling: bool) -> Result<Option<Reply<'_>>> {
+        let mut received: Option<Reply<'_>> = None;
+        let mut reply_error: Option<anyhow::Error> = None;
         while said.len() >= 4 {
             let note = u32::from_ne_bytes(said[..4].try_into().expect("four bytes"));
             said = &said[4..];
             match note {
-                BR_NOOP | BR_OK | BR_TRANSACTION_COMPLETE | BR_SPAWN_LOOPER => {}
+                BR_NOOP | BR_OK | BR_SPAWN_LOOPER => {}
+                BR_TRANSACTION_COMPLETE => {
+                    waiting.sent_reply_objects.clear();
+                }
                 // Another program has come to hold an object served here,
                 // which the driver wants acknowledged before it says so
                 // again.
@@ -281,25 +328,94 @@ impl Binder {
                     let raw = part(&mut said, size_of::<TransactionData>())?;
                     let td: TransactionData = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
                     if td.flags & TF_STATUS_CODE != 0 {
-                        let code = unsafe { std::ptr::read_unaligned(td.buffer as *const i32) };
-                        self.free(td.buffer)?;
-                        bail!("the call failed in the driver with error {code}");
+                        let code = if td.data_size >= 4 && self.validate_mmap_slice(td.buffer, 4).is_ok() {
+                            unsafe { std::ptr::read_unaligned(td.buffer as *const i32) }
+                        } else {
+                            -1
+                        };
+                        waiting.tell(BC_FREE_BUFFER, &td.buffer.to_ne_bytes());
+                        if reply_error.is_none() {
+                            reply_error = Some(anyhow::anyhow!("the call failed in the driver with error {code}"));
+                        }
+                        continue;
                     }
-                    let data = unsafe { std::slice::from_raw_parts(td.buffer as *const u8, td.data_size as usize) };
-                    return Ok(Some(Reply { binder: self, buffer: td.buffer, data }));
+                    if received.is_some() {
+                        waiting.tell(BC_FREE_BUFFER, &td.buffer.to_ne_bytes());
+                        if reply_error.is_none() {
+                            reply_error = Some(anyhow::anyhow!("the driver delivered two replies to one call"));
+                        }
+                        continue;
+                    }
+                    let data_len = if td.data_size == 0 {
+                        0
+                    } else {
+                        match self.validate_mmap_slice(td.buffer, td.data_size) {
+                            Ok((_, len)) => len,
+                            Err(e) => {
+                                waiting.tell(BC_FREE_BUFFER, &td.buffer.to_ne_bytes());
+                                if reply_error.is_none() {
+                                    reply_error = Some(e);
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    let mut offsets = Vec::new();
+                    if td.offsets_size > 0
+                        && td.offsets_size.is_multiple_of(8)
+                        && let Ok((off_start, off_len)) = self.validate_mmap_slice(td.offsets, td.offsets_size)
+                    {
+                        let count = off_len / 8;
+                        offsets.reserve(count);
+                        for i in 0..count {
+                            let ptr = (off_start + i * 8) as *const u64;
+                            offsets.push(unsafe { std::ptr::read_unaligned(ptr) });
+                        }
+                    }
+                    received = Some(Reply { binder: self, buffer: td.buffer, data_len, offsets });
                 }
-                BR_DEAD_REPLY | BR_FAILED_REPLY | BR_FROZEN_REPLY if !calling => {}
-                BR_DEAD_REPLY => bail!("the other side is gone"),
-                BR_FAILED_REPLY => bail!("the driver refused the call"),
-                BR_FROZEN_REPLY => bail!("the other side is frozen"),
+                BR_DEAD_REPLY | BR_FAILED_REPLY | BR_FROZEN_REPLY if !calling => {
+                    if let Some(objects) = &self.served {
+                        for cookie in waiting.sent_reply_objects.drain(..) {
+                            objects.let_go(self, cookie);
+                        }
+                    } else {
+                        waiting.sent_reply_objects.clear();
+                    }
+                }
+                BR_DEAD_REPLY => {
+                    if reply_error.is_none() {
+                        reply_error = Some(anyhow::anyhow!("the other side is gone"));
+                    }
+                }
+                BR_FAILED_REPLY => {
+                    if reply_error.is_none() {
+                        reply_error = Some(anyhow::anyhow!("the driver refused the call"));
+                    }
+                }
+                BR_FROZEN_REPLY => {
+                    if reply_error.is_none() {
+                        reply_error = Some(anyhow::anyhow!("the other side is frozen"));
+                    }
+                }
                 BR_ERROR => {
                     let code = i32::from_ne_bytes(part(&mut said, 4)?.try_into().expect("four bytes"));
-                    bail!("the driver reported error {code}");
+                    if reply_error.is_none() {
+                        reply_error = Some(anyhow::anyhow!("the driver reported error {code}"));
+                    }
                 }
-                other => bail!("the driver said {other:#x}, which Skyward does not know"),
+                other => {
+                    if reply_error.is_none() {
+                        reply_error = Some(anyhow::anyhow!("the driver said {other:#x}, which Skyward does not know"));
+                    }
+                    break;
+                }
             }
         }
-        Ok(None)
+        if let Some(err) = reply_error {
+            return Err(err);
+        }
+        Ok(received)
     }
 
     /// Tell the driver something that needs no answer.
@@ -311,7 +427,9 @@ impl Binder {
             write_buffer: write.as_ptr() as u64,
             ..WriteRead::default()
         };
-        unsafe { call(&self.file, BINDER_WRITE_READ, &mut bwr as *mut WriteRead as *mut libc::c_void) }.context("tell the driver")
+        unsafe { call(&self.file, BINDER_WRITE_READ, &mut bwr as *mut WriteRead as *mut libc::c_void) }.context("tell the driver")?;
+        ensure!(bwr.write_consumed == bwr.write_size, "the driver took {} of the {} bytes it was told", bwr.write_consumed, bwr.write_size);
+        Ok(())
     }
 
     fn free(&self, buffer: u64) -> Result<()> {
@@ -380,18 +498,27 @@ impl Drop for Handle<'_> {
 pub struct Reply<'a> {
     binder: &'a Binder,
     buffer: u64,
-    data: &'a [u8],
+    data_len: usize,
+    offsets: Vec<u64>,
 }
 
 impl<'a> Reply<'a> {
     pub fn read(&self) -> Reader<'_> {
-        Reader::new(self.data)
+        Reader::new(self.bytes())
     }
 
     /// The reply as it lies in the driver's room, for a layout the plain
-    /// reader does not know.
-    pub fn bytes(&self) -> &'a [u8] {
-        self.data
+    /// reader does not know. Tied to `&self` so the slice cannot outlive the
+    /// `BC_FREE_BUFFER` sent when `Reply` is dropped.
+    pub fn bytes(&self) -> &[u8] {
+        if self.data_len == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.buffer as *const u8, self.data_len) }
+    }
+
+    pub(crate) fn offsets(&self) -> &[u64] {
+        &self.offsets
     }
 
     pub fn binder(&self) -> &'a Binder {
@@ -401,6 +528,8 @@ impl<'a> Reply<'a> {
 
 impl Drop for Reply<'_> {
     fn drop(&mut self) {
-        let _ = self.binder.free(self.buffer);
+        if self.buffer != 0 {
+            let _ = self.binder.free(self.buffer);
+        }
     }
 }

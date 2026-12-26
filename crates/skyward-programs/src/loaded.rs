@@ -5,7 +5,7 @@
 //! its own, run as another account than root.
 
 use anyhow::{Context, Result};
-use object::elf::{DT_NEEDED, DT_RUNPATH};
+use object::elf::{DT_NEEDED, DT_RPATH, DT_RUNPATH};
 use object::read::elf::ElfFile64;
 use object::Endianness;
 use std::collections::{HashSet, VecDeque};
@@ -37,27 +37,56 @@ fn asks(file: &Path) -> Result<Asks> {
     let read = || -> object::Result<Asks> {
         let table = ElfFile64::<Endianness>::parse(data.as_slice())?.elf_dynamic_table()?;
         let mut asks = Asks::default();
+        let mut runpath = Vec::new();
+        let mut rpath = Vec::new();
         for entry in table.iter() {
             if entry.tag == DT_NEEDED {
                 asks.libraries.push(String::from_utf8_lossy(table.string(entry)?).into_owned());
             } else if entry.tag == DT_RUNPATH {
                 let folders = String::from_utf8_lossy(table.string(entry)?).into_owned();
-                asks.folders.extend(folders.split(':').filter(|folder| !folder.is_empty()).map(str::to_string));
+                runpath.extend(folders.split(':').filter(|folder| !folder.is_empty()).map(str::to_string));
+            } else if entry.tag == DT_RPATH {
+                let folders = String::from_utf8_lossy(table.string(entry)?).into_owned();
+                rpath.extend(folders.split(':').filter(|folder| !folder.is_empty()).map(str::to_string));
             }
         }
+        asks.folders = if !runpath.is_empty() { runpath } else { rpath };
         Ok(asks)
     };
     read().with_context(|| format!("read what {} asks its loader for", file.display()))
 }
 
 /// `folder` as a file in `origin` names it: with the folder the file is in
-/// and the name of the folders of libraries written out.
+/// and the name of the folders of libraries written out in a single pass
+/// respecting dynamic string token boundaries.
 fn named_from(folder: &str, origin: &Path) -> PathBuf {
-    let mut folder = folder.to_string();
-    for (name, value) in [(ORIGIN, origin.to_string_lossy().as_ref()), LIBRARIES] {
-        folder = folder.replace(&format!("${{{name}}}"), value).replace(&format!("${name}"), value);
+    let origin = origin.to_string_lossy();
+    let tokens = [(ORIGIN, origin.as_ref()), LIBRARIES];
+    let mut out = String::with_capacity(folder.len());
+    let mut rest = folder;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(braced) = rest.strip_prefix('{')
+            && let Some(end) = braced.find('}')
+            && let Some((_, value)) = tokens.iter().find(|(name, _)| *name == &braced[..end])
+        {
+            out.push_str(value);
+            rest = &braced[end + 1..];
+            continue;
+        }
+        if let Some((name, value)) = tokens.iter().find(|(name, _)| {
+            rest.strip_prefix(name)
+                .is_some_and(|after| after.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'))
+        }) {
+            out.push_str(value);
+            rest = &rest[name.len()..];
+            continue;
+        }
+        out.push('$');
     }
-    PathBuf::from(folder)
+    out.push_str(rest);
+    PathBuf::from(out)
 }
 
 /// Where the libraries a program asks for are, of those the loader finds
@@ -102,4 +131,16 @@ pub fn beyond(program: &Path, loader: &[PathBuf], others: &[PathBuf], placed: &P
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_from_expands_tokens_in_single_pass_at_boundaries() {
+        assert_eq!(named_from("$ORIGIN/../$LIB", Path::new("/vendor/bin")), PathBuf::from("/vendor/bin/../lib64"));
+        assert_eq!(named_from("${ORIGIN}/extra/${LIB}", Path::new("/tmp/$LIB")), PathBuf::from("/tmp/$LIB/extra/lib64"));
+        assert_eq!(named_from("/$LIB64/$ORIGIN_EXTRA", Path::new("/vendor/bin")), PathBuf::from("/$LIB64/$ORIGIN_EXTRA"));
+    }
 }

@@ -13,7 +13,7 @@ const DIRECTORY: &str = "android.os.IServiceManager";
 /// across releases with the same SDK. Identify the running implementation by
 /// its responses to lookups before using any of the differing operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Protocol {
+pub(crate) enum Protocol {
     Legacy,
     WrappedCheck,
     SplitCheck,
@@ -63,6 +63,8 @@ fn read_lookup(bytes: &[u8]) -> Result<LookupReply> {
     let answer = if flat_binder(first) {
         read.go(offset)?;
         LookupReply::Binder(read_binder(&mut read)?)
+    } else if first == 0 {
+        LookupReply::Service(None)
     } else {
         ensure!(first == 1, "unrecognized service lookup reply");
         match read.i32()? {
@@ -74,6 +76,9 @@ fn read_lookup(bytes: &[u8]) -> Result<LookupReply> {
                 read.go(offset)?;
                 if flat_binder(first) {
                     LookupReply::Service(read_binder(&mut read)?)
+                } else if first == 0 {
+                    read.i32()?;
+                    LookupReply::Service(None)
                 } else {
                     ensure!(first == 1, "missing ServiceWithMetadata parcelable");
                     let end = read.structure()?;
@@ -111,12 +116,17 @@ fn detect(mut probe: impl FnMut(u32) -> Result<LookupReply>) -> Result<Protocol>
 }
 
 #[cfg(target_os = "android")]
-fn protocol(directory: &crate::driver::Handle<'_>) -> Result<Protocol> {
+fn protocol(binder: &crate::driver::Binder, directory: &crate::driver::Handle<'_>) -> Result<Protocol> {
+    if let Some(&cached) = binder.protocol.get() {
+        return Ok(cached);
+    }
     // AOSP's manager registers itself under this name before accepting
     // requests. A null reply still identifies the wire format.
     let mut call = Parcel::call(DIRECTORY);
     call.string("manager");
-    detect(|code| read_lookup(directory.transact(code, &call)?.bytes()))
+    let detected = detect(|code| read_lookup(directory.transact(code, &call)?.bytes()))?;
+    let _ = binder.protocol.set(detected);
+    Ok(detected)
 }
 
 /// Every dump priority a service can register at, and the one a service
@@ -157,7 +167,7 @@ pub fn find<'a>(binder: &'a crate::driver::Binder, name: &str) -> Result<Option<
     let directory = binder.directory()?;
     let mut call = Parcel::call(DIRECTORY);
     call.string(name);
-    let protocol = protocol(&directory)?;
+    let protocol = protocol(binder, &directory)?;
     let reply = directory.transact(protocol.methods().check_service, &call).with_context(|| format!("look up {name}"))?;
     let answer = read_lookup(reply.bytes()).with_context(|| format!("read what the directory answered for {name}"))?;
     match (protocol, answer) {
@@ -182,7 +192,7 @@ pub fn add(binder: &crate::driver::Binder, name: &str, number: u64) -> Result<()
     call.object(number);
     call.bool(false);
     call.i32(DUMP_PRIORITY_DEFAULT);
-    let reply = directory.transact(protocol(&directory)?.methods().add_service, &call).with_context(|| format!("register {name}"))?;
+    let reply = directory.transact(protocol(binder, &directory)?.methods().add_service, &call).with_context(|| format!("register {name}"))?;
     status::ok(&mut reply.read()).with_context(|| format!("register {name}"))
 }
 
@@ -193,7 +203,7 @@ pub fn names(binder: &crate::driver::Binder) -> Result<Vec<String>> {
     let directory = binder.directory()?;
     let mut call = Parcel::call(DIRECTORY);
     call.i32(DUMP_PRIORITY_ALL);
-    let reply = directory.transact(protocol(&directory)?.methods().list_services, &call).context("list what has registered")?;
+    let reply = directory.transact(protocol(binder, &directory)?.methods().list_services, &call).context("list what has registered")?;
     let mut read = reply.read();
     status::ok(&mut read).context("list what has registered")?;
     let count = read.i32().context("read how many have registered")?;
@@ -225,7 +235,7 @@ pub fn declared(binder: &crate::driver::Binder, name: &str) -> Result<bool> {
     let directory = binder.directory()?;
     let mut call = Parcel::call(DIRECTORY);
     call.string(name);
-    let reply = directory.transact(protocol(&directory)?.methods().is_declared, &call).with_context(|| format!("ask whether {name} is described"))?;
+    let reply = directory.transact(protocol(binder, &directory)?.methods().is_declared, &call).with_context(|| format!("ask whether {name} is described"))?;
     let mut read = reply.read();
     status::ok(&mut read).with_context(|| format!("ask whether {name} is described"))?;
     read.bool().with_context(|| format!("read whether {name} is described"))
@@ -316,11 +326,24 @@ mod tests {
         let mut asked = Vec::new();
         let result = detect(|code| {
             asked.push(code);
-            read_lookup(&[0; 8])
+            read_lookup(&[0; 12])
         });
         assert!(result.is_err());
         assert_eq!(asked, [2]);
         let reply = wrapped(Some(42), true);
         assert!(read_lookup(&reply.bytes()[..reply.bytes().len() - 1]).is_err());
+    }
+
+    #[test]
+    fn nullable_service_and_metadata_parcelables_read_as_none() {
+        let mut null_service = status::went_through();
+        null_service.i32(0);
+        assert_eq!(read_lookup(null_service.bytes()).unwrap(), LookupReply::Service(None));
+
+        let mut null_metadata = status::went_through();
+        null_metadata.i32(1);
+        null_metadata.i32(0);
+        null_metadata.i32(0);
+        assert_eq!(read_lookup(null_metadata.bytes()).unwrap(), LookupReply::Service(None));
     }
 }

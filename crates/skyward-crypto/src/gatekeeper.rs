@@ -156,12 +156,20 @@ impl<'a> Gatekeeper<'a> {
     /// `binder` where the phone describes one, the older kind through
     /// `hardware` otherwise. Say so where it is not running.
     pub fn open(binder: &'a skyward_binder::driver::Binder, hardware: &'a skyward_binder::driver::Binder) -> Result<Gatekeeper<'a>> {
+        Self::open_opt(binder, Some(hardware))
+    }
+
+    /// Reach the running credential service without requiring `/dev/hwbinder`
+    /// on AIDL-only devices: `hardware` is only used when AIDL `IGatekeeper`
+    /// is not declared.
+    pub fn open_opt(binder: &'a skyward_binder::driver::Binder, hardware: Option<&'a skyward_binder::driver::Binder>) -> Result<Gatekeeper<'a>> {
         use skyward_binder::{hidl, service};
         let not_running = |name: &str| format!("{name} is not running; the phone's credential service has to be started first");
         if service::declared(binder, SERVICE)? {
             let device = service::find(binder, SERVICE)?.with_context(|| not_running(SERVICE))?;
             return Ok(Gatekeeper::Newer(device));
         }
+        let hardware = hardware.context("AIDL gatekeeper is not declared and /dev/hwbinder is unavailable")?;
         let device = hidl::find(hardware, HARDWARE_SERVICE, INSTANCE)?.with_context(|| not_running(HARDWARE_SERVICE))?;
         Ok(Gatekeeper::Older(device))
     }
@@ -203,7 +211,7 @@ impl<'a> Gatekeeper<'a> {
             }
             Gatekeeper::Older(device) => {
                 let reply = device.transact(HARDWARE_VERIFY, &ask_hardware(slot, enrolled, password)).context(what)?;
-                hardware_note(&mut Answer::new(reply.bytes()))
+                hardware_note(&mut Answer::from_reply(&reply))
             }
         }
     }

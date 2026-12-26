@@ -1,6 +1,7 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub mod modprobe;
@@ -30,68 +31,55 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
 /// panel to drive as `msm_drm.dsi_display0=<node>:<config>`, which the
 /// bootloader puts on the command line, and a display driver loaded without
 /// it probes nothing and leaves the screen dark.
-pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
-    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+/// Collect per-module options from `modules.options` files first, then append
+/// `cmdline` `module.option=value` settings (matching Android's `libmodprobe`
+/// and kernel parameter override order: later command-line arguments override
+/// matching keys while preserving non-conflicting `modules.options` settings).
+fn collect_options(cmdline: &str, option_files: &[String]) -> BTreeMap<String, String> {
     let mut options: BTreeMap<String, String> = BTreeMap::new();
-    for (module, option) in modprobe::cmdline_options(&cmdline) {
-        if let Some(module) = modprobe::canonical(&module) {
-            options.entry(module).and_modify(|o| {
-                o.push(' ');
-                o.push_str(&option);
-            }).or_insert(option);
-        }
-    }
-    let present = kernel_present_modules();
-    if dirs.iter().any(|p| p.starts_with("/lib/modules/5.10") || p.starts_with("/lib/modules/6.6")) {
-        let files=priority_plan(dirs,names,&present)?;
-        for dir in dirs {
-            for line in fs::read_to_string(dir.join("modules.options")).unwrap_or_default().lines() {
-                let mut fields=line.split_whitespace();
-                if fields.next()==Some("options") && let Some(module)=fields.next().and_then(modprobe::canonical) {
-                    options.entry(module).or_insert_with(||fields.collect::<Vec<_>>().join(" "));
-                }
-            }
-        }
-        for path in &files {
-            let k=modprobe::canonical(&path.to_string_lossy()).context("bad module name")?;
-            insmod(path,options.get(&k).map(String::as_str).unwrap_or(""))?;
-        }
-        return Ok(files);
-    }
-    let mut loaded = Vec::new();
-    for name in names {
-        if modprobe::canonical(name).is_some_and(|c| present.contains(&c)) {
-            continue;
-        }
-        let Some((dir, file)) = find_module_file(dirs, name) else {
-            bail!("{name}.ko is in none of {dirs:?}");
-        };
-        // A module's settings may also be in the source's own modules.options,
-        // as Android's libmodprobe reads them.
-        for line in fs::read_to_string(dir.join("modules.options")).unwrap_or_default().lines() {
-            let mut args = line.split(' ').filter(|a| !a.is_empty());
-            if args.next() != Some("options") {
+    for text in option_files {
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some("options") {
                 continue;
             }
-            let Some(module) = args.next().and_then(modprobe::canonical) else {
+            let Some(module) = fields.next().and_then(modprobe::canonical) else {
                 continue;
             };
-            let settings = args.collect::<Vec<_>>().join(" ");
+            let settings = fields.collect::<Vec<_>>().join(" ");
             if !settings.is_empty() {
                 options.entry(module).or_insert(settings);
             }
         }
-        let graph = parse_dep(dir)?;
-        for m in graph.load_order(std::slice::from_ref(&file)) {
-            let path = graph
-                .resolve_path(&m)
-                .ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
-            let settings = modprobe::canonical(&m).and_then(|k| options.get(&k).cloned()).unwrap_or_default();
-            insmod(&path, &settings)?;
-            loaded.push(path);
+    }
+    for (module, option) in modprobe::cmdline_options(cmdline) {
+        if let Some(module) = modprobe::canonical(&module) {
+            options
+                .entry(module)
+                .and_modify(|o| {
+                    o.push(' ');
+                    o.push_str(&option);
+                })
+                .or_insert(option);
         }
     }
-    Ok(loaded)
+    options
+}
+
+pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let option_files: Vec<String> = dirs
+        .iter()
+        .map(|dir| fs::read_to_string(dir.join("modules.options")).unwrap_or_default())
+        .collect();
+    let options = collect_options(&cmdline, &option_files);
+    let present = kernel_present_modules();
+    let files = priority_plan(dirs, names, &present)?;
+    for path in &files {
+        let key = modprobe::canonical(&path.to_string_lossy()).context("bad module name")?;
+        insmod(path, options.get(&key).map(String::as_str).unwrap_or(""))?;
+    }
+    Ok(files)
 }
 
 /// A `modules.dep` graph: each module file mapped to the module files it
@@ -205,7 +193,11 @@ fn finit_module(_file: &fs::File, _params: &str) -> std::io::Result<()> {
 
 pub fn insmod(path: impl AsRef<Path>, params: &str) -> Result<()> {
     let path = path.as_ref();
-    let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     match finit_module(&f, params) {
         Ok(()) => Ok(()),
         // Already loaded is success for our purposes.
@@ -234,33 +226,11 @@ mod tests {
         assert_eq!(basename("kernel/drivers/foo/bar.ko"), "bar.ko");
     }
 
-    /// The settings a module is loaded with: the command line's
-    /// `module.option=value` words and the source's `modules.options` lines,
-    /// keyed by the name the kernel knows the module by.
+    /// The settings a module is loaded with: `modules.options` first, then the
+    /// command line's `module.option=value` words appended so command-line
+    /// settings override matching keys while preserving other options.
     fn settings(cmdline: &str, options_file: &str) -> BTreeMap<String, String> {
-        let mut options: BTreeMap<String, String> = BTreeMap::new();
-        for (module, option) in modprobe::cmdline_options(cmdline) {
-            if let Some(module) = modprobe::canonical(&module) {
-                options.entry(module).and_modify(|o| {
-                    o.push(' ');
-                    o.push_str(&option);
-                }).or_insert(option);
-            }
-        }
-        for line in options_file.lines() {
-            let mut args = line.split(' ').filter(|a| !a.is_empty());
-            if args.next() != Some("options") {
-                continue;
-            }
-            let Some(module) = args.next().and_then(modprobe::canonical) else {
-                continue;
-            };
-            let settings = args.collect::<Vec<_>>().join(" ");
-            if !settings.is_empty() {
-                options.entry(module).or_insert(settings);
-            }
-        }
-        options
+        collect_options(cmdline, &[options_file.to_string()])
     }
 
     /// marble's own command line, as its bootloader passes it: the display
@@ -290,12 +260,13 @@ mod tests {
 
     #[test]
     fn the_command_line_wins_over_modules_options() {
-        let s = settings(MARBLE_CMDLINE, "options msm_drm debugpolicy=0xff\n");
-        // The command line already gave msm_drm its settings, so the file's
-        // line for it is not used.
+        let s = settings(MARBLE_CMDLINE, "options msm_drm extra=1 debugpolicy=0xff\n");
+        // modules.options comes first and command-line parameters are appended
+        // after it so command-line keys win in the kernel while non-conflicting
+        // options from modules.options are kept.
         assert_eq!(
             s.get("msm_drm").map(String::as_str),
-            Some("dsi_display0=qcom,mdss_dsi_m16t_36_0d_0b_dsc_vid: oled_wp=0000000000000000 debugpolicy=0x20")
+            Some("extra=1 debugpolicy=0xff dsi_display0=qcom,mdss_dsi_m16t_36_0d_0b_dsc_vid: oled_wp=0000000000000000 debugpolicy=0x20")
         );
     }
 }
@@ -330,73 +301,144 @@ fn module_aliases(canonical: &str) -> &'static [&'static str] {
     }
 }
 
-fn find_module_file<'a>(dirs: &'a [PathBuf], name: &str) -> Option<(&'a PathBuf, String)> {
-    let mut candidates = vec![format!("{name}.ko")];
-    if let Some(canon) = modprobe::canonical(name) {
-        if format!("{canon}.ko") != candidates[0] {
-            candidates.push(format!("{canon}.ko"));
+/// Recursively discover `.ko` files under `dir` (accepting symlinks to regular
+/// `.ko` files, resolving them to their canonical file paths so `insmod` can
+/// open them with `O_NOFOLLOW`, while never recursing through symlinked
+/// directories).
+fn walk_ko(dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let ft = entry.file_type()?;
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_ko(&path, out)?;
+            continue;
         }
-        for alias in module_aliases(&canon) {
-            candidates.push(format!("{alias}.ko"));
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.ends_with(".ko") {
+            continue;
+        }
+        if ft.is_file() {
+            out.push((name, path));
+        } else if ft.is_symlink() && path.is_file() {
+            let resolved = fs::canonicalize(&path).unwrap_or(path);
+            out.push((name, resolved));
         }
     }
-    for candidate in candidates {
-        if let Some(dir) = dirs.iter().find(|d| d.join(&candidate).is_file()) {
-            return Some((dir, candidate));
-        }
-    }
-    None
+    Ok(())
 }
 
 /// Resolve every edge against the first provider, including dependencies of a
 /// module that lives in another partition. Never retry a rejected signature.
-pub fn priority_plan(dirs:&[PathBuf], names:&[String], present:&BTreeSet<String>) -> Result<Vec<PathBuf>> {
-    let mut map=BTreeMap::new();
-    let mut graph=ModuleGraph::default();
+pub fn priority_plan(dirs: &[PathBuf], names: &[String], present: &BTreeSet<String>) -> Result<Vec<PathBuf>> {
+    let mut map = BTreeMap::new();
+    let mut graph = ModuleGraph::default();
     for dir in dirs {
-        if !dir.is_dir() {continue}
-        let deps=if dir.join("modules.dep").is_file(){parse_dep(dir)?.deps}else{BTreeMap::new()};
-        for e in fs::read_dir(dir)? {
-            let e=e?;
-            let Ok(n)=e.file_name().into_string() else {continue};
-            if !n.ends_with(".ko") || !e.file_type()?.is_file(){continue}
-            let Some(key)=modprobe::canonical(&n) else {continue};
-            if map.contains_key(&key){continue}
-            map.insert(key.clone(),e.path());
-            let ds=deps.get(&n).into_iter().flatten().filter_map(|x|modprobe::canonical(x)).collect();
-            graph.deps.insert(key,ds);
+        if !dir.is_dir() {
+            continue;
+        }
+        let deps: BTreeMap<String, Vec<String>> = if dir.join("modules.dep").is_file() {
+            parse_dep(dir)?
+                .deps
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let key = modprobe::canonical(&k)?;
+                    let vals = v.into_iter().filter_map(|x| modprobe::canonical(&x)).collect();
+                    Some((key, vals))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let mut kos = Vec::new();
+        walk_ko(dir, &mut kos)?;
+        for (name, path) in kos {
+            let Some(key) = modprobe::canonical(&name) else {
+                continue;
+            };
+            if map.contains_key(&key) {
+                continue;
+            }
+            map.insert(key.clone(), path);
+            let ds = deps.get(&key).cloned().unwrap_or_default();
+            graph.deps.insert(key, ds);
         }
     }
-    for name in present {graph.deps.remove(name);}
+    for name in present {
+        graph.deps.remove(name);
+    }
     let mut ask = Vec::new();
     for n in names {
-        let Some(canon) = modprobe::canonical(n) else { continue };
+        let Some(canon) = modprobe::canonical(n) else {
+            continue;
+        };
         if present.contains(&canon) || map.contains_key(&canon) {
             ask.push(canon);
-        } else if let Some(alias) = module_aliases(&canon).iter().copied().find(|a| present.contains(*a) || map.contains_key(*a)) {
+        } else if let Some(alias) = module_aliases(&canon)
+            .iter()
+            .copied()
+            .find(|a| present.contains(*a) || map.contains_key(*a))
+        {
             ask.push(alias.to_string());
         } else {
             ask.push(canon);
         }
     }
-    if ask.is_empty() {return Ok(Vec::new())}
-    graph.load_order(&ask).into_iter().filter(|m|!present.contains(m))
-        .map(|m|map.get(&m).cloned().with_context(||format!("missing module {m} in {dirs:?}"))).collect()
+    if ask.is_empty() {
+        return Ok(Vec::new());
+    }
+    graph
+        .load_order(&ask)
+        .into_iter()
+        .filter(|m| !present.contains(m))
+        .map(|m| map.get(&m).cloned().with_context(|| format!("missing module {m} in {dirs:?}")))
+        .collect()
 }
 
 #[test]
 fn marble_priority_and_missing_module_fallback() {
-    let temp=tempfile::tempdir().unwrap();
-    let dirs:Vec<_>=["vendor_boot","vendor_dlkm","static"].map(|d|temp.path().join(d)).to_vec();
-    for d in &dirs {fs::create_dir(d).unwrap();fs::write(d.join("modules.dep"),"").unwrap();}
-    for (i,n) in [(0,"bus"),(1,"drm"),(1,"bus"),(2,"touch"),(2,"drm"),(2,"bus")] {fs::write(dirs[i].join(format!("{n}.ko")),[]).unwrap();}
-    fs::write(dirs[1].join("modules.dep"),"drm.ko: bus.ko\n").unwrap();
-    fs::write(dirs[2].join("modules.dep"),"touch.ko: drm.ko\n").unwrap();
-    let want=["touch".to_string()];
-    assert_eq!(priority_plan(&dirs,&want,&BTreeSet::new()).unwrap(),[dirs[0].join("bus.ko"),dirs[1].join("drm.ko"),dirs[2].join("touch.ko")]);
-    assert_eq!(priority_plan(&dirs[1..],&want,&BTreeSet::new()).unwrap()[0],dirs[1].join("bus.ko"));
-    assert!(priority_plan(&dirs[..2],&want,&BTreeSet::new()).is_err());
-    assert!(priority_plan(&dirs[..2],&want,&BTreeSet::from(["touch".into()])).unwrap().is_empty());
+    let temp = tempfile::tempdir().unwrap();
+    let dirs: Vec<_> = ["vendor_boot", "vendor_dlkm", "static"].map(|d| temp.path().join(d)).to_vec();
+    for d in &dirs {
+        fs::create_dir(d).unwrap();
+        fs::write(d.join("modules.dep"), "").unwrap();
+    }
+    for (i, n) in [(0, "bus"), (1, "drm"), (1, "bus"), (2, "touch"), (2, "drm"), (2, "bus")] {
+        fs::write(dirs[i].join(format!("{n}.ko")), []).unwrap();
+    }
+    fs::write(dirs[1].join("modules.dep"), "drm.ko: bus.ko\n").unwrap();
+    fs::write(dirs[2].join("modules.dep"), "touch.ko: drm.ko\n").unwrap();
+    let want = ["touch".to_string()];
+    assert_eq!(
+        priority_plan(&dirs, &want, &BTreeSet::new()).unwrap(),
+        [dirs[0].join("bus.ko"), dirs[1].join("drm.ko"), dirs[2].join("touch.ko")]
+    );
+    assert_eq!(priority_plan(&dirs[1..], &want, &BTreeSet::new()).unwrap()[0], dirs[1].join("bus.ko"));
+    assert!(priority_plan(&dirs[..2], &want, &BTreeSet::new()).is_err());
+    assert!(priority_plan(&dirs[..2], &want, &BTreeSet::from(["touch".into()])).unwrap().is_empty());
+}
+
+#[test]
+fn priority_plan_discovers_nested_and_symlinked_modules_with_canonical_deps() {
+    let temp = tempfile::tempdir().unwrap();
+    let real_dir = temp.path().join("lib/modules/kernel/drivers");
+    let flat_dir = temp.path().join("flatten");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::create_dir_all(&flat_dir).unwrap();
+    let dep_ko = real_dir.join("qcom-bus.ko");
+    let top_ko = real_dir.join("qcom_top.ko");
+    fs::write(&dep_ko, []).unwrap();
+    fs::write(&top_ko, []).unwrap();
+    // Symlink in flattened dir pointing to real .ko
+    std::os::unix::fs::symlink(&dep_ko, flat_dir.join("qcom-bus.ko")).unwrap();
+    // modules.dep uses underscore while filename uses dash (and vice versa)
+    fs::write(temp.path().join("lib/modules/modules.dep"), "kernel/drivers/qcom-top.ko: kernel/drivers/qcom_bus.ko\n").unwrap();
+    let dirs = [flat_dir, temp.path().join("lib/modules")];
+    let plan = priority_plan(&dirs, &["qcom-top".to_string()], &BTreeSet::new()).unwrap();
+    assert_eq!(plan, [fs::canonicalize(&dep_ko).unwrap(), top_ko]);
 }
 
 #[test]

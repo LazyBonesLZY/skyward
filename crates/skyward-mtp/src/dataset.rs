@@ -78,7 +78,7 @@ pub fn short(kind: u16, code: u16, transaction: u32, params: &[u32]) -> Vec<u8> 
 /// One past 4 GiB says so with the largest length, and the computer reads
 /// it to its end on the bus instead.
 pub fn data_header(code: u16, transaction: u32, length: u64) -> [u8; HEADER] {
-    let length = u32::try_from(length + HEADER as u64).unwrap_or(u32::MAX);
+    let length = u32::try_from(length.saturating_add(HEADER as u64)).unwrap_or(u32::MAX);
     Header { length, kind: container::DATA, code, transaction }.bytes()
 }
 
@@ -292,5 +292,7 @@ mod tests {
         assert_eq!(big.length, u32::MAX);
         let edge = Header::read(&data_header(0x1009, 3, u64::from(u32::MAX) - 12)).unwrap();
         assert_eq!(edge.length, u32::MAX);
+        let max = Header::read(&data_header(0x1009, 3, u64::MAX)).unwrap();
+        assert_eq!(max.length, u32::MAX);
     }
 }

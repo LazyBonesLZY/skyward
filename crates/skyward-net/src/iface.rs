@@ -38,6 +38,7 @@ fn socket() -> Result<OwnedFd> {
 
 fn request(interface: &str) -> Result<libc::ifreq> {
     let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
+    anyhow::ensure!(!interface.contains('\0'), "{interface:?} holds a NUL byte");
     anyhow::ensure!(interface.len() < r.ifr_name.len(), "{interface} is too long a name for an interface");
     for (to, from) in r.ifr_name.iter_mut().zip(interface.bytes()) {
         *to = from as libc::c_char;
@@ -103,6 +104,33 @@ pub fn configure(interface: &str, address: Ipv4Addr, mask: Ipv4Addr, router: Opt
     ioctl(&fd, libc::SIOCSIFNETMASK as libc::c_int, (&mut r as *mut libc::ifreq).cast(), &format!("give {interface} the mask {mask}"))?;
     let Some(router) = router else { return Ok(()) };
     let mut name: Vec<libc::c_char> = interface.bytes().map(|b| b as libc::c_char).chain([0]).collect();
+    // Remove any stale default route(s) on `interface` regardless of their
+    // previous gateway IP before adding the new one.
+    let mut stale = Route {
+        pad1: 0,
+        dst: sockaddr(Ipv4Addr::UNSPECIFIED),
+        gateway: sockaddr(Ipv4Addr::UNSPECIFIED),
+        genmask: sockaddr(Ipv4Addr::UNSPECIFIED),
+        flags: RTF_UP,
+        pad2: 0,
+        pad3: 0,
+        pad4: std::ptr::null_mut(),
+        metric: 0,
+        dev: name.as_mut_ptr(),
+        mtu: 0,
+        window: 0,
+        irtt: 0,
+    };
+    for _ in 0..16 {
+        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCDELRT as libc::c_int, (&mut stale as *mut Route).cast::<libc::c_void>()) } == 0 {
+            continue;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        return Err(e).with_context(|| format!("take away the default route through {interface}"));
+    }
     let mut route = Route {
         pad1: 0,
         dst: sockaddr(Ipv4Addr::UNSPECIFIED),
@@ -118,14 +146,6 @@ pub fn configure(interface: &str, address: Ipv4Addr, mask: Ipv4Addr, router: Opt
         window: 0,
         irtt: 0,
     };
-    // A default route left from an earlier address goes first; the kernel
-    // keeps only one.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCDELRT as libc::c_int, (&mut route as *mut Route).cast::<libc::c_void>()) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
-            return Err(e).with_context(|| format!("take away the default route through {interface}"));
-        }
-    }
     ioctl(&fd, libc::SIOCADDRT as libc::c_int, (&mut route as *mut Route).cast(), &format!("route through {router} on {interface}"))
 }
 

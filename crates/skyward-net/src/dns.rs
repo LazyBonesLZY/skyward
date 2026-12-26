@@ -6,7 +6,7 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PORT: u16 = 53;
 
@@ -44,6 +44,12 @@ pub fn answer(packet: &[u8], id: u16, host: &str) -> Result<Option<Answer>> {
     if m.metadata.id != id || m.metadata.message_type != MessageType::Response {
         return Ok(None);
     }
+    if let Some(query) = m.queries.first() {
+        let qname = query.name.to_utf8();
+        if !qname.trim_end_matches('.').eq_ignore_ascii_case(host.trim_end_matches('.')) {
+            return Ok(None);
+        }
+    }
     if m.metadata.truncation {
         return Ok(Some(Answer::Truncated));
     }
@@ -68,6 +74,11 @@ pub fn answer(packet: &[u8], id: u16, host: &str) -> Result<Option<Answer>> {
 
 /// A question's number, different from one question to the next.
 fn id() -> u16 {
+    let mut bytes = [0u8; 2];
+    let got = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    if got == bytes.len() as isize {
+        return u16::from_ne_bytes(bytes);
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     (now.subsec_nanos() ^ std::process::id()) as u16
 }
@@ -107,9 +118,9 @@ fn ask_in_turn(host: &str, servers: &[SocketAddrV4]) -> Result<Vec<Ipv4Addr>> {
 fn ask_server(host: &str, at: SocketAddrV4) -> Result<Result<Vec<Ipv4Addr>, anyhow::Error>> {
     let unanswered = |code: ResponseCode| anyhow::anyhow!("the DNS server at {} answered {code} for {host}", at.ip());
     match ask(host, at)? {
-        Some(Answer::Addresses(found)) => return Ok(Ok(found)),
-        Some(Answer::Unanswered(code)) => return Ok(Err(unanswered(code))),
-        Some(Answer::Truncated) | None => {}
+        Ok(Some(Answer::Addresses(found))) => return Ok(Ok(found)),
+        Ok(Some(Answer::Unanswered(code))) => return Ok(Err(unanswered(code))),
+        Ok(Some(Answer::Truncated) | None) | Err(_) => {}
     }
     Ok(match ask_tcp(host, at)? {
         Ok(Answer::Addresses(found)) => Ok(found),
@@ -119,26 +130,42 @@ fn ask_server(host: &str, at: SocketAddrV4) -> Result<Result<Vec<Ipv4Addr>, anyh
     })
 }
 
-/// Ask the server at `at` over UDP; nothing heard in time gives none.
-fn ask(host: &str, at: SocketAddrV4) -> Result<Option<Answer>> {
+/// Ask the server at `at` over UDP; nothing heard in time gives `Ok(Ok(None))`,
+/// while transport failures give `Ok(Err(io_err))` so TCP/next server can try.
+fn ask(host: &str, at: SocketAddrV4) -> Result<Result<Option<Answer>, std::io::Error>> {
     let id = id();
     let q = question(id, host)?;
-    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context("make a DNS socket")?;
-    s.set_read_timeout(Some(WAIT)).context("time the DNS socket")?;
-    s.send_to(&q, at).with_context(|| format!("ask the DNS server at {at}"))?;
+    let s = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Err(e) = s.set_read_timeout(Some(WAIT)) {
+        return Ok(Err(e));
+    }
+    if let Err(e) = s.send_to(&q, at) {
+        return Ok(Err(e));
+    }
+    let deadline = Instant::now() + WAIT;
     let mut buf = [0u8; 1500];
     loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(Ok(None));
+        };
+        if remaining.is_zero() {
+            return Ok(Ok(None));
+        }
+        let _ = s.set_read_timeout(Some(remaining));
         let (n, from) = match s.recv_from(&mut buf) {
             Ok(got) => got,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(None),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(Ok(None)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).with_context(|| format!("read the answer of the DNS server at {at}")),
+            Err(e) => return Ok(Err(e)),
         };
         if from != SocketAddr::V4(at) {
             continue;
         }
         if let Some(answer) = answer(&buf[..n], id, host)? {
-            return Ok(Some(answer));
+            return Ok(Ok(Some(answer)));
         }
     }
 }
@@ -203,6 +230,7 @@ mod tests {
             Some(Answer::Addresses(vec![Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)]))
         );
         assert_eq!(answer(&reply, 10, "update.example.com").unwrap(), None, "another question's answer");
+        assert_eq!(answer(&reply, 9, "other.example.com").unwrap(), None, "another host's answer");
         assert_eq!(answer(&q, 9, "update.example.com").unwrap(), None, "the question itself");
         assert!(answer(&served(&q, &[], false), 9, "update.example.com").is_err(), "a name with no address");
         assert_eq!(answer(&served(&q, &[], true), 9, "update.example.com").unwrap(), Some(Answer::Truncated));

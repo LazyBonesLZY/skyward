@@ -78,27 +78,31 @@ impl Service {
         let responder = Responder::new(device, zone, stop.clone());
         let mail = Mailbox { asked, pending: VecDeque::new(), stop: stop.clone() };
         skyward_sys::set_prop(READY, "1")?;
-        let thread = thread::Builder::new()
-            .name("mtp".into())
-            .spawn(move || {
-                let mut port = port;
-                let served = serve(&mut port, responder, mail);
-                if let Err(e) = &served {
-                    let _ = kmsg(&format!("mtp: file transfer stops: {e:#}"));
-                    // The port loses the function with its descriptors, and
-                    // with it adb, unless it goes to what it offers without
-                    // file transfer first.
-                    skyward_sys::usb::set_mtp(false);
-                    if skyward_sys::prop("sys.usb.state").is_some_and(|state| skyward_sys::usb::offers_mtp(&state))
-                        && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), PORT_SWITCH)
-                    {
-                        let _ = kmsg(&format!("mtp: the port kept file transfer: {e:#}"));
-                    }
+        let thread = match thread::Builder::new().name("mtp".into()).spawn(move || {
+            let mut port = port;
+            let served = serve(&mut port, responder, mail);
+            if let Err(e) = &served {
+                let _ = kmsg(&format!("mtp: file transfer stops: {e:#}"));
+                // The port loses the function with its descriptors, and
+                // with it adb, unless it goes to what it offers without
+                // file transfer first.
+                skyward_sys::usb::set_mtp(false);
+                if skyward_sys::prop("sys.usb.state").is_some_and(|state| skyward_sys::usb::offers_mtp(&state))
+                    && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), PORT_SWITCH)
+                {
+                    let _ = kmsg(&format!("mtp: the port kept file transfer: {e:#}"));
                 }
-                drop(port);
-                served
-            })
-            .context("start the MTP thread")?;
+                let _ = skyward_sys::set_prop(READY, "0");
+            }
+            drop(port);
+            served
+        }) {
+            Ok(thread) => thread,
+            Err(e) => {
+                let _ = skyward_sys::set_prop(READY, "0");
+                return Err(e).context("start the MTP thread");
+            }
+        };
         Ok(Service { messages, stop, thread: Some(thread) })
     }
 
@@ -118,7 +122,7 @@ impl Service {
     /// broken off and long work on files stops.
     pub fn offer(&self, storage: Option<Storage>) -> Result<()> {
         let (done, given) = mpsc::channel();
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         self.send(Message::Offer(storage, done))?;
         given.recv_timeout(GIVE_BACK).map_err(|_| anyhow!("the MTP thread has not let go of the storage"))
     }
@@ -136,11 +140,13 @@ impl Service {
 
     fn end(&mut self) -> Result<()> {
         let Some(thread) = self.thread.take() else { return Ok(()) };
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         // A thread that has ended already says why when joined.
         let _ = self.send(Message::Stop);
-        let served = thread.join().expect("the MTP thread does not panic");
-        skyward_sys::set_prop(READY, "0")?;
+        let joined = thread.join();
+        let ready_reset = skyward_sys::set_prop(READY, "0");
+        let served = joined.map_err(|_| anyhow!("the MTP thread panicked"))?;
+        ready_reset?;
         served
     }
 }
@@ -171,13 +177,15 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
             }
             continue;
         }
-        kmsg("mtp: the computer configured the function")?;
+        let _ = kmsg("mtp: the computer configured the function");
         let ended = session(port, &mut r, &mut mail);
         r.disconnected();
-        port.disconnected().context("give up what was under way")?;
+        let _ = port.disconnected();
         match ended? {
             Ended::Stop => return Ok(()),
-            Ended::Disconnected => kmsg("mtp: the computer let the function go")?,
+            Ended::Disconnected => {
+                let _ = kmsg("mtp: the computer let the function go");
+            }
         }
     }
 }
@@ -188,9 +196,14 @@ fn attend(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, transaction: u
         match message {
             Message::Offer(storage, done) => {
                 let told = r.offer(storage).context("offer the storage")?;
-                mail.stop.store(false, Ordering::Relaxed);
+                mail.collect();
+                if !mail.urgent() {
+                    mail.stop.store(false, Ordering::Release);
+                }
                 for e in told {
-                    port.event(e.code, transaction, e.param)?;
+                    if let Err(err) = port.event(e.code, transaction, e.param) {
+                        let _ = kmsg(&format!("mtp: failed to send storage event {:#06x}: {err}", e.code));
+                    }
                 }
                 // The phone may have given up waiting.
                 let _ = done.send(());
@@ -212,7 +225,9 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
             Ok(Next::Command(bytes)) => bytes,
             Ok(Next::Changed) => {
                 for e in r.changes() {
-                    port.event(e.code, transaction, e.param)?;
+                    if let Err(err) = port.event(e.code, transaction, e.param) {
+                        let _ = kmsg(&format!("mtp: failed to send change event {:#06x}: {err}", e.code));
+                    }
                 }
                 continue;
             }
@@ -226,22 +241,28 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
             Err(Halt::Disconnected) => return Ok(Ended::Disconnected),
             // A read the bus broke off is started again.
             Err(Halt::Aborted(e)) => {
-                kmsg(&format!("mtp: reading a command broke off: {e}"))?;
+                let _ = kmsg(&format!("mtp: reading a command broke off: {e}"));
                 continue;
             }
             Err(Halt::Failed(e)) => return Err(e).context("read a command"),
             Err(halt @ (Halt::Cancelled | Halt::Stopped)) => unreachable!("waiting for a command is no transaction to end: {halt:?}"),
         };
         let Some(cmd) = Command::read(&bytes) else {
-            kmsg(&format!("mtp: {} bytes came that are no command", bytes.len()))?;
+            let _ = kmsg(&format!("mtp: {} bytes came that are no command", bytes.len()));
             continue;
         };
         transaction = cmd.transaction;
         match answer(port, r, mail, &cmd) {
             Ok(()) => {}
-            Err(Halt::Cancelled) => kmsg(&format!("mtp: the computer cancelled {:#06x}", cmd.code))?,
-            Err(Halt::Stopped) => kmsg(&format!("mtp: {:#06x} stopped for the storage", cmd.code))?,
-            Err(Halt::Aborted(e)) => kmsg(&format!("mtp: {:#06x} given up: {e}", cmd.code))?,
+            Err(Halt::Cancelled) => {
+                let _ = kmsg(&format!("mtp: the computer cancelled {:#06x}", cmd.code));
+            }
+            Err(Halt::Stopped) => {
+                let _ = kmsg(&format!("mtp: {:#06x} stopped for the storage", cmd.code));
+            }
+            Err(Halt::Aborted(e)) => {
+                let _ = kmsg(&format!("mtp: {:#06x} given up: {e}", cmd.code));
+            }
             Err(Halt::Disconnected) => return Ok(Ended::Disconnected),
             Err(Halt::Failed(e)) => return Err(e).with_context(|| format!("answer {:#06x}", cmd.code)),
         }
@@ -271,7 +292,10 @@ fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command)
                 Ok(())
             })?;
             match failed {
-                Some(e) => Reply::failed(response::INVALID_DATASET, e),
+                Some(e) => {
+                    r.abort_sending();
+                    Reply::failed(response::INVALID_DATASET, e)
+                }
                 None => r.answer(cmd, Some(&data)),
             }
         }
@@ -302,10 +326,10 @@ fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command)
         }
     };
     if let Some(why) = &reply.why {
-        kmsg(&format!("mtp: {:#06x} answered {:#06x}: {why}", cmd.code, reply.code)).map_err(|e| Halt::Failed(io::Error::other(e)))?;
+        let _ = kmsg(&format!("mtp: {:#06x} answered {:#06x}: {why}", cmd.code, reply.code));
     }
     if cmd.code == op::OPEN_SESSION && reply.code == response::OK {
-        kmsg("mtp: the computer opened a session").map_err(|e| Halt::Failed(io::Error::other(e)))?;
+        let _ = kmsg("mtp: the computer opened a session");
     }
     match reply.data {
         Some(Outgoing::Dataset(bytes)) => port.send_data(cmd.code, cmd.transaction, &bytes, &mut stop)?,

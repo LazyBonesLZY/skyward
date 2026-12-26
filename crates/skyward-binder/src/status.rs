@@ -63,7 +63,11 @@ pub fn ok(r: &mut Reader) -> Result<()> {
         return Ok(());
     }
     let said = r.string().unwrap_or_default();
-    r.i32().context("read the room left for a trace")?;
+    let trace = r.i32().context("read the room left for a trace")?;
+    if trace > 0 {
+        let skip = r.here().checked_add(trace as usize).context("remote stack trace size overflows")?;
+        r.go(skip).context("skip the remote stack trace")?;
+    }
     Err(match exception {
         SERVICE_SPECIFIC => Fault::Service { code: r.i32().context("read the service's own error")?, said },
         _ => Fault::Call { exception, said },
@@ -210,5 +214,18 @@ mod tests {
         let e = ok(&mut Reader::new(&bytes)).unwrap_err();
         assert_eq!(refused_with(&e), None);
         assert!(format!("{e:#}").contains("security"), "{e:#}");
+    }
+
+    #[test]
+    fn a_remote_stack_trace_header_is_skipped_before_reading_the_service_error() {
+        let mut p = Parcel::default();
+        p.i32(SERVICE_SPECIFIC);
+        p.string("with trace");
+        p.i32(8); // 8 bytes of remote stack trace header
+        p.i32(0x1111_1111);
+        p.i32(0x2222_2222);
+        p.i32(-62);
+        let e = ok(&mut Reader::new(p.bytes())).unwrap_err();
+        assert_eq!(refused_with(&e), Some(-62));
     }
 }

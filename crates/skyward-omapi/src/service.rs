@@ -12,7 +12,7 @@ use skyward_binder::serve::{Object, Objects};
 use skyward_binder::status::{self, Refusal};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// The interfaces served, the version of them and the sum of that
@@ -35,6 +35,13 @@ const BASIC: u8 = 0;
 /// How long a secure element's own service gets to say the chip is
 /// connected once it is asked to start.
 const CONNECTS_IN: Duration = Duration::from_secs(5);
+
+/// Upper bounds for `6C xx` retries, `61 xx` GET RESPONSE continuations, and
+/// total accumulated APDU response bytes to prevent infinite loops or OOM on a
+/// malfunctioning secure element.
+const MAX_WRONG_LENGTH_RETRIES: usize = 2;
+const MAX_GET_RESPONSE_STEPS: usize = 256;
+const MAX_RESPONSE_BYTES: usize = 65_536 + 2;
 
 /// The reader names Android gives embedded secure elements, which come
 /// before the SIM cards' in the list of readers.
@@ -75,10 +82,46 @@ fn gives(bytes: Option<&[u8]>) -> Parcel {
     reply
 }
 
+/// Shared connectivity state signaled immediately by `Told` (`onStateChange`).
+struct LinkState {
+    connected: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl LinkState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { connected: Mutex::new(false), changed: Condvar::new() })
+    }
+
+    fn is_connected(&self) -> bool {
+        *self.connected.lock().expect("nothing panics while link state is held")
+    }
+
+    fn set(&self, connected: bool) {
+        let mut guard = self.connected.lock().expect("nothing panics while link state is held");
+        *guard = connected;
+        self.changed.notify_all();
+    }
+
+    fn wait_connected(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.connected.lock().expect("nothing panics while link state is held");
+        while !*guard {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self.changed.wait_timeout(guard, remaining).expect("nothing panics while link state is held");
+            guard = next;
+        }
+        true
+    }
+}
+
 /// The object a secure element's own service tells its state to.
 struct Told {
     name: String,
-    connected: Arc<AtomicBool>,
+    link: Arc<LinkState>,
 }
 
 impl Object<Binder> for Told {
@@ -99,7 +142,7 @@ impl Object<Binder> for Told {
             return Ok(None);
         }
         let (connected, why) = element::state_changed(read).map_err(|e| Refusal::illegal_argument(format!("{e:#}")))?;
-        self.connected.store(connected, Ordering::SeqCst);
+        self.link.set(connected);
         let _ = skyward_sys::kmsg(&format!("omapi: {} is {}{}", self.name, if connected { "connected" } else { "not connected" }, if why.is_empty() { String::new() } else { format!(" ({why})") }));
         Ok(Some(status::went_through()))
     }
@@ -110,7 +153,9 @@ struct Terminal {
     /// Its reader's name, which is what its own service registers under.
     name: String,
     objects: Arc<Objects<Binder>>,
-    connected: Arc<AtomicBool>,
+    link: Arc<LinkState>,
+    /// Serializes one-time `init()` calls without holding `self.state` across IPC.
+    init_lock: Mutex<bool>,
     /// The number the object its own service tells its state to is served
     /// under.
     told: u64,
@@ -119,8 +164,6 @@ struct Terminal {
 
 #[derive(Default)]
 struct State {
-    /// Its own service has been asked to start.
-    started: bool,
     /// The applet the secure element selects by itself is the one on the
     /// basic channel.
     own_applet_on_basic: bool,
@@ -130,10 +173,17 @@ struct State {
 
 impl Terminal {
     fn new(name: &str, objects: &Arc<Objects<Binder>>) -> Arc<Terminal> {
-        let connected = Arc::new(AtomicBool::new(false));
-        let told = objects.keep(Arc::new(Told { name: name.to_string(), connected: connected.clone() }));
+        let link = LinkState::new();
+        let told = objects.keep(Arc::new(Told { name: name.to_string(), link: link.clone() }));
         let state = Mutex::new(State { own_applet_on_basic: true, ..State::default() });
-        Arc::new(Terminal { name: name.to_string(), objects: objects.clone(), connected, told, state })
+        Arc::new(Terminal {
+            name: name.to_string(),
+            objects: objects.clone(),
+            link,
+            init_lock: Mutex::new(false),
+            told,
+            state,
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -150,17 +200,13 @@ impl Terminal {
     /// so as it is asked or soon after, on whichever thread takes calls.
     fn start(&self, binder: &Binder) -> Result<()> {
         {
-            let mut state = self.state();
-            if !state.started {
+            let mut started = self.init_lock.lock().expect("nothing panics while init lock is held");
+            if !*started {
                 self.element(binder)?.init(self.told)?;
-                state.started = true;
+                *started = true;
             }
         }
-        let until = Instant::now() + CONNECTS_IN;
-        while !self.connected.load(Ordering::SeqCst) {
-            anyhow::ensure!(Instant::now() < until, "the secure element {} is not connected", self.name);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        anyhow::ensure!(self.link.wait_connected(CONNECTS_IN), "the secure element {} is not connected", self.name);
         Ok(())
     }
 
@@ -171,7 +217,7 @@ impl Terminal {
     /// What the chip says of itself as it is powered up, where it is
     /// connected and says anything.
     fn atr(&self, binder: &Binder) -> Option<Vec<u8>> {
-        if !self.connected.load(Ordering::SeqCst) {
+        if !self.link.is_connected() {
             return None;
         }
         self.element(binder).and_then(|e| e.atr()).ok().filter(|atr| !atr.is_empty())
@@ -181,21 +227,37 @@ impl Terminal {
     /// says is left of it is fetched and joined on, and a command it says
     /// expected the wrong length is sent again expecting the right one.
     fn transmit(&self, binder: &Binder, command: &[u8]) -> Result<Vec<u8>, Refusal> {
-        if !self.connected.load(Ordering::SeqCst) {
+        if !self.link.is_connected() {
             return Err(io("Secure Element is not connected"));
         }
         let element = self.element(binder).map_err(|e| io(format!("{e:#}")))?;
         let send = |command: &[u8]| element.transmit(command).map_err(|e| io(format!("{e:#}")));
         let mut command = command.to_vec();
         let mut answer = send(&command)?;
+        let mut retries = 0usize;
+        let mut fetches = 0usize;
         loop {
             match apdu::next(&command, &answer).ok_or_else(|| io("the secure element answered less than how the command went"))? {
                 Next::Done => return Ok(answer),
                 Next::Again(again) => {
+                    retries += 1;
+                    if retries > MAX_WRONG_LENGTH_RETRIES {
+                        return Err(io("the secure element repeatedly requested wrong-length retries"));
+                    }
                     command = again;
                     answer = send(&command)?;
                 }
-                Next::More(fetch) => answer = apdu::joined(&answer, &send(&fetch)?),
+                Next::More(fetch) => {
+                    fetches += 1;
+                    if fetches > MAX_GET_RESPONSE_STEPS {
+                        return Err(io("the secure element exceeded the GET RESPONSE continuation limit"));
+                    }
+                    let chunk = send(&fetch)?;
+                    if answer.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                        return Err(io("the secure element response exceeded the maximum APDU size"));
+                    }
+                    answer = apdu::joined(&answer, &chunk);
+                }
             }
         }
     }
@@ -205,9 +267,11 @@ impl Terminal {
     /// logical one. None where the secure element has none to give.
     fn open(self: &Arc<Self>, binder: &Binder, session: &Arc<Session>, name: Option<&[u8]>, answers: u8, logical: bool) -> Result<Option<Arc<Channel>>, Refusal> {
         self.start(binder).map_err(|e| io(format!("{e:#}")))?;
-        let mut state = self.state();
-        if !logical && (state.channels.contains_key(&BASIC) || (name.is_none() && !state.own_applet_on_basic)) {
-            return Ok(None);
+        if !logical {
+            let state = self.state();
+            if state.channels.contains_key(&BASIC) || (name.is_none() && !state.own_applet_on_basic) {
+                return Ok(None);
+            }
         }
         let element = self.element(binder).map_err(|e| io(format!("{e:#}")))?;
         let asked = name.unwrap_or_default();
@@ -230,6 +294,12 @@ impl Terminal {
             answer: Mutex::new(answer),
             closed: AtomicBool::new(false),
         });
+        let mut state = self.state();
+        if !logical && state.channels.contains_key(&BASIC) {
+            drop(state);
+            let _ = element.close(number);
+            return Ok(None);
+        }
         if !logical && name.is_some() {
             state.own_applet_on_basic = false;
         }
@@ -241,13 +311,12 @@ impl Terminal {
     /// does not close there is closed here all the same, as nothing can be
     /// sent down it again.
     fn close(&self, binder: &Binder, number: u8) {
-        let mut state = self.state();
-        if self.connected.load(Ordering::SeqCst)
+        self.state().channels.remove(&number);
+        if self.link.is_connected()
             && let Err(e) = self.element(binder).and_then(|e| e.close(number))
         {
             let _ = skyward_sys::kmsg(&format!("omapi: channel {number} of {} did not close: {e:#}", self.name));
         }
-        state.channels.remove(&number);
     }
 
     /// A session of this secure element has closed: with the last of them,
@@ -379,9 +448,9 @@ impl Session {
     }
 
     fn close(&self, binder: &Binder) {
+        self.closed.store(true, Ordering::SeqCst);
         self.close_channels(binder);
         self.terminal.closed(self);
-        self.closed.store(true, Ordering::SeqCst);
     }
 
     /// Open a channel as a program asks for one: on the applet it names,
@@ -390,7 +459,8 @@ impl Session {
     fn open(self: &Arc<Self>, binder: &Binder, read: &mut Reader, logical: bool) -> Result<Parcel, Refusal> {
         let taken = |e: anyhow::Error| Refusal::illegal_argument(format!("{e:#}"));
         let name = read.opt_blob().map_err(taken)?.unwrap_or_default();
-        let answers = read.i32().map_err(taken)? as u8;
+        let raw_answers = read.i32().map_err(taken)?;
+        let answers = i8::try_from(raw_answers).map_err(|_| Refusal::unsupported(format!("p2 not supported: {raw_answers}")))? as u8;
         let listener = read.object().map_err(taken)?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(Refusal::illegal_state("Session is closed"));
@@ -403,7 +473,15 @@ impl Session {
         }
         let name = apdu::name(&name).map_err(refused)?;
         let Some(channel) = self.terminal.open(binder, self, name, answers, logical)? else { return Ok(hands(None)) };
-        self.channels().push(channel.clone());
+        {
+            let mut channels = self.channels();
+            if self.closed.load(Ordering::SeqCst) {
+                drop(channels);
+                channel.close(binder);
+                return Err(Refusal::illegal_state("Session is closed"));
+            }
+            channels.push(channel.clone());
+        }
         Ok(hands(Some(self.terminal.objects.lend(channel))))
     }
 }
@@ -569,9 +647,10 @@ impl Object<Binder> for Channel {
 }
 
 /// How many threads take the calls. A secure element's own service may
-/// tell its state from a thread of its own while a call to it is still
-/// awaited on the thread that made it, so one is never enough.
-const THREADS: usize = 2;
+/// tell its state from a thread of its own while multiple clients wait for
+/// sessions to open, so keep headroom above two threads to prevent callback
+/// starvation.
+const THREADS: usize = 4;
 
 /// Serve the secure element service for as long as the program runs, and
 /// register it with the service directory: one reader for each secure

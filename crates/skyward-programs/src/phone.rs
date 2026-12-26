@@ -97,22 +97,32 @@ pub fn partition_of<'p, 'a>(partitions: impl IntoIterator<Item = &'p str> + Clon
 /// tree.
 const SYSTEM: &str = "system";
 
-/// `text` as init reads a word of a script: with each `${name}` in it
-/// replaced by what `property` gives for that name, or by what follows
-/// `:-` in it where it gives nothing; none where there is neither.
+/// `text` as init reads a word of a script: with `$$` unescaped to `$` and
+/// each `${name}` replaced by what `property` gives for that name, or by what
+/// follows `:-` in it where it gives nothing or an empty value; none where
+/// there is neither.
 pub fn expand(text: &str, property: impl Fn(&str) -> Option<String>) -> Option<String> {
     let mut out = String::new();
     let mut rest = text;
-    while let Some(at) = rest.find("${") {
+    while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
-        let end = at + rest[at..].find('}')?;
-        let inside = &rest[at + 2..end];
-        let (name, default) = match inside.split_once(":-") {
-            Some((name, default)) => (name, Some(default)),
-            None => (inside, None),
-        };
-        out.push_str(&property(name).or(default.map(str::to_string))?);
-        rest = &rest[end + 1..];
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("$$") {
+            out.push('$');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("${") {
+            let end = after.find('}')?;
+            let inside = &after[..end];
+            let value = match inside.split_once(":-") {
+                Some((name, default)) => property(name).filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string()),
+                None => property(inside)?,
+            };
+            out.push_str(&value);
+            rest = &after[end + 1..];
+        } else {
+            out.push('$');
+            rest = &rest[1..];
+        }
     }
     out.push_str(rest);
     Some(out)
@@ -186,7 +196,7 @@ impl Phone {
     /// it on. A script may name a program its partition does not carry,
     /// and init leaves such a one unstarted and goes on.
     pub fn carries(&self, program: &Program) -> bool {
-        self.locate(&program.path).is_some_and(|file| file.symlink_metadata().is_ok())
+        self.locate(&program.path).is_some_and(|file| file.symlink_metadata().is_ok_and(|m| !m.is_dir()))
     }
 
     /// The names of the services of the newer kind the phone describes,
@@ -301,12 +311,12 @@ impl Phone {
             let folder = format!("/{}/{SCRIPTS}", partition.name);
             waiting.extend(self.scripts_in(&folder)?);
         }
-        let mut read = HashSet::new();
+        let mut read: HashSet<PathBuf> = HashSet::new();
         while let Some(path) = waiting.pop_front() {
-            if !read.insert(path.clone()) {
+            let Some(file) = self.locate(&path) else { continue };
+            if !read.insert(file.clone()) {
                 continue;
             }
-            let Some(file) = self.locate(&path) else { continue };
             if file.is_dir() {
                 waiting.extend(self.scripts_in(&path)?);
                 continue;
@@ -351,9 +361,10 @@ impl Phone {
             for command in &action.commands {
                 if let [mount, _, from, onto, options @ ..] = &command[..]
                     && mount == "mount"
-                    && options.iter().any(|o| o == "bind")
+                    && options.iter().flat_map(|o| o.split(',')).any(|o| o == "bind")
+                    && let (Some(from), Some(onto)) = (self.expand(from), self.expand(onto))
                 {
-                    put.insert(onto.clone(), from.clone());
+                    put.insert(onto, from);
                 }
             }
         }
@@ -449,5 +460,36 @@ mod tests {
         assert_eq!(phone.holds(&triggers(&["init", "property:vendor.ese.strongbox=NXP"])), Happens::Maybe, "one a program may set while it runs");
         assert_eq!(phone.holds(&triggers(&["property:sys.boot_completed=1", "property:ro.boot.hwc=CN"])), Happens::No);
         assert_eq!(phone.holds(&triggers(&["charger"])), Happens::No, "nothing that happens as every phone starts");
+    }
+
+    #[test]
+    fn expand_handles_escaped_dollars_and_empty_property_defaults() {
+        let props = HashMap::from([("empty".to_string(), String::new()), ("set".to_string(), "val".to_string())]);
+        let get = |k: &str| props.get(k).cloned();
+        assert_eq!(expand("$$/${set}", get).as_deref(), Some("$/val"));
+        assert_eq!(expand("$${set}", get).as_deref(), Some("${set}"));
+        assert_eq!(expand("${empty:-fallback}", get).as_deref(), Some("fallback"));
+        assert_eq!(expand("${missing:-fallback}", get).as_deref(), Some("fallback"));
+        assert_eq!(expand("${set:-fallback}", get).as_deref(), Some("val"));
+        assert_eq!(expand("${unclosed", get), None);
+    }
+
+    #[test]
+    fn put_in_place_expands_properties_and_handles_comma_separated_bind_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let vendor = dir.path().join("vendor");
+        fs::create_dir_all(vendor.join("etc/init")).unwrap();
+        fs::write(
+            vendor.join("etc/init/bind.rc"),
+            "on early-init\n    mount none /vendor/etc/vintf/manifest_${ro.boot.sku}.xml /vendor/etc/vintf/manifest.xml ro,bind\n",
+        )
+        .unwrap();
+        let partitions = vec![Partition { name: "vendor".into(), mounted: "/vendor".into(), at: vendor }];
+        let props = HashMap::from([("ro.boot.sku".into(), "pro".into())]);
+        let phone = Phone::read(partitions, props, None).unwrap();
+        assert_eq!(
+            phone.put_in_place().get("/vendor/etc/vintf/manifest.xml").map(String::as_str),
+            Some("/vendor/etc/vintf/manifest_pro.xml")
+        );
     }
 }

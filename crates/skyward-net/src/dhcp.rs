@@ -96,9 +96,19 @@ pub fn reply(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
         _ => m.siaddr(),
     };
     match opts.msg_type()? {
-        MessageType::Offer => Some(Reply::Offer { address: m.yiaddr(), server }),
+        MessageType::Offer => {
+            let address = m.yiaddr();
+            if address.is_unspecified() || server.is_unspecified() {
+                return None;
+            }
+            Some(Reply::Offer { address, server })
+        }
         MessageType::Nak => Some(Reply::Nak),
         MessageType::Ack => {
+            let address = m.yiaddr();
+            if address.is_unspecified() {
+                return None;
+            }
             let seconds = match opts.get(OptionCode::AddressLeaseTime) {
                 Some(DhcpOption::AddressLeaseTime(s)) if *s > 0 => *s,
                 _ => LEASE_UNSAID,
@@ -111,11 +121,11 @@ pub fn reply(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
             };
             let rebind = match opts.get(OptionCode::Rebinding) {
                 Some(DhcpOption::Rebinding(s)) if *s > renew && *s < seconds => *s,
-                _ => seconds / 8 * 7,
+                _ => ((u64::from(seconds) * 7) / 8) as u32,
             };
             let mask = match opts.get(OptionCode::SubnetMask) {
                 Some(DhcpOption::SubnetMask(mask)) => *mask,
-                _ => natural_mask(m.yiaddr()),
+                _ => natural_mask(address),
             };
             let router = match opts.get(OptionCode::Router) {
                 Some(DhcpOption::Router(routers)) => routers.first().copied(),
@@ -125,7 +135,7 @@ pub fn reply(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
                 Some(DhcpOption::DomainNameServer(servers)) => servers.clone(),
                 _ => Vec::new(),
             };
-            Some(Reply::Ack(Lease { address: m.yiaddr(), mask, router, dns, server, seconds, renew, rebind }))
+            Some(Reply::Ack(Lease { address, mask, router, dns, server, seconds, renew, rebind }))
         }
         _ => None,
     }
@@ -196,6 +206,11 @@ mod client {
 
     /// A transaction's number, different from one question to the next.
     fn xid() -> u32 {
+        let mut bytes = [0u8; 4];
+        let got = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        if got == bytes.len() as isize {
+            return u32::from_ne_bytes(bytes);
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         now.subsec_nanos() ^ (now.as_secs() as u32).rotate_left(13) ^ std::process::id()
     }
@@ -204,8 +219,21 @@ mod client {
     /// sending it again as long as none comes; give up after the last wait.
     fn exchange(s: &UdpSocket, to: SocketAddrV4, question: &[u8], xid: u32, mac: [u8; 6], stop: &AtomicBool) -> Result<Option<Reply>> {
         let mut buf = [0u8; 1500];
+        let mut sent_any = false;
+        let mut last_send_err = None;
         for wait in WAITS {
-            s.send_to(question, to).context("send a DHCP question")?;
+            if stop.load(Ordering::Relaxed) {
+                bail!(crate::Stopped);
+            }
+            match s.send_to(question, to) {
+                Ok(_) => sent_any = true,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted)
+                    || matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::ENOBUFS)) =>
+                {
+                    last_send_err = Some(e);
+                }
+                Err(e) => return Err(e).context("send a DHCP question"),
+            }
             let until = Instant::now() + Duration::from_secs(wait);
             while Instant::now() < until {
                 if stop.load(Ordering::Relaxed) {
@@ -217,10 +245,15 @@ mod client {
                             return Ok(Some(r));
                         }
                     }
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
                     Err(e) => return Err(e).context("read a DHCP answer"),
                 }
             }
+        }
+        if !sent_any
+            && let Some(e) = last_send_err
+        {
+            return Err(e).context("send a DHCP question");
         }
         Ok(None)
     }
@@ -343,5 +376,25 @@ mod tests {
         assert_eq!(reply(&answer(MessageType::Offer, 7, [0; 6], &[]), 7, MAC), None, "another client");
         assert_eq!(reply(&discover(7, MAC).unwrap(), 7, MAC), None, "a question");
         assert_eq!(reply(b"not dhcp", 7, MAC), None);
+    }
+
+    #[test]
+    fn unspecified_addresses_are_rejected_and_short_leases_keep_rebind_after_renew() {
+        let mut zero_yiaddr = Message::new_with_id(7, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::UNSPECIFIED, &MAC);
+        zero_yiaddr.set_opcode(Opcode::BootReply);
+        zero_yiaddr.opts_mut().insert(DhcpOption::MessageType(MessageType::Offer));
+        zero_yiaddr.opts_mut().insert(DhcpOption::ServerIdentifier(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(reply(&zero_yiaddr.to_vec().unwrap(), 7, MAC), None);
+        zero_yiaddr.opts_mut().insert(DhcpOption::MessageType(MessageType::Ack));
+        assert_eq!(reply(&zero_yiaddr.to_vec().unwrap(), 7, MAC), None);
+
+        let mut zero_srv = Message::new_with_id(7, Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(192, 168, 1, 23), Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, &MAC);
+        zero_srv.set_opcode(Opcode::BootReply);
+        zero_srv.opts_mut().insert(DhcpOption::MessageType(MessageType::Offer));
+        assert_eq!(reply(&zero_srv.to_vec().unwrap(), 7, MAC), None);
+
+        let short = answer(MessageType::Ack, 7, MAC, &[DhcpOption::AddressLeaseTime(4)]);
+        let Some(Reply::Ack(lease)) = reply(&short, 7, MAC) else { panic!("short lease ACK") };
+        assert_eq!((lease.seconds, lease.renew, lease.rebind), (4, 2, 3));
     }
 }

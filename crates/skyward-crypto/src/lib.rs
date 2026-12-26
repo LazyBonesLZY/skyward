@@ -5,6 +5,7 @@ pub mod keystore;
 pub mod keystore2;
 pub mod locksettings;
 pub mod refused;
+pub(crate) mod secret;
 pub mod sharedsecret;
 pub mod token;
 pub mod user;

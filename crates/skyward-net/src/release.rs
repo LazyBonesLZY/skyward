@@ -162,7 +162,27 @@ pub fn release(answer: &str) -> Result<Option<Release>> {
     }
     let Some(rom) = a.latest else { return Ok(None) };
     let name = rom.filename.split('?').next().unwrap_or_default().to_string();
-    ensure!(!name.is_empty() && !name.contains('/'), "the update server names the package {}", rom.filename);
+    ensure!(
+        !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0'),
+        "the update server names the package {}",
+        rom.filename
+    );
+    ensure!(
+        !rom.version.is_empty()
+            && rom.version != "."
+            && rom.version != ".."
+            && !rom.version.contains('/')
+            && !rom.version.contains('\0')
+            && !rom.version.contains('?')
+            && !rom.version.contains('#'),
+        "the update server gives an invalid version {}",
+        rom.version
+    );
+    ensure!(
+        rom.md5.len() == 32 && rom.md5.bytes().all(|b| b.is_ascii_hexdigit()),
+        "the update server gives {name} an invalid MD5 {}",
+        rom.md5
+    );
     // A mirror that keeps to HTTPS comes before one that does not.
     let mut mirrors = a.mirrors;
     mirrors.sort_by_key(|m| !m.starts_with("https://"));
@@ -265,7 +285,13 @@ mod tests {
         assert_eq!(release(r#"{"Code":{"code":2000,"message":"success"},"MirrorList":[]}"#).unwrap(), None);
         let e = release(r#"{"Code":{"code":2001,"message":"device not found"}}"#).unwrap_err();
         assert_eq!(e.to_string(), "the update server answered 2001 (device not found)");
-        let nowhere = r#"{"LatestRom":{"version":"V","filename":"a.zip","md5":"m","filesize":"1G"},"MirrorList":[]}"#;
+        let nowhere = r#"{"LatestRom":{"version":"V","filename":"a.zip","md5":"e3d01be14a3cf95d8e1171a1a2a28eb9","filesize":"1G"},"MirrorList":[]}"#;
         assert!(release(nowhere).is_err(), "a package with no place to download it from");
+        let traversal = r#"{"LatestRom":{"version":"V","filename":"..","md5":"e3d01be14a3cf95d8e1171a1a2a28eb9","filesize":"1G"},"MirrorList":["https://example.com"]}"#;
+        assert!(release(traversal).is_err(), "traversal filename is refused");
+        let bad_ver = r#"{"LatestRom":{"version":"../x","filename":"a.zip","md5":"e3d01be14a3cf95d8e1171a1a2a28eb9","filesize":"1G"},"MirrorList":["https://example.com"]}"#;
+        assert!(release(bad_ver).is_err(), "unsafe version path segment is refused");
+        let bad_md5 = r#"{"LatestRom":{"version":"V","filename":"a.zip","md5":"not-an-md5","filesize":"1G"},"MirrorList":["https://example.com"]}"#;
+        assert!(release(bad_md5).is_err(), "malformed MD5 is refused");
     }
 }

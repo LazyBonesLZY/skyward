@@ -16,7 +16,7 @@ use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -268,11 +268,11 @@ impl Object {
         self.name.to_string_lossy().into_owned()
     }
 
-    /// Unique to the entry and its last change, the same in every session.
+    /// Unique to the entry and its inode, staying stable across edits.
     fn persistent_id(&self) -> u128 {
         use std::os::unix::ffi::OsStrExt;
         let hash = self.relative.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        u128::from(hash) << 64 | u128::from(self.meta.mtime() as u64)
+        u128::from(hash) << 64 | u128::from(self.meta.ino())
     }
 }
 
@@ -305,7 +305,7 @@ impl Responder {
     /// and one connection, to the next.
     pub fn offer(&mut self, storage: Option<Storage>) -> io::Result<Vec<Event>> {
         let had = self.offered.is_some();
-        self.sending = None;
+        self.abort_sending();
         self.editing.clear();
         self.store = storage.as_ref().map(|s| Store::new(s.top.clone())).transpose()?;
         self.offered = storage;
@@ -356,11 +356,24 @@ impl Responder {
         }
     }
 
-    /// End the session: files half sent stay as far as they came, files
-    /// edited keep what was written.
+    /// Remove an unfulfilled file created by `SendObjectInfo` that never
+    /// received its `SendObject` contents.
+    pub fn abort_sending(&mut self) {
+        let Some(sending) = self.sending.take() else { return };
+        if sending.file.is_some() {
+            drop(sending.file);
+            let _ = fs::remove_file(&sending.path);
+            if let Some(store) = &mut self.store {
+                store.remove(sending.handle);
+            }
+        }
+    }
+
+    /// End the session: unfulfilled SendObjectInfo placeholders are removed,
+    /// files edited keep what was written.
     fn close(&mut self) {
         self.session = None;
-        self.sending = None;
+        self.abort_sending();
         self.editing.clear();
     }
 
@@ -368,7 +381,7 @@ impl Responder {
     /// made waits only for the SendObject right after it.
     pub fn incoming(&mut self, cmd: &Command) -> Incoming {
         if cmd.code != op::SEND_OBJECT {
-            self.sending = None;
+            self.abort_sending();
         }
         match cmd.code {
             op::SEND_OBJECT_INFO | op::SET_OBJECT_PROP_VALUE | op::SET_DEVICE_PROP_VALUE => Incoming::Dataset,
@@ -453,12 +466,27 @@ impl Responder {
         match outcome {
             Received::Done(n) => {
                 if let Some(edit) = self.editing.get_mut(&h) {
-                    edit.size = edit.size.max(offset + n);
+                    edit.size = edit.size.max(offset.saturating_add(n));
                 }
                 Some(Reply::ok().params(&[u32::try_from(n).unwrap_or(u32::MAX)]))
             }
-            Received::Failed(e) => Some(Reply::failed(response::GENERAL_ERROR, e).params(&[0])),
-            Received::Stopped => None,
+            Received::Failed(e) => {
+                if let Some(edit) = self.editing.get_mut(&h)
+                    && let Ok(meta) = edit.file.metadata()
+                {
+                    edit.size = meta.len();
+                }
+                let code = if e.raw_os_error() == Some(libc::ENOSPC) { response::STORAGE_FULL } else { response::GENERAL_ERROR };
+                Some(Reply::failed(code, e).params(&[0]))
+            }
+            Received::Stopped => {
+                if let Some(edit) = self.editing.get_mut(&h)
+                    && let Ok(meta) = edit.file.metadata()
+                {
+                    edit.size = meta.len();
+                }
+                None
+            }
         }
     }
 
@@ -663,13 +691,16 @@ impl Responder {
         Reply::dataset(w)
     }
 
-    /// The object `h` as it is on the disk.
+    /// The object `h` as it is on the disk (without following symlinks).
     fn object(&self, h: u32) -> Result<Object, Reply> {
         let store = self.store.as_ref().ok_or_else(|| Reply::code(response::INVALID_OBJECT_HANDLE))?;
         let (Some(path), Some(name), Some(parent)) = (store.path(h), store.name(h), store.parent(h)) else {
             return Err(Reply::code(response::INVALID_OBJECT_HANDLE));
         };
-        let meta = fs::metadata(&path).map_err(|e| Reply::failed(response::INVALID_OBJECT_HANDLE, format!("look at {}: {e}", path.display())))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| Reply::failed(response::INVALID_OBJECT_HANDLE, format!("look at {}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(Reply::code(response::INVALID_OBJECT_HANDLE));
+        }
         let relative = store.relative(h).expect("a known entry has a path");
         Ok(Object { name: name.to_os_string(), folder: store.is_folder(h), parent, meta, relative })
     }
@@ -718,7 +749,11 @@ impl Responder {
             return Err(Reply::failed(response::INVALID_OBJECT_HANDLE, format!("object {h} is a folder")));
         }
         let path = self.store.as_ref().and_then(|s| s.path(h)).expect("a known object has a path");
-        let file = File::open(&path).map_err(|e| Reply::failed(access_failed(&e), format!("open {}: {e}", path.display())))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| Reply::failed(access_failed(&e), format!("open {}: {e}", path.display())))?;
         let size = file.metadata().map_err(|e| Reply::failed(response::GENERAL_ERROR, e))?.len();
         let length = most.min(size.saturating_sub(offset));
         Ok((Reply { data: Some(Outgoing::File { file, offset, length }), ..Reply::ok() }, length))
@@ -989,7 +1024,7 @@ impl Responder {
             return Reply::failed(response::GENERAL_ERROR, format!("object {h} is a folder"));
         }
         let path = self.store.as_ref().and_then(|s| s.path(h)).expect("a known object has a path");
-        match OpenOptions::new().read(true).write(true).open(&path) {
+        match OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
             Ok(file) => {
                 self.editing.insert(h, Editing { file, size: o.size() });
                 Reply::ok()
@@ -1086,7 +1121,7 @@ fn set_modified(path: &Path, unix: i64) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }, libc::timespec { tv_sec: unix as _, tv_nsec: 0 }];
-    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) } != 0 {
+    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

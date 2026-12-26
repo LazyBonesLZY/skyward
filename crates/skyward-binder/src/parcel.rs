@@ -110,7 +110,7 @@ impl Parcel {
 
     /// A byte array: its length, its bytes, then padding to the next four.
     pub fn blob(&mut self, v: &[u8]) {
-        self.i32(v.len() as i32);
+        self.i32(i32::try_from(v.len()).expect("byte array length fits in i32"));
         self.data.extend_from_slice(v);
         self.pad();
     }
@@ -151,7 +151,7 @@ impl Parcel {
 
     /// Several texts: how many, then each.
     pub fn strings(&mut self, all: &[&str]) {
-        self.i32(all.len() as i32);
+        self.i32(i32::try_from(all.len()).expect("string list length fits in i32"));
         for s in all {
             self.string(s);
         }
@@ -161,12 +161,26 @@ impl Parcel {
     /// padding to the next four.
     pub fn string(&mut self, s: &str) {
         let units: Vec<u16> = s.encode_utf16().collect();
-        self.i32(units.len() as i32);
+        self.i32(i32::try_from(units.len()).expect("string length fits in i32"));
         for u in &units {
             self.data.extend_from_slice(&u.to_le_bytes());
         }
         self.data.extend_from_slice(&0u16.to_le_bytes());
         self.pad();
+    }
+
+    /// Numbers of local objects written into this parcel via [`Parcel::object`].
+    #[cfg(target_os = "android")]
+    pub(crate) fn local_objects(&self) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter_map(|&offset| {
+                let off = usize::try_from(offset).ok()?;
+                let raw = self.data.get(off..off.checked_add(OBJECT_BYTES)?)?;
+                let kind = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+                (kind == BINDER_TYPE_BINDER).then(|| u64::from_le_bytes(raw[16..24].try_into().expect("eight bytes")))
+            })
+            .collect()
     }
 
     /// A value of its own takes no room past its length; what follows starts
@@ -213,7 +227,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.at + n;
+        let end = self.at.checked_add(n).with_context(|| format!("reading {n} bytes at {} overflows", self.at))?;
         if end > self.data.len() {
             bail!("the reply holds {} bytes, {n} more were read at {}", self.data.len(), self.at);
         }
@@ -272,7 +286,11 @@ impl<'a> Reader<'a> {
         if units < 0 {
             bail!("text of length {units} was read where some was expected");
         }
-        let raw = self.take((units as usize + 1) * 2)?;
+        let byte_len = (units as usize)
+            .checked_add(1)
+            .and_then(|u| u.checked_mul(2))
+            .with_context(|| format!("text length {units} overflows"))?;
+        let raw = self.take(byte_len)?;
         self.skip_padding();
         let utf16: Vec<u16> = raw[..units as usize * 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         Ok(String::from_utf16_lossy(&utf16))
@@ -303,7 +321,11 @@ impl<'a> Reader<'a> {
         if size < 4 {
             bail!("a structure of {size} bytes cannot hold even its own length");
         }
-        Ok(at + size as usize)
+        let end = at.checked_add(size as usize).with_context(|| format!("structure of {size} bytes at {at} overflows"))?;
+        if end > self.data.len() {
+            bail!("a structure of {size} bytes at {at} runs past the reply's {} bytes", self.data.len());
+        }
+        Ok(end)
     }
 
     fn skip_padding(&mut self) {
@@ -470,6 +492,14 @@ mod tests {
     fn a_structure_left_out_is_an_error() {
         let mut p = Parcel::default();
         p.i32(0);
+        assert!(Reader::new(p.bytes()).structure().is_err());
+    }
+
+    #[test]
+    fn a_structure_extending_past_the_reply_is_an_error() {
+        let mut p = Parcel::default();
+        p.i32(1);
+        p.i32(i32::MAX);
         assert!(Reader::new(p.bytes()).structure().is_err());
     }
 }

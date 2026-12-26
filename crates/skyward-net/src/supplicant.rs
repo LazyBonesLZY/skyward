@@ -117,7 +117,7 @@ pub fn bss_list(answer: &str) -> Result<Vec<Bss>> {
             frequency: field("freq")?.parse().context("an access point's frequency is not a number")?,
             signal: field("level")?.parse().context("an access point's signal level is not a number")?,
             security: Security::of(field("flags")?),
-            ssid: unescape(field("ssid")?)?,
+            ssid: unescape(fields.get("ssid").copied().unwrap_or(""))?,
         });
     }
     Ok(found)
@@ -256,12 +256,14 @@ pub use control::Control;
 #[cfg(target_os = "android")]
 mod control {
     use anyhow::{bail, Context, Result};
+    use std::collections::VecDeque;
     use std::os::android::net::SocketAddrExt;
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::{SocketAddr, UnixDatagram};
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     /// How long an answer may take.
     const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -269,11 +271,15 @@ mod control {
     /// The longest message the supplicant sends.
     const MESSAGE_MAX: usize = 8192;
 
+    /// Cap on unsolicited events buffered while waiting for a command reply.
+    const PENDING_MAX: usize = 256;
+
     /// A connection to the supplicant's control socket. It is sent from an
     /// address of its own in the abstract namespace: the supplicant drops
     /// root as it starts, and could not answer a socket file root made.
     pub struct Control {
         socket: UnixDatagram,
+        pending: Mutex<VecDeque<String>>,
     }
 
     impl Control {
@@ -284,20 +290,40 @@ mod control {
             let s = UnixDatagram::bind_addr(&local).context("make a control connection")?;
             s.connect(socket).with_context(|| format!("connect to {}", socket.display()))?;
             s.set_read_timeout(Some(ANSWER_TIMEOUT)).context("time the control connection's answers")?;
-            Ok(Control { socket: s })
+            Ok(Control { socket: s, pending: Mutex::new(VecDeque::new()) })
         }
 
-        /// Send `command` and give the answer. An event that comes ahead of
-        /// it on an attached connection is not it.
+        /// Send `command` and give the answer. Unsolicited `<...>` events that
+        /// arrive ahead of the reply on an attached connection are buffered for
+        /// [`Control::messages`] rather than dropped, and the total wait is
+        /// bounded by [`ANSWER_TIMEOUT`].
         pub fn ask(&self, command: &str) -> Result<String> {
             self.socket.send(command.as_bytes()).with_context(|| format!("send {}", first_word(command)))?;
+            let deadline = Instant::now() + ANSWER_TIMEOUT;
             let mut buf = vec![0u8; MESSAGE_MAX];
             loop {
-                let n = self.socket.recv(&mut buf).with_context(|| format!("wait for the answer to {}", first_word(command)))?;
-                let answer = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if !answer.starts_with('<') {
-                    return Ok(answer);
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    bail!("timed out waiting for the answer to {}", first_word(command));
+                };
+                if remaining.is_zero() {
+                    bail!("timed out waiting for the answer to {}", first_word(command));
                 }
+                let _ = self.socket.set_read_timeout(Some(remaining));
+                let n = match self.socket.recv(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e).with_context(|| format!("wait for the answer to {}", first_word(command))),
+                };
+                let answer = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if answer.starts_with('<') {
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.len() >= PENDING_MAX {
+                        pending.pop_front();
+                    }
+                    pending.push_back(answer);
+                    continue;
+                }
+                return Ok(answer);
             }
         }
 
@@ -316,8 +342,8 @@ mod control {
 
         /// The messages that have come since the last call, without waiting.
         pub fn messages(&self) -> Result<Vec<String>> {
+            let mut out: Vec<String> = self.pending.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
             let mut buf = vec![0u8; MESSAGE_MAX];
-            let mut out = Vec::new();
             loop {
                 let n = unsafe { libc::recv(self.socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
                 if n >= 0 {
@@ -398,6 +424,9 @@ mod tests {
         assert_eq!(String::from_utf8(found[1].ssid.clone()).unwrap(), "Skyward客厅");
         assert!(bss_list("").unwrap().is_empty(), "no access point found answers nothing");
         assert!(bss_list("id=1\nbssid=x\n====\n").is_err(), "a block missing a field is not an access point");
+        let hidden = bss_list("id=35\nbssid=02:00:00:00:00:04\nfreq=2412\nlevel=-70\nflags=[ESS]\n====\n").unwrap();
+        assert_eq!(hidden.len(), 1);
+        assert!(hidden[0].ssid.is_empty(), "a hidden AP omitting ssid= parses as an empty SSID");
     }
 
     #[test]

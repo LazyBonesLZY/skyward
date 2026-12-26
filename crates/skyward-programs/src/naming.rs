@@ -113,8 +113,8 @@ fn run(phone: &Phone, command: &[String]) -> Result<Started> {
         registers: Vec::new(),
         ready_hardware_service: None,
         when: None,
-        user: as_whom.get(1).cloned(),
-        groups: as_whom.iter().skip(2).cloned().collect(),
+        user: as_whom.get(1).filter(|u| u.as_str() != "-").cloned(),
+        groups: as_whom.iter().skip(2).filter(|g| g.as_str() != "-").cloned().collect(),
         capabilities: Vec::new(),
     };
     Ok(Started::from(service))
@@ -211,5 +211,20 @@ mod tests {
             let phone = phone(dir.path(), &script, "", &[("ro.boot.hardware", "qcom")]);
             assert!(steps(&phone).is_err(), "{exec}");
         }
+    }
+
+    #[test]
+    fn dash_placeholders_in_exec_leave_user_and_groups_unset() {
+        let script = "on early-init\n    exec - - - input -- /vendor/bin/init.qti.qcv.sh\n    setprop ro.boot.product.vendor.sku ${ro.vendor.qti.soc_name}\n";
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), script, "", &[("ro.boot.hardware", "qcom")]);
+        let vendor_libraries = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"];
+        assert_eq!(
+            steps(&phone).unwrap(),
+            [
+                once("/vendor/bin/init.qti.qcv.sh", &[], &vendor_libraries, None, &["input"]),
+                set("ro.boot.product.vendor.sku", "${ro.vendor.qti.soc_name}"),
+            ]
+        );
     }
 }

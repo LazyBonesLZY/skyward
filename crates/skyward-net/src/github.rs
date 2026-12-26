@@ -84,6 +84,11 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     let build = match release.assets.into_iter().find(|a| a.name.starts_with(&start) && a.name.ends_with(".zip")) {
         None => None,
         Some(a) => {
+            ensure!(
+                !a.name.is_empty() && a.name != "." && a.name != ".." && !a.name.contains('/') && !a.name.contains('\0'),
+                "GitHub names the package {}",
+                a.name
+            );
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
             ensure!(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()), "GitHub gives {} the SHA-256 {sha256}", a.name);
             Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
@@ -237,5 +242,10 @@ mod tests {
         let untagged = ANSWERED_013.replace("\"tag_name\":\"v0.1.3\"", "\"tag_name\":\"nightly\"");
         assert!(newest(&untagged, "ishtar", "0.1.2").is_err());
         assert!(newest("{}", "ishtar", "0.1.2").is_err());
+        let slash = ANSWERED_013.replace(
+            "skyward-v0.1.3-ishtar-OS3.0.308.0.WMACNXM.zip",
+            "skyward-v0.1.3-ishtar-../evil.zip",
+        );
+        assert!(newest(&slash, "ishtar", "0.1.2").is_err(), "asset name with path separator is refused");
     }
 }

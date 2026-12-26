@@ -22,9 +22,15 @@ pub enum Sum {
 
 /// Where a package is downloaded to until it is whole and checked.
 pub fn partial(path: &Path) -> PathBuf {
-    let mut name = path.file_name().expect("a package has a name").to_os_string();
-    name.push(".part");
-    path.with_file_name(name)
+    if let Some(file_name) = path.file_name() {
+        let mut name = file_name.to_os_string();
+        name.push(".part");
+        path.with_file_name(name)
+    } else {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".part");
+        PathBuf::from(os)
+    }
 }
 
 /// How far a download has come.
@@ -208,6 +214,23 @@ pub fn fetch(agent: &ureq::Agent, url: &str, path: &Path, sum: &Sum, length: Opt
     }
 }
 
+/// Parse an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = match total {
+        "*" => None,
+        s => Some(s.parse().ok()?),
+    };
+    Some((start, end, total))
+}
+
 /// [`fetch`], with the digest by `D` in hex.
 fn fetch_as<D: Digest>(
     agent: &ureq::Agent,
@@ -218,8 +241,13 @@ fn fetch_as<D: Digest>(
     stop: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<()> {
+    use ureq::ResponseExt;
+    ensure!(path.file_name().is_some(), "a package's path names a file");
     let part = partial(path);
-    let dir = path.parent().context("a package's path is in a folder")?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     let head = agent.head(url).call().context(Unreached("ask the server about the package"))?;
     match head.status().as_u16() {
@@ -232,11 +260,13 @@ fn fetch_as<D: Digest>(
     {
         bail!(Misdescribed::Length { said: total, has });
     }
-    // Over plain HTTP the network between may answer in the server's
-    // stead. An answer that has what was downloaded before thrown away is
-    // taken at its word where it is the server's own for sure: it gave the
-    // length the package is known to have, or came over HTTPS.
-    let vouched = length.is_some() || url.starts_with("https://");
+    // Over plain HTTP (or after an HTTPS->HTTP redirect downgrade) the network
+    // between may answer in the server's stead. An answer that has what was
+    // downloaded before thrown away is taken at its word only where it is the
+    // server's own for sure: it gave the length the package is known to have,
+    // or the final response itself came over HTTPS.
+    let head_https = head.get_uri().scheme_str() == Some("https");
+    let vouched = length.is_some() || head_https;
     let mut file = OpenOptions::new().create(true).read(true).append(true).open(&part).with_context(|| format!("open {}", part.display()))?;
     let mut have = file.metadata().with_context(|| format!("read {}", part.display()))?.len();
     if have > total {
@@ -255,20 +285,36 @@ fn fetch_as<D: Digest>(
             asked = asked.header("Range", format!("bytes={have}-"));
         }
         let mut response = asked.call().context(Unreached("start the download"))?;
+        let get_vouched = length.is_some() || (head_https && response.get_uri().scheme_str() == Some("https"));
         let from = match response.status().as_u16() {
-            206 if have > 0 => have,
+            206 if have > 0 => {
+                if let Some(raw_cr) = response.headers().get(ureq::http::header::CONTENT_RANGE) {
+                    let cr = raw_cr.to_str().ok().and_then(parse_content_range).ok_or(Misdescribed::NoLength)?;
+                    let (start, end, range_total) = cr;
+                    if let Some(rt) = range_total
+                        && rt != total
+                    {
+                        bail!(Misdescribed::Length { said: rt, has: total });
+                    }
+                    if start != have || end.checked_add(1) != Some(total) {
+                        bail!(Misdescribed::Length { said: end.saturating_add(1), has: total });
+                    }
+                }
+                have
+            }
             200 => 0,
             status => bail!(Refused(status)),
         };
         // What comes is the package from there on only where it is as
         // long as the rest of it.
-        if let Some(said) = content_length(response.headers())
-            && from + said != total
-        {
-            bail!(Misdescribed::Length { said: from + said, has: total });
+        if let Some(said) = content_length(response.headers()) {
+            let combined = from.checked_add(said).ok_or(Misdescribed::Length { said, has: total })?;
+            if combined != total {
+                bail!(Misdescribed::Length { said: combined, has: total });
+            }
         }
         if from < have {
-            ensure!(vouched, Misdescribed::Unvouched);
+            ensure!(get_vouched, Misdescribed::Unvouched);
             file.set_len(0).with_context(|| format!("empty {}", part.display()))?;
             have = 0;
             hash = D::new();
@@ -285,7 +331,7 @@ fn fetch_as<D: Digest>(
             if n == 0 {
                 return Err(anyhow!("the server stopped sending at {done} of {total} bytes").context(Unreached("download the package")));
             }
-            let n = n.min((total - done) as usize);
+            let n = (n as u64).min(total - done) as usize;
             file.write_all(&buf[..n]).with_context(|| format!("write {}", part.display()))?;
             hash.update(&buf[..n]);
             done += n as u64;
@@ -449,6 +495,56 @@ mod tests {
         assert_eq!(hash.finalize(), Sha256::digest(vec![7u8; CHUNK + 5]));
         let stopped = hash_of::<Md5>(&mut File::open(&path).unwrap(), 1, &AtomicBool::new(true), &mut |_| {});
         assert!(stopped.unwrap_err().is::<crate::Stopped>());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn content_range_mismatch_and_overflowing_content_length_are_rejected() {
+        assert_eq!(parse_content_range("bytes 10-99/100"), Some((10, 99, Some(100))));
+        assert_eq!(parse_content_range("bytes 10-99/*"), Some((10, 99, None)));
+        assert_eq!(parse_content_range("bytes 99-10/100"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+
+        // Server claims 206 with mismatched Content-Range start (0 instead of 50)
+        // and then overflowing Content-Length on a second try.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let mut get_n = 0;
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                if req.starts_with(b"HEAD ") {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    get_n += 1;
+                    if get_n == 1 {
+                        stream
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/100\r\nContent-Length: 50\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    } else {
+                        let overflow = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", u64::MAX);
+                        stream.write_all(overflow.as_bytes()).unwrap();
+                    }
+                }
+            }
+        });
+        let (dir, path) = package("bad-range");
+        fs::write(partial(&path), vec![0u8; 50]).unwrap();
+        let sum = Sum::Md5("0123456789abcdef0123456789abcdef".into());
+        let stop = AtomicBool::new(false);
+        let e1 = fetch(&agent(), &url, &path, &sum, Some(100), &stop, &mut |_| {}).unwrap_err();
+        assert!(e1.is::<Misdescribed>(), "{e1:#}");
+        let e2 = fetch(&agent(), &url, &path, &sum, Some(100), &stop, &mut |_| {}).unwrap_err();
+        assert!(e2.is::<Misdescribed>(), "{e2:#}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

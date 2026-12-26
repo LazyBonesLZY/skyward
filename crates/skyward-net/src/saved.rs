@@ -8,6 +8,20 @@ use crate::supplicant::{self, Security};
 use crate::wlan::Network;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{compiler_fence, Ordering};
+
+/// Overwrite the backing bytes of `s` with zeros using volatile stores and a
+/// compiler fence so secret passwords are not left behind in freed heap memory.
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing all-zero bytes preserves valid UTF-8 before clearing.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
 
 /// The longest name a network can have, in bytes.
 pub const SSID_MAX: usize = 32;
@@ -20,6 +34,13 @@ const SECURITIES: [(Security, &str); 5] =
 /// each effect the pages ask for.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(pub String);
+
+impl Secret {
+    /// Wipe the password's backing heap buffer in place and clear it.
+    pub fn zeroize(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,6 +81,14 @@ pub struct SavedNetworks {
     networks: Vec<Saved>,
 }
 
+impl Drop for SavedNetworks {
+    fn drop(&mut self) {
+        for network in &mut self.networks {
+            network.password.zeroize();
+        }
+    }
+}
+
 /// The networks as their file holds them.
 #[derive(Serialize, Deserialize)]
 struct File {
@@ -97,15 +126,19 @@ impl SavedNetworks {
         Ok(SavedNetworks { networks })
     }
 
-    /// The networks as their file holds them.
+    /// The networks as their file holds them. Any non-joinable entry is left
+    /// out rather than panicking.
     pub fn text(&self) -> String {
-        let entry = |n: &Saved| Entry {
-            ssid: hex::encode(&n.ssid),
-            security: SECURITIES.iter().find(|(s, _)| *s == n.security).expect("a network kept is one the recovery joins").1.to_string(),
-            password: n.password.0.clone(),
-            hidden: n.hidden,
+        let entry = |n: &Saved| {
+            let &(_, security) = SECURITIES.iter().find(|(s, _)| *s == n.security)?;
+            Some(Entry {
+                ssid: hex::encode(&n.ssid),
+                security: security.to_string(),
+                password: n.password.0.clone(),
+                hidden: n.hidden,
+            })
         };
-        let file = File { networks: self.networks.iter().map(entry).collect() };
+        let file = File { networks: self.networks.iter().filter_map(entry).collect() };
         serde_json::to_string_pretty(&file).expect("networks always make JSON") + "\n"
     }
 
@@ -125,14 +158,23 @@ impl SavedNetworks {
     }
 
     /// Keep `network`, just joined, ahead of the others, in place of what
-    /// was kept under its name.
-    pub fn remember(&mut self, network: Saved) {
-        self.networks.retain(|n| n.ssid != network.ssid);
+    /// was kept under its name. Non-joinable security modes are ignored.
+    pub fn remember(&mut self, mut network: Saved) {
+        if !network.security.joinable() {
+            network.password.zeroize();
+            return;
+        }
+        self.forget(&network.ssid);
         self.networks.insert(0, network);
     }
 
-    /// Keep the network named `ssid` no longer.
+    /// Keep the network named `ssid` no longer, wiping its stored password.
     pub fn forget(&mut self, ssid: &[u8]) {
+        for n in &mut self.networks {
+            if n.ssid == ssid {
+                n.password.zeroize();
+            }
+        }
         self.networks.retain(|n| n.ssid != ssid);
     }
 
@@ -274,5 +316,18 @@ mod tests {
         let printed = format!("{:?}", kept(&[saved(b"Home", Security::Psk, "hunter2-hunter2")]));
         assert!(!printed.contains("hunter2"), "{printed}");
         assert!(printed.contains("Secret(15 characters)"), "{printed}");
+    }
+
+    #[test]
+    fn secret_zeroizes_and_unjoinable_security_never_panics_in_text() {
+        let mut s = Secret("super-secret".into());
+        s.zeroize();
+        assert!(s.0.is_empty());
+
+        let mut all = SavedNetworks::default();
+        all.remember(saved(b"Corp", Security::Enterprise, "pass1234"));
+        all.remember(saved(b"OldWep", Security::Wep, "12345"));
+        assert!(all.all().is_empty());
+        assert_eq!(SavedNetworks::read(&all.text()).unwrap(), SavedNetworks::default());
     }
 }

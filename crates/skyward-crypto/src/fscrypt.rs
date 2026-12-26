@@ -23,7 +23,7 @@ pub fn add_key(mount: &Path, raw: &[u8], wrapped: bool) -> Result<[u8; NAME_BYTE
     const HARDWARE_WRAPPED: u32 = 1;
     const ADD_KEY: u32 = 0xc050_6617;
 
-    let mut arg = vec![0u8; HEADER_BYTES + raw.len()];
+    let mut arg = crate::secret::SecretBytes::new(vec![0u8; HEADER_BYTES + raw.len()]);
     arg[0..4].copy_from_slice(&BY_IDENTIFIER.to_ne_bytes());
     arg[40..44].copy_from_slice(&(raw.len() as u32).to_ne_bytes());
     if wrapped {

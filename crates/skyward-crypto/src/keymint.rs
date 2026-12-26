@@ -118,6 +118,35 @@ pub struct Hardware {
     pub author: String,
 }
 
+/// Guard that aborts an active KeyMint TEE operation slot on early exit so
+/// hardware slots are never leaked when `update()` fails.
+struct ActiveOp<'a, 'b> {
+    keymint: &'b KeyMint<'a>,
+    handle: Option<Handle<'a>>,
+}
+
+impl<'a, 'b> ActiveOp<'a, 'b> {
+    fn new(keymint: &'b KeyMint<'a>, handle: Handle<'a>) -> Self {
+        Self { keymint, handle: Some(handle) }
+    }
+
+    fn handle(&self) -> &Handle<'a> {
+        self.handle.as_ref().expect("operation still active")
+    }
+
+    fn disarm(mut self) -> Handle<'a> {
+        self.handle.take().expect("operation still active")
+    }
+}
+
+impl Drop for ActiveOp<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.keymint.abort(&handle);
+        }
+    }
+}
+
 /// The phone's key service, as this program talks to it.
 pub struct KeyMint<'a> {
     device: Handle<'a>,
@@ -217,17 +246,32 @@ impl<'a> KeyMint<'a> {
                 // The phone's firmware has moved on since this key was
                 // made. Renewing it gives a key for the firmware running
                 // now; the one on disk is left as it is, so nothing of the
-                // phone's own is changed by reading it here.
+                // phone's own is changed by reading it here. KeyMint
+                // `upgradeKey` accepts only client binding params
+                // (`TAG_APPLICATION_ID` / `TAG_APPLICATION_DATA`).
                 let renewed = self
-                    .upgrade(key_blob, |call| Self::gcm_params(call, app_id, nonce))
+                    .upgrade(key_blob, |call| Self::upgrade_params(call, app_id))
                     .context("renew the key for the firmware running now")?;
                 self.begin(&renewed, app_id, nonce, note)?
             }
             Err(e) => return Err(e),
         };
-        let mut out = self.update(&operation, body)?;
-        out.extend_from_slice(&self.finish(&operation)?);
+        let active = ActiveOp::new(self, operation);
+        let mut out = self.update(active.handle(), body)?;
+        let handle = active.disarm();
+        out.extend_from_slice(&self.finish(&handle)?);
         Ok(out)
+    }
+
+    /// Parameters permitted by `IKeyMintDevice::upgradeKey`: only
+    /// `TAG_APPLICATION_ID` when non-empty.
+    fn upgrade_params(call: &mut Parcel, app_id: &[u8]) {
+        if app_id.is_empty() {
+            call.i32(0);
+        } else {
+            call.i32(1);
+            parameter(call, TAG_APPLICATION_ID, Value::Blob(app_id));
+        }
     }
 
     /// What the key service has to be told to use an AES-GCM key: how it is

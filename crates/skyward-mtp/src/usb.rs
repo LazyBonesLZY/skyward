@@ -9,10 +9,11 @@ use crate::dataset::{self, Header, HEADER};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::time::{Duration, Instant};
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -303,13 +304,24 @@ struct IoEvent {
 const _: () = assert!(size_of::<Iocb>() == 64);
 const _: () = assert!(size_of::<IoEvent>() == 32);
 
+/// An in-flight AIO request and the heap buffer it references. Keeping the
+/// buffer owned inside `Aio::flying` guarantees it remains valid until the
+/// kernel completes the request or `Aio::drop` calls `io_destroy`.
+struct Flying {
+    iocb: Box<Iocb>,
+    buf: Box<[u8]>,
+}
+
+type Completed = (u64, i64, Box<[u8]>);
+type FinishResult = Result<(i64, Box<[u8]>), Interrupted>;
+
 /// The kernel's asynchronous I/O: requests on the endpoints that end on
 /// their own time, each end told through an eventfd.
 struct Aio {
     ctx: libc::c_ulong,
     done: OwnedFd,
     /// The requests in flight, by the key their ends come back with.
-    flying: HashMap<u64, Box<Iocb>>,
+    flying: HashMap<u64, Flying>,
     next: u64,
 }
 
@@ -328,19 +340,18 @@ impl Aio {
         Ok(Aio { ctx, done: unsafe { OwnedFd::from_raw_fd(fd) }, flying: HashMap::new(), next: 1 })
     }
 
-    /// Start moving `len` bytes at `buf` over `fd`; the key its end comes
-    /// with.
-    ///
-    /// # Safety
-    /// The bytes at `buf` stay in place until the request has ended.
-    unsafe fn submit(&mut self, fd: RawFd, buf: *mut u8, len: usize, write: bool) -> io::Result<u64> {
+    /// Start moving `len` bytes of `buf` over `fd`, transferring ownership of
+    /// `buf` until the request completes. On error, `buf` is returned with it.
+    fn submit(&mut self, fd: RawFd, mut buf: Box<[u8]>, len: usize, write: bool) -> Result<u64, (io::Error, Box<[u8]>)> {
+        debug_assert!(len <= buf.len());
         let key = self.next;
         self.next += 1;
+        let ptr = if len == 0 { std::ptr::null_mut() } else { buf.as_mut_ptr() };
         let mut iocb = Box::new(Iocb {
             data: key,
             opcode: if write { IOCB_CMD_PWRITE } else { IOCB_CMD_PREAD },
             fildes: fd as u32,
-            buf: buf as u64,
+            buf: ptr as u64,
             nbytes: len as u64,
             flags: IOCB_FLAG_RESFD,
             resfd: self.done.as_raw_fd() as u32,
@@ -348,15 +359,15 @@ impl Aio {
         });
         let mut list = [&mut *iocb as *mut Iocb];
         if unsafe { libc::syscall(libc::SYS_io_submit, self.ctx, 1, list.as_mut_ptr()) } != 1 {
-            return Err(io::Error::last_os_error());
+            return Err((io::Error::last_os_error(), buf));
         }
-        self.flying.insert(key, iocb);
+        self.flying.insert(key, Flying { iocb, buf });
         Ok(key)
     }
 
-    /// The requests that ended since last asked: each key and its result,
-    /// the bytes moved or an error number below zero.
-    fn ended(&mut self) -> io::Result<Vec<(u64, i64)>> {
+    /// The requests that ended since last asked: each key, its result (bytes
+    /// moved or negative errno), and the buffer it used.
+    fn ended(&mut self) -> io::Result<Vec<Completed>> {
         let mut count = 0u64;
         unsafe { libc::read(self.done.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
         let mut out = Vec::new();
@@ -372,8 +383,9 @@ impl Aio {
                 return Err(e);
             }
             for ev in &events[..n as usize] {
-                self.flying.remove(&ev.data);
-                out.push((ev.data, ev.res));
+                if let Some(flying) = self.flying.remove(&ev.data) {
+                    out.push((ev.data, ev.res, flying.buf));
+                }
             }
             if (n as usize) < events.len() {
                 return Ok(out);
@@ -381,13 +393,20 @@ impl Aio {
         }
     }
 
-    /// Ask the request to end at once; its end comes as any other's does.
-    fn cancel(&mut self, key: u64) {
-        let Some(iocb) = self.flying.get_mut(&key) else { return };
-        let mut result = IoEvent::default();
-        // The kernel answers that cancelling is under way; a request that
-        // ended meanwhile is not found, and its end is on the way already.
-        unsafe { libc::syscall(libc::SYS_io_cancel, self.ctx, &mut **iocb as *mut Iocb, &mut result) };
+    /// Ask the request to end at once. If the kernel cancels synchronously
+    /// (`io_cancel == 0`), the event is stored into `result` rather than the
+    /// completion ring, so remove it immediately to avoid waiting forever.
+    fn cancel(&mut self, key: u64) -> Option<Box<[u8]>> {
+        let rc = {
+            let flying = self.flying.get_mut(&key)?;
+            let mut result = IoEvent::default();
+            unsafe { libc::syscall(libc::SYS_io_cancel, self.ctx, &mut *flying.iocb as *mut Iocb, &mut result) }
+        };
+        if rc == 0 {
+            self.flying.remove(&key).map(|f| f.buf)
+        } else {
+            None
+        }
     }
 }
 
@@ -471,11 +490,11 @@ pub struct Port {
     /// The device status reports a cancelled transaction, once.
     cancelled: bool,
     /// The command being read, kept while the phone attends to something
-    /// else.
-    reading: Option<(u64, Box<[u8; COMMAND_MAX]>)>,
+    /// else (buffer owned by `self.aio.flying`).
+    reading: Option<u64>,
     events: VecDeque<[u8; 16]>,
     /// The event going, which ends once the computer polls for it.
-    event: Option<(u64, Box<[u8; 16]>)>,
+    event: Option<u64>,
 }
 
 impl Port {
@@ -541,20 +560,94 @@ impl Port {
         Ok(true)
     }
 
+    /// Read `len` bytes from `ep0`, always executing at least one `read(2)`
+    /// syscall (even for `len == 0` so FunctionFS ACKs 0-length OUT SETUP
+    /// requests such as MTP RESET) and retrying `EINTR`.
+    fn ep0_read(&self, len: usize) -> io::Result<Vec<u8>> {
+        let fd = self.ep0.as_raw_fd();
+        if len == 0 {
+            loop {
+                let rc = unsafe { libc::read(fd, std::ptr::null_mut(), 0) };
+                if rc >= 0 {
+                    return Ok(Vec::new());
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+        let mut buf = vec![0u8; len];
+        let mut got = 0;
+        while got < len {
+            let rc = unsafe { libc::read(fd, buf[got..].as_mut_ptr().cast(), len - got) };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, format!("ep0 read ended after {got} of {len} bytes")));
+            }
+            got += rc as usize;
+        }
+        Ok(buf)
+    }
+
+    /// Write `data` to `ep0`, always executing at least one `write(2)`
+    /// syscall (even for empty slices so FunctionFS ACKs 0-length IN SETUP
+    /// requests) and retrying `EINTR`.
+    fn ep0_write(&self, data: &[u8]) -> io::Result<()> {
+        let fd = self.ep0.as_raw_fd();
+        if data.is_empty() {
+            loop {
+                let rc = unsafe { libc::write(fd, std::ptr::null(), 0) };
+                if rc >= 0 {
+                    return Ok(());
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+        let mut sent = 0;
+        while sent < data.len() {
+            let rc = unsafe { libc::write(fd, data[sent..].as_ptr().cast(), data.len() - sent) };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(ErrorKind::WriteZero, "ep0 write made no progress"));
+            }
+            sent += rc as usize;
+        }
+        Ok(())
+    }
+
     /// Read one event from the control endpoint and answer it.
     fn control(&mut self) -> io::Result<Option<Control>> {
-        let mut buf = [0u8; size_of::<Event>()];
-        let n = (&self.ep0).read(&mut buf)?;
-        if n != buf.len() {
-            return Err(io::Error::new(ErrorKind::InvalidData, format!("a control event of {n} bytes")));
-        }
+        let buf = self.ep0_read(size_of::<Event>())?;
         let ev = Event::read_from_bytes(&buf).expect("the buffer is one event");
         Ok(match ev.kind {
-            ENABLE => {
-                self.enabled = true;
-                self.packet = self.packet_size()?;
-                Some(Control::Enabled)
-            }
+            ENABLE => match self.packet_size() {
+                Ok(packet) => {
+                    self.packet = packet;
+                    self.enabled = true;
+                    Some(Control::Enabled)
+                }
+                Err(e) if is_disconnect_error(&e) => {
+                    self.enabled = false;
+                    Some(Control::Disabled)
+                }
+                Err(e) => return Err(e),
+            },
             DISABLE | UNBIND => {
                 self.enabled = false;
                 Some(Control::Disabled)
@@ -578,8 +671,7 @@ impl Port {
         let into_device = ev.request_type & DIR_IN == 0;
         match (class, ev.request) {
             (true, request::CANCEL | request::RESET) if into_device => {
-                let mut data = vec![0u8; length];
-                (&self.ep0).read_exact(&mut data)?;
+                let _ = self.ep0_read(length)?;
                 Ok(Some(Control::Cancel))
             }
             (true, request::GET_DEVICE_STATUS) if !into_device => {
@@ -587,8 +679,15 @@ impl Port {
                 if self.cancelled {
                     // Which endpoints the cancelling halted, for the
                     // computer to clear.
-                    let ends = [&self.bulk_in, &self.bulk_out].map(|f| unsafe { libc::ioctl(f.as_raw_fd(), ENDPOINT_REVMAP as _) } as u16);
-                    status.extend(8u16.to_le_bytes());
+                    let mut ends = Vec::with_capacity(2);
+                    for f in [&self.bulk_in, &self.bulk_out] {
+                        let rc = unsafe { libc::ioctl(f.as_raw_fd(), ENDPOINT_REVMAP as _) };
+                        if rc >= 0 {
+                            ends.push(rc as u16);
+                        }
+                    }
+                    let total = (4 + ends.len() * 2) as u16;
+                    status.extend(total.to_le_bytes());
                     status.extend(response::TRANSACTION_CANCELLED.to_le_bytes());
                     for end in ends {
                         status.extend(end.to_le_bytes());
@@ -599,16 +698,16 @@ impl Port {
                     status.extend(response::OK.to_le_bytes());
                 }
                 status.truncate(length);
-                (&self.ep0).write_all(&status)?;
+                self.ep0_write(&status)?;
                 Ok(None)
             }
             _ => {
                 note(&format!("took control request {:#04x} of type {:#04x}, {length} bytes", ev.request, ev.request_type));
-                let mut data = vec![0u8; length];
                 if into_device {
-                    (&self.ep0).read_exact(&mut data)?;
+                    let _ = self.ep0_read(length)?;
                 } else {
-                    (&self.ep0).write_all(&data)?;
+                    let data = vec![0u8; length];
+                    self.ep0_write(&data)?;
                 }
                 Ok(None)
             }
@@ -621,22 +720,23 @@ impl Port {
         if unsafe { libc::ioctl(self.bulk_in.as_raw_fd(), ENDPOINT_DESC as _, desc.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(usize::from(u16::from_le_bytes([desc[4], desc[5]]) & 0x7ff))
+        let size = usize::from(u16::from_le_bytes([desc[4], desc[5]]) & 0x7ff);
+        if size == 0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "bulk endpoint reported zero packet size"));
+        }
+        Ok(size)
     }
 
-    /// Start moving `len` bytes at `buf`, to the computer with `write`.
-    ///
-    /// # Safety
-    /// The bytes at `buf` stay in place until the request has ended.
-    unsafe fn start(&mut self, buf: *mut u8, len: usize, write: bool) -> Result<u64, Halt> {
+    /// Start moving `len` bytes of `buf`, to the computer with `write`.
+    fn start(&mut self, buf: Box<[u8]>, len: usize, write: bool) -> Result<u64, Halt> {
         let fd = if write { self.bulk_in.as_raw_fd() } else { self.bulk_out.as_raw_fd() };
-        match unsafe { self.aio.submit(fd, buf, len, write) } {
+        match self.aio.submit(fd, buf, len, write) {
             Ok(key) => Ok(key),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ESHUTDOWN)) => {
+            Err((e, _)) if is_disconnect_error(&e) => {
                 self.unconfigured();
                 Err(Halt::Disconnected)
             }
-            Err(e) => Err(e.into()),
+            Err((e, _)) => Err(e.into()),
         }
     }
 
@@ -645,7 +745,7 @@ impl Port {
     fn moved(&mut self, res: i64) -> Result<usize, Halt> {
         match res {
             r if r >= 0 => Ok(r as usize),
-            r if r == -i64::from(libc::ESHUTDOWN) || r == -i64::from(libc::EAGAIN) => {
+            r if is_disconnect_errno(-r as i32) => {
                 self.unconfigured();
                 Err(Halt::Disconnected)
             }
@@ -660,17 +760,17 @@ impl Port {
         self.enabled = false;
     }
 
-    /// Wait until request `key` ends: its result. Meanwhile the control
-    /// endpoint is answered and events go as the computer takes them; a
-    /// cancel, the function going, the phone waking the thread or `also`
+    /// Wait until request `key` ends: its result and buffer. Meanwhile the
+    /// control endpoint is answered and events go as the computer takes them;
+    /// a cancel, the function going, the phone waking the thread or `also`
     /// having something ends the wait with the request still in flight.
-    fn finish(&mut self, key: u64, also: Option<RawFd>) -> Result<Result<i64, Interrupted>, Halt> {
+    fn finish(&mut self, key: u64, also: Option<RawFd>) -> Result<FinishResult, Halt> {
         loop {
             let mut result = None;
-            for (k, res) in self.aio.ended()? {
+            for (k, res, buf) in self.aio.ended()? {
                 if k == key {
-                    result = Some(res);
-                } else if self.event.as_ref().is_some_and(|(e, _)| *e == k) {
+                    result = Some((res, buf));
+                } else if self.event == Some(k) {
                     self.event = None;
                     self.next_event()?;
                 }
@@ -708,23 +808,43 @@ impl Port {
         }
     }
 
-    /// Give up request `key`, and wait until it has ended, so what it
-    /// moves can go. With `stall` the bulk endpoints halt after it, as
-    /// cancelling a transaction asks, and the device status says so.
+    /// Give up request `key`, and wait until it has ended (servicing `ep0`
+    /// while waiting so control requests do not stall, bounded so a wedged
+    /// UDC cannot hang forever). Because `Aio::flying` owns the request's
+    /// buffer, leaving an uncancellable request tracked until completion or
+    /// `Aio::drop` remains memory-safe.
     fn abort(&mut self, key: u64, stall: bool) -> io::Result<()> {
-        self.aio.cancel(key);
+        let _ = self.aio.cancel(key);
+        let deadline = Instant::now() + Duration::from_secs(2);
         while self.aio.flying.contains_key(&key) {
-            let mut fds = [libc::pollfd { fd: self.aio.done.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) } < 0 {
+            for (k, _, _) in self.aio.ended()? {
+                if self.event == Some(k) {
+                    self.event = None;
+                }
+            }
+            if !self.aio.flying.contains_key(&key) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                note(&format!("timed out waiting for cancelled AIO request {key}"));
+                break;
+            }
+            let timeout_ms = remaining.as_millis().min(200) as libc::c_int;
+            let mut fds = [
+                libc::pollfd { fd: self.aio.done.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: self.ep0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != ErrorKind::Interrupted {
                     return Err(e);
                 }
+                continue;
             }
-            for (k, _) in self.aio.ended()? {
-                if self.event.as_ref().is_some_and(|(e, _)| *e == k) {
-                    self.event = None;
-                }
+            if fds[1].revents != 0 {
+                let _ = self.control();
             }
         }
         if stall {
@@ -745,24 +865,25 @@ impl Port {
         self.cancelled = true;
     }
 
-    /// Wait for request `key` of a transaction: the bytes it moved. A
-    /// cancel gives it up, as does the function going, or the phone
+    /// Wait for request `key` of a transaction: the bytes it moved and its
+    /// buffer. A cancel gives it up, as does the function going, or the phone
     /// waking the thread when `stop` says that ends the transfer.
-    fn wait(&mut self, key: u64, stop: &mut dyn FnMut() -> bool) -> Result<usize, Halt> {
+    fn wait(&mut self, key: u64, stop: &mut dyn FnMut() -> bool) -> Result<(usize, Box<[u8]>), Halt> {
         loop {
             let interrupted = match self.finish(key, None) {
-                Ok(Ok(res)) => {
+                Ok(Ok((res, buf))) => {
                     return match self.moved(res) {
+                        Ok(n) => Ok((n, buf)),
                         Err(Halt::Aborted(e)) => {
-                            self.abort(key, true)?;
+                            self.halt();
                             Err(Halt::Aborted(e))
                         }
-                        other => other,
+                        Err(other) => Err(other),
                     };
                 }
                 Ok(Err(interrupted)) => interrupted,
                 Err(halt) => {
-                    self.abort(key, false)?;
+                    let _ = self.abort(key, false);
                     return Err(halt);
                 }
             };
@@ -785,9 +906,8 @@ impl Port {
         }
     }
 
-    fn transfer(&mut self, buf: &mut [u8], write: bool, stop: &mut dyn FnMut() -> bool) -> Result<usize, Halt> {
-        // Safety: `buf` is borrowed until the wait has seen the request end.
-        let key = unsafe { self.start(buf.as_mut_ptr(), buf.len(), write)? };
+    fn transfer(&mut self, buf: Box<[u8]>, len: usize, write: bool, stop: &mut dyn FnMut() -> bool) -> Result<(usize, Box<[u8]>), Halt> {
+        let key = self.start(buf, len, write)?;
         self.wait(key, stop)
     }
 
@@ -797,19 +917,18 @@ impl Port {
     /// is passed over, as is a cancel while no transaction is under way.
     pub fn command(&mut self, watch: Option<RawFd>) -> Result<Next, Halt> {
         loop {
-            let key = match &self.reading {
-                Some((key, _)) => *key,
+            let key = match self.reading {
+                Some(key) => key,
                 None => {
-                    let mut buf = Box::new([0u8; COMMAND_MAX]);
-                    // Safety: the box is kept with the request until it ends.
-                    let key = unsafe { self.start(buf.as_mut_ptr(), COMMAND_MAX, false)? };
-                    self.reading = Some((key, buf));
+                    let buf = vec![0u8; COMMAND_MAX].into_boxed_slice();
+                    let key = self.start(buf, COMMAND_MAX, false)?;
+                    self.reading = Some(key);
                     key
                 }
             };
             match self.finish(key, watch) {
-                Ok(Ok(res)) => {
-                    let (_, buf) = self.reading.take().expect("the command read was under way");
+                Ok(Ok((res, buf))) => {
+                    self.reading = None;
                     let n = self.moved(res)?;
                     if n > 0 {
                         return Ok(Next::Command(buf[..n].to_vec()));
@@ -823,7 +942,7 @@ impl Port {
                     return Err(Halt::Disconnected);
                 }
                 Err(halt) => {
-                    self.stop_reading()?;
+                    let _ = self.stop_reading();
                     return Err(halt);
                 }
             }
@@ -832,22 +951,21 @@ impl Port {
 
     /// Give up the command being read.
     pub fn stop_reading(&mut self) -> io::Result<()> {
-        if let Some((key, _)) = &self.reading {
-            let key = *key;
+        if let Some(key) = self.reading.take() {
             self.abort(key, false)?;
         }
-        self.reading = None;
         Ok(())
     }
 
     /// Send `bytes` whole, ending with a packet of nothing where they fill
     /// their last packet, so the computer knows the data is complete.
-    fn send_whole(&mut self, bytes: &mut [u8], stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
-        for piece in bytes.chunks_mut(CHUNK) {
-            self.transfer(piece, true, stop)?;
+    fn send_whole(&mut self, bytes: &[u8], stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
+        for piece in bytes.chunks(CHUNK) {
+            let buf = piece.to_vec().into_boxed_slice();
+            self.transfer(buf, piece.len(), true, stop)?;
         }
         if bytes.len().is_multiple_of(self.packet) {
-            self.transfer(&mut [], true, stop)?;
+            self.transfer(Box::new([]), 0, true, stop)?;
         }
         Ok(())
     }
@@ -856,13 +974,13 @@ impl Port {
     pub fn send_data(&mut self, code: u16, transaction: u32, payload: &[u8], stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
         let mut bytes = dataset::data_header(code, transaction, payload.len() as u64).to_vec();
         bytes.extend_from_slice(payload);
-        self.send_whole(&mut bytes, stop)
+        self.send_whole(&bytes, stop)
     }
 
     /// A response, which fits in a packet.
     pub fn send_response(&mut self, code: u16, transaction: u32, params: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
-        let mut bytes = dataset::short(container::RESPONSE, code, transaction, params);
-        self.send_whole(&mut bytes, stop)
+        let bytes = dataset::short(container::RESPONSE, code, transaction, params);
+        self.send_whole(&bytes, stop)
     }
 
     /// A data phase with `length` bytes of `file` from `offset`, each piece
@@ -870,56 +988,51 @@ impl Port {
     /// shorter than it was a moment ago halts the transfer.
     #[allow(clippy::too_many_arguments)]
     pub fn send_file(&mut self, code: u16, transaction: u32, file: &File, offset: u64, length: u64, stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
-        let mut bufs = [vec![0u8; CHUNK], vec![0u8; CHUNK]];
-        let end = offset + length;
+        let mut cur_buf = vec![0u8; CHUNK].into_boxed_slice();
+        let mut other_buf = vec![0u8; CHUNK].into_boxed_slice();
+        let end = offset.saturating_add(length);
         let mut at = offset;
         // Fill a buffer from `start` with what comes next of the file: how
         // far it is full.
         let fill = |buf: &mut [u8], start: usize, at: &mut u64| -> io::Result<usize> {
-            let n = (buf.len() - start).min((end - *at) as usize);
+            let n = (buf.len() - start).min(usize::try_from(end - *at).unwrap_or(usize::MAX));
             file.read_exact_at(&mut buf[start..start + n], *at)?;
             *at += n as u64;
             Ok(start + n)
         };
-        bufs[0][..HEADER].copy_from_slice(&dataset::data_header(code, transaction, length));
+        cur_buf[..HEADER].copy_from_slice(&dataset::data_header(code, transaction, length));
         // Nothing is on the bus yet: the computer waits for the data phase,
         // and halting the endpoints tells it there is none.
-        let mut len = match fill(&mut bufs[0], HEADER, &mut at) {
+        let mut len = match fill(&mut cur_buf, HEADER, &mut at) {
             Ok(n) => n,
             Err(e) => {
                 self.halt();
                 return Err(Halt::Aborted(e));
             }
         };
-        let mut cur = 0;
         loop {
-            let (this, other) = match bufs.split_at_mut(1) {
-                (a, b) if cur == 0 => (&mut a[0], &mut b[0]),
-                (a, b) => (&mut b[0], &mut a[0]),
-            };
-            // Safety: `this` stays put until the wait, or giving the
-            // request up, has seen it end.
-            let key = unsafe { self.start(this.as_mut_ptr(), len, true)? };
+            let key = self.start(cur_buf, len, true)?;
             let next = if at < end {
-                match fill(other, 0, &mut at) {
+                match fill(&mut other_buf, 0, &mut at) {
                     Ok(n) => n,
                     Err(e) => {
-                        self.abort(key, true)?;
+                        let _ = self.abort(key, true);
                         return Err(Halt::Aborted(e));
                     }
                 }
             } else {
                 0
             };
-            self.wait(key, stop)?;
+            let (_, returned) = self.wait(key, stop)?;
             if next == 0 {
                 break;
             }
+            cur_buf = other_buf;
+            other_buf = returned;
             len = next;
-            cur = 1 - cur;
         }
-        if (HEADER as u64 + length).is_multiple_of(self.packet as u64) {
-            self.transfer(&mut [], true, stop)?;
+        if (HEADER as u64).saturating_add(length).is_multiple_of(self.packet as u64) {
+            self.transfer(Box::new([]), 0, true, stop)?;
         }
         Ok(())
     }
@@ -937,62 +1050,72 @@ impl Port {
         unbounded: bool,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<(Header, u64, Option<io::Error>), Halt> {
-        let mut bufs = [vec![0u8; CHUNK], vec![0u8; CHUNK]];
+        let mut cur_buf = vec![0u8; CHUNK].into_boxed_slice();
+        let mut other_buf = vec![0u8; CHUNK].into_boxed_slice();
         // The first piece, past any packet of nothing that ended the data
         // before.
         let first = loop {
-            let n = self.transfer(&mut bufs[0], false, stop)?;
+            let (n, returned) = self.transfer(cur_buf, CHUNK, false, stop)?;
+            cur_buf = returned;
             if n > 0 {
                 break n;
             }
         };
-        let Some(header) = Header::read(&bufs[0][..first]).filter(|h| h.kind == container::DATA) else {
+        let Some(header) = Header::read(&cur_buf[..first]).filter(|h| h.kind == container::DATA) else {
             // What came is no data phase: the transaction is given up.
             self.halt();
             return Err(Halt::Aborted(io::Error::new(ErrorKind::InvalidData, format!("{first} bytes came where a data phase starts"))));
         };
+        if !unbounded && header.length != u32::MAX && (header.length as usize) < HEADER {
+            self.halt();
+            return Err(Halt::Aborted(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("data container declared invalid length {}", header.length),
+            )));
+        }
         // How much payload is still to come, where the header says.
-        let mut left = (!unbounded && header.length != u32::MAX).then(|| u64::from(header.length).saturating_sub(HEADER as u64));
+        let mut left = (!unbounded && header.length != u32::MAX).then(|| u64::from(header.length) - HEADER as u64);
         // The part of `got` bytes that is payload, and whether more comes.
         let take = |got: usize, full: bool, left: &mut Option<u64>| -> (usize, bool) {
             match left {
                 Some(l) => {
-                    let n = got.min(*l as usize);
+                    let n = got.min(usize::try_from(*l).unwrap_or(usize::MAX));
                     *l -= n as u64;
-                    (n, *l > 0)
+                    (n, *l > 0 && got > 0)
                 }
                 None => (got, full),
             }
         };
-        let (mut cur, mut from) = (0, HEADER);
-        // Past 4 GiB the first transfer ends short whatever follows: the
-        // computer sends the header with a little data in a packet of its
-        // own, short at the faster speeds.
-        let (mut len, mut more) = take(first - HEADER, true, &mut left);
+        let mut from = HEADER;
+        // For >=4 GiB (`unbounded`), the host may send the 12-byte header or a
+        // short packet first; for a small `u32::MAX` container that already
+        // ended with a short packet carrying payload, do not hang for another.
+        let first_full = unbounded || first == HEADER || first.is_multiple_of(self.packet);
+        let (mut len, mut more) = take(first - HEADER, first_full, &mut left);
         let (mut taken, mut failed) = (0u64, None);
         loop {
             // The next piece goes on the bus while this one goes to `sink`.
             let next = if more {
                 let asked = match left {
-                    Some(l) => (l as usize).min(CHUNK).next_multiple_of(self.packet).min(CHUNK),
+                    Some(l) => (l.min(CHUNK as u64) as usize).next_multiple_of(self.packet).min(CHUNK),
                     None => CHUNK,
                 };
-                // Safety: the other buffer stays put until the wait below,
-                // or giving the request up, has seen it end.
-                Some((unsafe { self.start(bufs[1 - cur].as_mut_ptr(), asked, false)? }, asked))
+                Some((self.start(other_buf, asked, false)?, asked))
             } else {
                 None
             };
-            if failed.is_none() {
-                match sink(&bufs[cur][from..from + len]) {
+            if failed.is_none() && len > 0 {
+                match sink(&cur_buf[from..from + len]) {
                     Ok(()) => taken += len as u64,
                     Err(e) => failed = Some(e),
                 }
             }
             let Some((key, asked)) = next else { break };
-            let got = self.wait(key, stop)?;
+            let (got, returned) = self.wait(key, stop)?;
+            other_buf = cur_buf;
+            cur_buf = returned;
             (len, more) = take(got, got == asked, &mut left);
-            (cur, from) = (1 - cur, 0);
+            from = 0;
         }
         Ok((header, taken, failed))
     }
@@ -1014,19 +1137,19 @@ impl Port {
             return Ok(());
         }
         let Some(bytes) = self.events.pop_front() else { return Ok(()) };
-        let mut boxed = Box::new(bytes);
+        let buf: Box<[u8]> = Box::new(bytes);
+        let len = buf.len();
         let fd = self.event_in.as_raw_fd();
-        // Safety: the box goes with the request and is kept until it ends.
-        match unsafe { self.aio.submit(fd, boxed.as_mut_ptr(), boxed.len(), true) } {
+        match self.aio.submit(fd, buf, len, true) {
             Ok(key) => {
-                self.event = Some((key, boxed));
+                self.event = Some(key);
                 Ok(())
             }
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ESHUTDOWN)) => {
+            Err((e, _)) if is_disconnect_error(&e) => {
                 self.events.clear();
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err((e, _)) => Err(e),
         }
     }
 
@@ -1034,13 +1157,19 @@ impl Port {
     /// command being read are given up.
     pub fn disconnected(&mut self) -> io::Result<()> {
         self.events.clear();
-        if let Some((key, _)) = &self.event {
-            let key = *key;
-            self.abort(key, false)?;
+        if let Some(key) = self.event.take() {
+            let _ = self.abort(key, false);
         }
-        self.event = None;
-        self.stop_reading()?;
+        let _ = self.stop_reading();
         self.cancelled = false;
         Ok(())
     }
+}
+
+fn is_disconnect_errno(errno: i32) -> bool {
+    matches!(errno, libc::EAGAIN | libc::ESHUTDOWN | libc::ECONNRESET | libc::ENODEV | libc::ECANCELED)
+}
+
+fn is_disconnect_error(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(is_disconnect_errno)
 }

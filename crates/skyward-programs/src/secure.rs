@@ -364,10 +364,17 @@ fn on_demand(program: &Program) -> bool {
 fn behind<'a>(phone: &'a Phone, what: &str, name: &str, matches: impl Fn(&str) -> bool) -> Result<&'a Program> {
     let saying: Vec<&Program> = phone.programs.iter().filter(|p| p.interfaces.iter().any(|i| i == name)).collect();
     let may: Vec<&Program> = phone.programs.iter().filter(|p| !on_demand(p)).collect();
-    let described_with: Vec<&Program> = match phone.services.iter().find(|s| s.described.name() == name) {
-        Some(service) => may.iter().copied().filter(|p| !p.script.is_empty() && stem(&p.script) == stem(&service.file)).collect(),
-        None => Vec::new(),
-    };
+    let stems: Vec<&str> = phone
+        .services
+        .iter()
+        .filter(|s| s.described.name() == name)
+        .map(|s| stem(&s.file))
+        .collect();
+    let described_with: Vec<&Program> = may
+        .iter()
+        .copied()
+        .filter(|p| !p.script.is_empty() && stems.contains(&stem(&p.script)))
+        .collect();
     let matching: Vec<&Program> = may.iter().copied().filter(|p| matches(file_name(p))).collect();
     for candidates in [saying, described_with, matching] {
         if let Some(program) = one(phone, what, candidates)? {

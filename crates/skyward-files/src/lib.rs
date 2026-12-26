@@ -5,11 +5,12 @@
 //! come told as it goes.
 
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How much of a file is copied between two reports of how far it is (4 MiB, 4 KiB page-aligned).
@@ -291,19 +292,24 @@ pub fn clashes(sources: &[PathBuf], into: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// A name in `into` for a new entry named `name` that is not taken:
-/// "name (1).txt", "name (2).txt" and on.
-fn free_name(into: &Path, name: &OsStr) -> Result<PathBuf> {
+/// A name in `into` for a new entry named `name` that is not taken on disk
+/// or already claimed by an earlier source in the same batch: "name (1).txt",
+/// "name (2).txt" and on.
+fn free_name_avoiding(into: &Path, name: &OsStr, planned: &HashSet<PathBuf>) -> Result<PathBuf> {
     let as_path = Path::new(name);
     let stem = as_path.file_stem().unwrap_or(name).to_string_lossy();
     let extension = as_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    for n in 1.. {
+    for n in 1usize.. {
         let candidate = into.join(format!("{stem} ({n}){extension}"));
-        if !exists(&candidate)? {
+        if !planned.contains(&candidate) && !exists(&candidate)? {
             return Ok(candidate);
         }
     }
     unreachable!("some number gives a name that is not taken")
+}
+
+fn free_name(into: &Path, name: &OsStr) -> Result<PathBuf> {
+    free_name_avoiding(into, name, &HashSet::new())
 }
 
 /// Where each of `sources` goes in the folder `into` under `clash`, with
@@ -315,6 +321,7 @@ fn plan(sources: &[PathBuf], into: &Path, clash: Clash, moving: bool) -> Result<
     ensure!(folder.is_dir(), "{} is not a folder", into.display());
     let into_real = fs::canonicalize(into).with_context(|| format!("find {}", into.display()))?;
     let mut out = Vec::new();
+    let mut planned = HashSet::new();
     for source in sources {
         let meta = fs::symlink_metadata(source).with_context(|| format!("look at {}", source.display()))?;
         let source_real = real(source)?;
@@ -327,15 +334,16 @@ fn plan(sources: &[PathBuf], into: &Path, clash: Clash, moving: bool) -> Result<
             continue;
         }
         if itself {
-            target = free_name(into, name(source)?)?;
-        } else if exists(&target)? {
+            target = free_name_avoiding(into, name(source)?, &planned)?;
+        } else if planned.contains(&target) || exists(&target)? {
             match clash {
                 Clash::Refuse => return Err(Taken(target).into()),
                 Clash::Replace | Clash::Merge => {}
                 Clash::Skip => continue,
-                Clash::KeepBoth => target = free_name(into, name(source)?)?,
+                Clash::KeepBoth => target = free_name_avoiding(into, name(source)?, &planned)?,
             }
         }
+        planned.insert(target.clone());
         out.push((source.clone(), target));
     }
     Ok(out)
@@ -379,18 +387,40 @@ fn give(into: &Path, ownership: Ownership) -> Result<Give> {
     Ok(Give::Folder(Like { uid: folder.uid(), gid: folder.gid(), label: label(into)?, mode }))
 }
 
-/// The SELinux label of the folder `into`, as stored.
+/// The SELinux label of the folder `into`, as stored. Returns `Ok(None)` when
+/// the filesystem carries no SELinux label (`ENODATA` / `EOPNOTSUPP`).
 #[cfg(target_os = "android")]
 fn label(into: &Path) -> Result<Option<Vec<u8>>> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(into.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", into.display()))?;
-    let mut value = vec![0u8; 256];
-    let len = unsafe { libc::getxattr(c.as_ptr(), c"security.selinux".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
-    if len < 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("read the label of {}", into.display()));
+    for _ in 0..3 {
+        let size = unsafe { libc::getxattr(c.as_ptr(), c"security.selinux".as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                return Ok(None);
+            }
+            return Err(e).with_context(|| format!("read the label of {}", into.display()));
+        }
+        if size == 0 {
+            return Ok(None);
+        }
+        let mut value = vec![0u8; size as usize];
+        let len = unsafe { libc::getxattr(c.as_ptr(), c"security.selinux".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        if len < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                return Ok(None);
+            }
+            return Err(e).with_context(|| format!("read the label of {}", into.display()));
+        }
+        value.truncate(len as usize);
+        return Ok(Some(value));
     }
-    value.truncate(len as usize);
-    Ok(Some(value))
+    bail!("read the label of {}: attribute kept changing size", into.display())
 }
 
 /// A computer the tests run on labels nothing.
@@ -473,17 +503,22 @@ fn clear(path: &Path) -> Result<()> {
 /// Put the entry at `new`, which is whole, in place of the one at `to`. A
 /// file gives way to a file at once, and nothing is ever seen missing. A
 /// folder that holds anything, or an entry of another kind than the new
-/// one, does not give way: it goes first, and the new one then takes its
-/// name.
+/// one, is moved aside to a backup name first and only deleted once `new`
+/// has taken its place (restoring the backup if the rename fails).
 fn put_in_place(new: &Path, to: &Path) -> Result<()> {
-    let renamed = match fs::rename(new, to) {
+    match fs::rename(new, to) {
+        Ok(()) => Ok(()),
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST | libc::EISDIR | libc::ENOTDIR)) => {
-            clear(to)?;
-            fs::rename(new, to)
+            let backup = aside(to)?;
+            fs::rename(to, &backup).with_context(|| format!("move existing {} aside before replacing", to.display()))?;
+            if let Err(err) = fs::rename(new, to) {
+                let _ = fs::rename(&backup, to);
+                return Err(err).with_context(|| format!("put {} in place of {}", new.display(), to.display()));
+            }
+            clear(&backup).with_context(|| format!("remove replaced backup {}", backup.display()))
         }
-        other => other,
-    };
-    renamed.with_context(|| format!("put {} in place of {}", new.display(), to.display()))
+        Err(e) => Err(e).with_context(|| format!("put {} in place of {}", new.display(), to.display())),
+    }
 }
 
 /// Whether what failed is a move to another filesystem, which a rename
@@ -520,12 +555,26 @@ fn copy_to(from: &Path, to: &Path, merge: bool, run: &mut CopyRun<'_>) -> Result
     }
     let temp = aside(to)?;
     if let Err(e) = copy_entry(from, &temp, run) {
-        if exists(&temp)? {
-            clear(&temp).with_context(|| format!("take away the part of {} written", to.display()))?;
+        if exists(&temp).unwrap_or(false) {
+            let _ = clear(&temp);
         }
         return Err(e);
     }
     put_in_place(&temp, to)
+}
+
+/// Apply destination-folder ownership (`Ownership::Folder` / `Ownership::Shared`)
+/// recursively to an entry moved within the same filesystem via `rename(2)`.
+fn apply_folder_ownership(path: &Path, give: &Give) -> Result<()> {
+    let Give::Folder(_) = give else { return Ok(()) };
+    let meta = fs::symlink_metadata(path).with_context(|| format!("look at {}", path.display()))?;
+    attributes(path, path, &meta, give)?;
+    if meta.is_dir() {
+        for entry in held(path)? {
+            apply_folder_ownership(&entry, give)?;
+        }
+    }
+    Ok(())
 }
 
 fn move_to(from: &Path, to: &Path, merge: bool, run: &mut CopyRun<'_>) -> Result<()> {
@@ -548,6 +597,7 @@ fn move_to(from: &Path, to: &Path, merge: bool, run: &mut CopyRun<'_>) -> Result
     };
     match moved {
         Ok(()) => {
+            apply_folder_ownership(to, run.give)?;
             run.p.bytes += bytes;
             run.p.entries += entries;
             (run.progress)(*run.p);
@@ -593,14 +643,19 @@ pub fn move_into(
 /// each new one given what `ownership` says, as a copy into the folder it
 /// is in would be.
 pub fn make_folders(path: &Path, ownership: Ownership) -> Result<()> {
-    if exists(path)? {
+    if let Some(meta) = looked_at(path)? {
+        ensure!(meta.is_dir(), "{} already exists and is not a folder", path.display());
         return Ok(());
     }
     let into = path.parent().filter(|p| !p.as_os_str().is_empty()).with_context(|| format!("{} is in no folder", path.display()))?;
     make_folders(into, ownership)?;
     let give = give(into, ownership)?;
     fs::create_dir(path).with_context(|| format!("make {}", path.display()))?;
-    given(path, &give, true)
+    if let Err(e) = given(path, &give, true) {
+        let _ = fs::remove_dir(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Make a folder named `name` in the folder `into`, given what `ownership`
@@ -617,7 +672,10 @@ pub fn make_folder(into: &Path, name: &str, ownership: Ownership) -> Result<Path
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(Taken(path).into()),
         Err(e) => return Err(e).with_context(|| format!("make {}", path.display())),
     }
-    given(&path, &give, true)?;
+    if let Err(e) = given(&path, &give, true) {
+        let _ = fs::remove_dir(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -634,7 +692,10 @@ pub fn new_file(into: &Path, name: &str, ownership: Ownership) -> Result<PathBuf
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(Taken(path).into()),
         Err(e) => return Err(e).with_context(|| format!("make {}", path.display())),
     }
-    given(&path, &give, false)?;
+    if let Err(e) = given(&path, &give, false) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -650,7 +711,11 @@ pub fn make_file(path: &Path, ownership: Ownership) -> Result<File> {
     let into = path.parent().filter(|p| !p.as_os_str().is_empty()).with_context(|| format!("{} is in no folder", path.display()))?;
     let give = give(into, ownership)?;
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).with_context(|| format!("make {}", path.display()))?;
-    given(path, &give, false)?;
+    if let Err(e) = given(path, &give, false) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
     Ok(file)
 }
 
@@ -688,8 +753,10 @@ fn nameable(name: &str) -> Result<()> {
 /// leaves an entry renamed to itself as it is.
 pub fn rename(path: &Path, new: &str) -> Result<PathBuf> {
     nameable(new)?;
-    let folder = path.parent().with_context(|| format!("{} is in no folder", path.display()))?;
-    let to = folder.join(new);
+    let parent = path.parent().with_context(|| format!("{} is in no folder", path.display()))?;
+    let folder = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let to = if parent.as_os_str().is_empty() { PathBuf::from(new) } else { parent.join(new) };
+    let own = fs::symlink_metadata(path).with_context(|| format!("look at {}", path.display()))?;
     if to == path {
         return Ok(to);
     }
@@ -698,14 +765,16 @@ pub fn rename(path: &Path, new: &str) -> Result<PathBuf> {
         for entry in fs::read_dir(folder).with_context(|| format!("read {}", folder.display()))? {
             named |= entry.with_context(|| format!("read {}", folder.display()))?.file_name() == new;
         }
-        let own = fs::symlink_metadata(path).with_context(|| format!("look at {}", path.display()))?;
         let found = fs::symlink_metadata(&to).with_context(|| format!("look at {}", to.display()))?;
         if named || (own.dev(), own.ino()) != (found.dev(), found.ino()) {
             return Err(Taken(to).into());
         }
         let step = free_name(folder, name(path)?)?;
         fs::rename(path, &step).with_context(|| format!("rename {} to {}", path.display(), step.display()))?;
-        fs::rename(&step, &to).with_context(|| format!("rename {} to {new}", step.display()))?;
+        if let Err(e) = fs::rename(&step, &to) {
+            let _ = fs::rename(&step, path);
+            return Err(e).with_context(|| format!("rename {} to {new}", step.display()));
+        }
         return Ok(to);
     }
     fs::rename(path, &to).with_context(|| format!("rename {} to {new}", path.display()))?;
@@ -729,7 +798,7 @@ pub fn read_up_to(path: &Path, most: u64) -> Result<Option<Vec<u8>>> {
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).with_context(|| format!("open {}", path.display()))?;
     ensure!(file.metadata().with_context(|| format!("look at {}", path.display()))?.is_file(), "{} is not a file", path.display());
     let mut bytes = Vec::new();
-    file.take(most + 1).read_to_end(&mut bytes).with_context(|| format!("read {}", path.display()))?;
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes).with_context(|| format!("read {}", path.display()))?;
     Ok((bytes.len() as u64 <= most).then_some(bytes))
 }
 
@@ -743,7 +812,12 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("look at {}", path.display()))?;
     ensure!(meta.is_file(), "{} is not a file", path.display());
     if meta.nlink() > 1 || mounted_at(path, &meta)? {
-        let mut file = OpenOptions::new().write(true).truncate(true).open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
         file.write_all(bytes).with_context(|| format!("write {}", path.display()))?;
         return file.sync_all().with_context(|| format!("write {}", path.display()));
     }
@@ -757,7 +831,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     })();
     if written.is_err() {
         drop(file);
-        fs::remove_file(&temp).with_context(|| format!("take away {}", temp.display()))?;
+        let _ = fs::remove_file(&temp);
         return written;
     }
     File::open(folder).and_then(|f| f.sync_all()).with_context(|| format!("write {}", folder.display()))
@@ -890,6 +964,11 @@ fn walk_labeled(
 /// they hold is given in their place: what deleting all of `folder` but
 /// `kept` deletes. All it holds where no folder is at `kept`.
 pub fn all_but(folder: &Path, kept: &Path) -> Result<Vec<PathBuf>> {
+    ensure!(
+        kept.components().all(|c| matches!(c, Component::Normal(_))),
+        "the kept path {} must be a relative path with plain folder names",
+        kept.display()
+    );
     let mut names = kept.components();
     let first = names.next().context("the folder kept has no name")?;
     if !looked_at(&folder.join(kept))?.is_some_and(|meta| meta.is_dir()) {
@@ -1036,7 +1115,7 @@ fn copy_file(from: &Path, to: &Path, run: &mut CopyRun<'_>) -> Result<()> {
     })();
     if copied.is_err() {
         drop(target);
-        fs::remove_file(to).with_context(|| format!("take away the part of {} written", to.display()))?;
+        let _ = fs::remove_file(to);
     }
     copied
 }
@@ -1067,27 +1146,25 @@ fn keep(from: &Path, to: &Path, meta: &fs::Metadata, give: &Give) -> Result<()> 
 }
 
 /// Give a copy what `give` says beyond its contents and times: its owner,
-/// its permissions and its extended attributes or label. The owner goes
-/// before the permissions, as changing it clears the set-ID bits.
+/// its permissions and its extended attributes or label. Owner goes before
+/// permissions (so set-ID bits survive) and before extended attributes (so
+/// `chown` does not strip `security.capability`).
 fn attributes(from: &Path, to: &Path, meta: &fs::Metadata, give: &Give) -> Result<()> {
     let link = meta.file_type().is_symlink();
-    let (owner, mode) = match give {
-        Give::Original(keeps) => {
-            if keeps.xattrs {
-                copy_xattrs(from, to)?;
-            }
-            (keeps.owner.then_some((meta.uid(), meta.gid())), keeps.mode.then_some(meta.mode() & 0o7777))
-        }
+    let (owner, mode, copy_xa, label) = match give {
+        Give::Original(keeps) => (
+            keeps.owner.then_some((meta.uid(), meta.gid())),
+            keeps.mode.then_some(meta.mode() & 0o7777),
+            keeps.xattrs,
+            None,
+        ),
         Give::Folder(like) => {
-            if let Some(label) = &like.label {
-                set_label(to, label)?;
-            }
             let mode = match like.mode {
                 Some(folder) if meta.is_dir() => folder,
                 Some(folder) => folder & 0o666,
                 None => meta.mode() & 0o7777,
             };
-            (Some((like.uid, like.gid)), Some(mode))
+            (Some((like.uid, like.gid)), Some(mode), false, like.label.as_deref())
         }
     };
     if let Some((uid, gid)) = owner {
@@ -1096,6 +1173,12 @@ fn attributes(from: &Path, to: &Path, meta: &fs::Metadata, give: &Give) -> Resul
     if let Some(mode) = mode.filter(|_| !link) {
         fs::set_permissions(to, fs::Permissions::from_mode(mode)).with_context(|| format!("give {} its permissions", to.display()))?;
     }
+    if copy_xa {
+        copy_xattrs(from, to)?;
+    }
+    if let Some(label) = label {
+        set_label(to, label)?;
+    }
     Ok(())
 }
 
@@ -1103,32 +1186,67 @@ fn attributes(from: &Path, to: &Path, meta: &fs::Metadata, give: &Give) -> Resul
 /// entry to another, a link's own rather than its target's, as far as the
 /// filesystem of `to` keeps them: one that keeps no attribute of a kind,
 /// as the recovery's own root keeps no access lists, says so for each.
+/// Sources on filesystems without xattrs (e.g. FAT32/exFAT) are skipped cleanly.
 #[cfg(target_os = "android")]
 fn copy_xattrs(from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let cstr = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", p.display()));
     let (f, t) = (cstr(from)?, cstr(to)?);
-    let size = unsafe { libc::llistxattr(f.as_ptr(), std::ptr::null_mut(), 0) };
-    if size < 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("list the attributes of {}", from.display()));
-    }
-    let mut names = vec![0u8; size as usize];
-    let size = unsafe { libc::llistxattr(f.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
-    if size < 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("list the attributes of {}", from.display()));
-    }
-    for attr in names[..size as usize].split(|&b| b == 0).filter(|n| !n.is_empty()) {
+    let mut names = Vec::new();
+    let list_len = loop {
+        let size = unsafe { libc::llistxattr(f.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENODATA)) {
+                return Ok(());
+            }
+            return Err(e).with_context(|| format!("list the attributes of {}", from.display()));
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        names.resize(size as usize, 0);
+        let got = unsafe { libc::llistxattr(f.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+        if got < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENODATA)) {
+                return Ok(());
+            }
+            return Err(e).with_context(|| format!("list the attributes of {}", from.display()));
+        }
+        break got as usize;
+    };
+    for attr in names[..list_len].split(|&b| b == 0).filter(|n| !n.is_empty()) {
         let n = std::ffi::CString::new(attr).expect("a name split at NULs holds none");
-        let len = unsafe { libc::lgetxattr(f.as_ptr(), n.as_ptr(), std::ptr::null_mut(), 0) };
-        if len < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("read {:?} of {}", n, from.display()));
-        }
-        let mut value = vec![0u8; len as usize];
-        let len = unsafe { libc::lgetxattr(f.as_ptr(), n.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
-        if len < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("read {:?} of {}", n, from.display()));
-        }
-        if unsafe { libc::lsetxattr(t.as_ptr(), n.as_ptr(), value.as_ptr().cast(), len as usize, 0) } != 0 {
+        let mut value = Vec::new();
+        let val_len = loop {
+            let len = unsafe { libc::lgetxattr(f.as_ptr(), n.as_ptr(), std::ptr::null_mut(), 0) };
+            if len < 0 {
+                let e = std::io::Error::last_os_error();
+                if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                    break None;
+                }
+                return Err(e).with_context(|| format!("read {:?} of {}", n, from.display()));
+            }
+            value.resize(len as usize, 0);
+            let got = unsafe { libc::lgetxattr(f.as_ptr(), n.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+            if got < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ERANGE) {
+                    continue;
+                }
+                if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                    break None;
+                }
+                return Err(e).with_context(|| format!("read {:?} of {}", n, from.display()));
+            }
+            break Some(got as usize);
+        };
+        let Some(val_len) = val_len else { continue };
+        if unsafe { libc::lsetxattr(t.as_ptr(), n.as_ptr(), value.as_ptr().cast(), val_len, 0) } != 0 {
             let e = std::io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
                 continue;
@@ -1886,6 +2004,41 @@ mod tests {
         assert!(stopped.unwrap_err().is::<Cancelled>());
         assert_eq!((last.finished, last.entries, last.total_entries), (1, 1, 6));
         assert!(!at.join("loose.txt").exists() && root.join("a.jpg").exists(), "the second stays whole");
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn intra_batch_duplicate_basenames_respect_clash_policy() {
+        let at = scratch("dup-batch");
+        fs::create_dir_all(at.join("a")).unwrap();
+        fs::create_dir_all(at.join("b")).unwrap();
+        fs::create_dir_all(at.join("dst")).unwrap();
+        fs::write(at.join("a/same.txt"), b"from a").unwrap();
+        fs::write(at.join("b/same.txt"), b"from b").unwrap();
+        let sources = [at.join("a/same.txt"), at.join("b/same.txt")];
+        let cancel = AtomicBool::new(false);
+        assert!(copy(&sources, &at.join("dst"), Clash::Refuse, Ownership::Kept, &cancel, &mut quiet()).unwrap_err().is::<Taken>());
+        copy(&sources, &at.join("dst"), Clash::KeepBoth, Ownership::Kept, &cancel, &mut quiet()).unwrap();
+        assert_eq!(fs::read(at.join("dst/same.txt")).unwrap(), b"from a");
+        assert_eq!(fs::read(at.join("dst/same (1).txt")).unwrap(), b"from b");
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn make_folders_rejects_existing_file_and_same_fs_move_applies_shared_mode() {
+        let at = scratch("make-folders-file");
+        let file = at.join("plain");
+        fs::write(&file, b"x").unwrap();
+        assert!(make_folders(&file, Ownership::Kept).is_err());
+
+        let dst = at.join("shared");
+        fs::create_dir(&dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        move_into(&[file], &dst, Clash::Refuse, Ownership::Shared, &AtomicBool::new(false), &mut quiet()).unwrap();
+        assert_eq!(fs::metadata(dst.join("plain")).unwrap().mode() & 0o777, 0o640);
+        assert!(rename(&at.join("nonexistent"), "nonexistent").is_err());
+        assert!(all_but(&at, Path::new("..")).is_err());
         fs::remove_dir_all(&at).unwrap();
     }
 }

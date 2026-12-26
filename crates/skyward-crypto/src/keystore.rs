@@ -141,9 +141,8 @@ impl StoredKey {
 /// Undo the software wrapping, whose key is `pre_key` hashed for that
 /// purpose.
 fn decrypt_with_secret(pre_key: &[u8], nonce: &[u8], body: &[u8]) -> Result<Vec<u8>> {
-    let mut key = hash_with_prefix(KEYGEN_PREFIX, pre_key);
-    key.truncate(KEY_BYTES);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let key = crate::secret::SecretBytes::new(hash_with_prefix(KEYGEN_PREFIX, pre_key));
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..KEY_BYTES]));
     cipher
         .decrypt(Nonce::from_slice(nonce), body)
         .map_err(|_| anyhow::anyhow!("the wrapped key did not come apart; the secret is not the one it was wrapped with"))

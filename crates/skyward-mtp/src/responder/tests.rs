@@ -388,6 +388,7 @@ fn send_object_needs_the_info_right_before_it() {
     r.incoming(&between);
     r.answer(&between, None);
     assert_eq!(refused(&mut r), response::NO_VALID_OBJECT_INFO, "something else came between");
+    assert!(!at.join("x.txt").exists(), "abandoned SendObjectInfo does not leave an orphan 0-byte file");
     fs::remove_dir_all(&at).unwrap();
 }
 
@@ -481,6 +482,17 @@ fn files_are_edited_in_place() {
     assert_eq!(fs::read(at.join("doc.txt")).unwrap(), b"abXY");
     assert_eq!(r.answer(&cmd(op::END_EDIT_OBJECT, &[h]), None).code, response::GENERAL_ERROR);
     assert_eq!(r.answer(&cmd(op::TRUNCATE_OBJECT, &[h, 0, 0]), None).code, response::GENERAL_ERROR);
+    // Partial write ENOSPC maps to STORAGE_FULL and keeps edit.size synced to disk.
+    assert_eq!(r.answer(&cmd(op::BEGIN_EDIT_OBJECT, &[h]), None).code, response::OK);
+    let extend = cmd(op::SEND_PARTIAL_OBJECT, &[h, 4, 0, 10]);
+    let Incoming::File { file, offset, .. } = r.incoming(&extend) else { panic!("file") };
+    file.write_all_at(b"1234", offset).unwrap();
+    drop(file);
+    let enospc = r.received(&extend, Received::Failed(io::Error::from_raw_os_error(libc::ENOSPC))).unwrap();
+    assert_eq!(enospc.code, response::STORAGE_FULL);
+    let after = cmd(op::SEND_PARTIAL_OBJECT, &[h, 8, 0, 1]);
+    assert!(matches!(r.incoming(&after), Incoming::File { offset: 8, .. }), "edit.size refreshed to 8 after partial write");
+    assert_eq!(r.answer(&cmd(op::END_EDIT_OBJECT, &[h]), None).code, response::OK);
     fs::remove_dir_all(&at).unwrap();
 }
 

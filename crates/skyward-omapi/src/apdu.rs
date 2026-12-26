@@ -142,18 +142,75 @@ pub enum Next {
 }
 
 /// What `answer` to `command` calls for; none where it is too short to say
-/// how the command went.
+/// how the command went, or `command` is malformed for a retry/fetch.
 pub fn next(command: &[u8], answer: &[u8]) -> Option<Next> {
     let [.., first, second] = *answer else { return None };
     Some(match first {
-        WRONG_LENGTH => {
-            let mut again = command.to_vec();
-            *again.last_mut()? = second;
-            Next::Again(again)
-        }
-        MORE_WAITS => Next::More(vec![command[0], GET_RESPONSE, 0x00, 0x00, second]),
+        WRONG_LENGTH => Next::Again(with_expected_length(command, second)?),
+        MORE_WAITS => Next::More(vec![*command.first()?, GET_RESPONSE, 0x00, 0x00, second]),
         _ => Next::Done,
     })
+}
+
+/// Rebuild `command` with the exact expected response length `le` reported by
+/// `6C <le>`, preserving all header and payload bytes across ISO 7816-4 Cases
+/// 1, 2S, 2E, 3S, 3E, 4S, and 4E.
+fn with_expected_length(command: &[u8], le: u8) -> Option<Vec<u8>> {
+    if command.len() < HEADER {
+        return None;
+    }
+    let rest = command.len() - HEADER;
+    let mut again = command.to_vec();
+    if rest == 0 {
+        // Case 1 (no Lc, no Le) -> Case 2S.
+        again.push(le);
+        return Some(again);
+    }
+    if rest == 1 {
+        // Case 2S (short Le) -> replace Le.
+        again[4] = le;
+        return Some(again);
+    }
+    if command[4] != 0 {
+        let lc = usize::from(command[4]);
+        if rest == 1 + lc {
+            // Case 3S (short Lc, no Le) -> Case 4S.
+            again.push(le);
+            return Some(again);
+        }
+        if rest == 2 + lc {
+            // Case 4S (short Lc + short Le) -> replace Le.
+            *again.last_mut()? = le;
+            return Some(again);
+        }
+        return None;
+    }
+    if rest == 3 {
+        // Case 2E (00 Le1 Le2) -> replace extended Le (00 means 256 = 01 00).
+        again[5] = u8::from(le == 0);
+        again[6] = le;
+        return Some(again);
+    }
+    if rest < 3 {
+        return None;
+    }
+    let lc = usize::from(command[5]) << 8 | usize::from(command[6]);
+    if lc == 0 {
+        return None;
+    }
+    let ext_le = [u8::from(le == 0), le];
+    if rest == 3 + lc {
+        // Case 3E (extended Lc, no Le) -> Case 4E.
+        again.extend_from_slice(&ext_le);
+        return Some(again);
+    }
+    if rest == 5 + lc {
+        // Case 4E (extended Lc + extended Le) -> replace extended Le.
+        let n = again.len();
+        again[n - 2..].copy_from_slice(&ext_le);
+        return Some(again);
+    }
+    None
 }
 
 /// The answer so far with `more` of it joined on: what the first said of
@@ -185,7 +242,8 @@ pub fn answers_taken(answers: u8) -> bool {
 /// numbered `channel`: the first that goes by the name, or, `following`,
 /// the one after the one selected now.
 pub fn select(name: &[u8], channel: u8, following: bool) -> Option<Vec<u8>> {
-    let mut command = vec![on_channel(0x00, channel)?, SELECT, SELECT_BY_NAME, if following { 0x02 } else { 0x00 }, name.len() as u8];
+    let len = u8::try_from(name.len()).ok()?;
+    let mut command = vec![on_channel(0x00, channel)?, SELECT, SELECT_BY_NAME, if following { 0x02 } else { 0x00 }, len];
     command.extend_from_slice(name);
     Some(command)
 }
@@ -270,6 +328,20 @@ mod tests {
         assert_eq!(next(&command, &hex("6a 82")), Some(Next::Done), "a failure is an answer too");
         assert_eq!(next(&command, &hex("01 02 61 10")), Some(Next::More(hex("81 c0 00 00 10"))), "on the channel the command went down");
         assert_eq!(next(&command, &hex("6c 20")), Some(Next::Again(hex("81 ca 00 fe 20"))));
+        // Case 1 (4-byte APDU without Le): appends Le instead of overwriting P2.
+        assert_eq!(next(&hex("81 ca 00 fe"), &hex("6c 20")), Some(Next::Again(hex("81 ca 00 fe 20"))));
+        // Case 3S (data APDU without Le): appends Le instead of corrupting payload.
+        assert_eq!(next(&hex("81 20 00 00 02 31 32"), &hex("6c 10")), Some(Next::Again(hex("81 20 00 00 02 31 32 10"))));
+        // Case 4S (data APDU with Le): replaces Le.
+        assert_eq!(next(&hex("81 20 00 00 02 31 32 00"), &hex("6c 10")), Some(Next::Again(hex("81 20 00 00 02 31 32 10"))));
+        // Extended Case 2E / 3E / 4E, including 6C 00 (= 256 bytes -> 01 00).
+        assert_eq!(next(&hex("81 ca 00 fe 00 02 00"), &hex("6c 10")), Some(Next::Again(hex("81 ca 00 fe 00 00 10"))));
+        assert_eq!(next(&hex("81 ca 00 fe 00 02 00"), &hex("6c 00")), Some(Next::Again(hex("81 ca 00 fe 00 01 00"))));
+        assert_eq!(next(&hex("81 20 00 00 00 00 02 31 32"), &hex("6c 10")), Some(Next::Again(hex("81 20 00 00 00 00 02 31 32 00 10"))));
+        assert_eq!(next(&hex("81 20 00 00 00 00 02 31 32 02 00"), &hex("6c 00")), Some(Next::Again(hex("81 20 00 00 00 00 02 31 32 01 00"))));
+        // Empty command does not panic on 61 xx or 6C xx.
+        assert_eq!(next(&[], &hex("61 10")), None);
+        assert_eq!(next(&[], &hex("6c 10")), None);
         assert_eq!(next(&command, &[0x90]), None, "too short to say how the command went");
         assert_eq!(next(&command, &[]), None);
         assert_eq!(joined(&hex("01 02 61 02"), &hex("03 04 90 00")), hex("01 02 03 04 90 00"));

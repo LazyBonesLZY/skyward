@@ -140,11 +140,17 @@ impl Store {
     }
 
     /// The handles of every entry under a folder, in every folder below it.
+    /// Subfolders that cannot be read are skipped rather than aborting the walk.
     pub fn descendants(&mut self, folder: u32) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
         let mut folders = vec![folder];
         while let Some(f) = folders.pop() {
-            for h in self.children(f)? {
+            let children = match self.children(f) {
+                Ok(c) => c,
+                Err(Error::Io(_)) if f != folder => continue,
+                Err(e) => return Err(e),
+            };
+            for h in children {
                 out.push(h);
                 if self.is_folder(h) {
                     folders.push(h);
@@ -158,6 +164,8 @@ impl Store {
     /// entry no longer there goes, and the computer, which may hold its
     /// handle, is told; one new there is told only with `tell_added`, as
     /// whoever asked for the folder learns of it with its handle.
+    /// Symbolic links are skipped so they can neither loop nor escape the
+    /// storage root.
     fn read(&mut self, folder: u32, tell_added: bool) -> Result<(), Error> {
         let path = self.path(folder).ok_or(Error::Unknown)?;
         if self.folder(folder)?.watch.is_none() {
@@ -167,7 +175,11 @@ impl Store {
         let mut on_disk = BTreeMap::new();
         for entry in fs::read_dir(&path).map_err(Error::Io)? {
             let entry = entry.map_err(Error::Io)?;
-            on_disk.insert(entry.file_name(), is_dir(&entry.path()));
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            on_disk.insert(entry.file_name(), meta.is_dir());
         }
         let known: Vec<(OsString, u32)> = self.folder(folder)?.entries.iter().map(|(n, &h)| (n.clone(), h)).collect();
         for (name, h) in known {
@@ -275,13 +287,34 @@ impl Store {
             }
             Raw::Appeared(wd, name) => {
                 let Some(folder) = self.watch.folder(wd) else { return };
-                if self.child(folder, &name).is_some() {
-                    return;
-                }
                 let Some(path) = self.path(folder) else { return };
                 let path = path.join(&name);
-                if fs::symlink_metadata(&path).is_ok() {
-                    let h = self.add(folder, name, is_dir(&path));
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) if !meta.file_type().is_symlink() => Some(meta),
+                    _ => None,
+                };
+                if let Some(existing) = self.child(folder, &name) {
+                    match meta {
+                        Some(meta) if meta.is_dir() == self.is_folder(existing) => {
+                            if !meta.is_dir() {
+                                self.found.push(Change::Written(existing));
+                            }
+                        }
+                        Some(meta) => {
+                            self.remove(existing);
+                            self.found.push(Change::Removed(existing));
+                            let h = self.add(folder, name, meta.is_dir());
+                            self.found.push(Change::Added(h));
+                        }
+                        None => {
+                            self.remove(existing);
+                            self.found.push(Change::Removed(existing));
+                        }
+                    }
+                    return;
+                }
+                if let Some(meta) = meta {
+                    let h = self.add(folder, name, meta.is_dir());
                     self.found.push(Change::Added(h));
                 }
             }
@@ -301,11 +334,6 @@ impl Store {
             }
         }
     }
-}
-
-/// Whether `path` is a folder, through any link to one.
-fn is_dir(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// What the system said happened in a folder followed. A system with no
@@ -357,6 +385,9 @@ impl Watch {
         if wd < 0 {
             return None;
         }
+        if self.folders.get(&wd).is_some_and(|&existing| existing != folder) {
+            return None;
+        }
         self.folders.insert(wd, folder);
         Some(wd)
     }
@@ -386,12 +417,20 @@ impl Watch {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return out;
+            }
+            if n == 0 {
                 return out;
             }
             let mut at = &buf[..n as usize];
             while let Ok((event, rest)) = InotifyEvent::read_from_prefix(at) {
-                let (name, rest) = rest.split_at(event.len as usize);
+                let Some((name, rest)) = rest.split_at_checked(event.len as usize) else {
+                    break;
+                };
                 at = rest;
                 let name = OsString::from_vec(name.iter().copied().take_while(|&b| b != 0).collect());
                 let (wd, mask) = (event.wd, event.mask);
@@ -582,6 +621,36 @@ mod tests {
         fs::remove_file(at.join("own.txt")).unwrap();
         store.remove(own);
         assert!(store.changes().is_empty());
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn symlinks_do_not_loop_or_escape_the_storage() {
+        let at = scratch("symlinks");
+        fs::create_dir_all(at.join("sub")).unwrap();
+        fs::write(at.join("sub/ok.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink("..", at.join("sub/loop")).unwrap();
+        std::os::unix::fs::symlink("/", at.join("root")).unwrap();
+        let mut store = Store::new(at.clone()).unwrap();
+        let all = store.descendants(TOP).unwrap();
+        assert_eq!(names(&store, &all), ["ok.txt", "sub"]);
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn atomic_replacement_over_an_existing_entry_reports_a_change() {
+        let at = scratch("atomic-replace");
+        fs::write(at.join("f.txt"), b"old").unwrap();
+        let mut store = Store::new(at.clone()).unwrap();
+        let f = store.children(TOP).unwrap()[0];
+        let wd = store.folder(TOP).unwrap().watch;
+        if let Some(wd) = wd {
+            fs::write(at.join("f.txt.tmp"), b"newer").unwrap();
+            fs::rename(at.join("f.txt.tmp"), at.join("f.txt")).unwrap();
+            // Simulate IN_MOVED_TO over an existing file name.
+            store.apply(Raw::Appeared(wd, "f.txt".into()));
+            assert!(store.found.contains(&Change::Written(f)), "{:?}", store.found);
+        }
         fs::remove_dir_all(&at).unwrap();
     }
 }

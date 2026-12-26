@@ -7,7 +7,7 @@ use crate::dns;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::http::Uri;
 
 /// How long reaching the page may take, and how long its answer may.
@@ -62,6 +62,7 @@ fn judge(page: &str, code: u16, location: Option<String>) -> Reach {
 /// What `page` answers: its status, and where it sends on to.
 fn answer(page: &str, servers: &[Ipv4Addr]) -> Result<(u16, Option<String>)> {
     let uri: Uri = page.parse().with_context(|| format!("{page} is not an address"))?;
+    ensure!(uri.scheme_str() == Some("http"), "{page} is not a plain HTTP address");
     let (host, authority) = match (uri.host(), uri.authority()) {
         (Some(host), Some(authority)) => (host, authority.as_str()),
         _ => bail!("{page} names no host"),
@@ -88,11 +89,20 @@ fn ask(mut stream: TcpStream, authority: &str, path: &str) -> Result<(u16, Optio
     stream.set_read_timeout(Some(WAIT)).context("time the connection")?;
     stream.set_write_timeout(Some(WAIT)).context("time the connection")?;
     stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes()).context("send the request")?;
+    let deadline = Instant::now() + WAIT;
     let mut head = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            bail!("no answer in {} s", WAIT.as_secs());
+        };
+        if remaining.is_zero() {
+            bail!("no answer in {} s", WAIT.as_secs());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let n = match stream.read(&mut chunk) {
             Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => bail!("no answer in {} s", WAIT.as_secs()),
             Err(e) => return Err(e).context("read the answer"),
         };
@@ -164,5 +174,7 @@ mod tests {
         let Reach::Offline(why) = probe(&format!("http://127.0.0.1:{port}/generate_204"), &[]) else { panic!("a closed port reaches nothing") };
         assert!(why.contains("could not reach 127.0.0.1"), "{why}");
         assert!(matches!(probe("http://connect.rom.miui.com/generate_204", &[]), Reach::Offline(_)), "a name without a DNS server to ask");
+        let Reach::Offline(why) = probe("https://127.0.0.1/generate_204", &[]) else { panic!("https is rejected by plain HTTP probe") };
+        assert!(why.contains("not a plain HTTP address"), "{why}");
     }
 }
