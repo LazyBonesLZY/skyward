@@ -1051,5 +1051,24 @@ mod tests {
         app.act(Action::Open(Screen::Install), 3000);
         assert_eq!(app.screen(), Screen::Install);
         assert_eq!(app.state.install, Install::Idle, "leaving Asked failure resets Install::Idle");
+
+        // Explicit auto_ksu_failed flag marks failure even without keywords in note, and resets on next install.
+        app.begin_install(
+            Install::Finished { outcome: Outcome::Installed { slot: Slot::B, wipe: false }, damage: None },
+            Source::File(Place::Storage),
+            Some("ota.zip".into()),
+        );
+        app.open(Screen::Installing);
+        app.state.auto_ksu_note = Some("boot_b status".into());
+        app.state.auto_ksu_failed = true;
+        app.refresh();
+        crate::canvas::watch_texts();
+        let _ = app.frame(&f, &i);
+        let drawn: String = crate::canvas::take_watched().drawn.iter().map(|d| d.text.as_str()).collect();
+        assert!(drawn.contains("✕ boot_b status"), "auto_ksu_failed prefixes failure mark: {drawn}");
+
+        app.begin_install(Install::Starting, Source::Computer, None);
+        assert_eq!(app.state.auto_ksu_note, None);
+        assert!(!app.state.auto_ksu_failed, "begin_install clears auto_ksu_failed");
     }
 }

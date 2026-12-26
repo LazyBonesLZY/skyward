@@ -42,6 +42,12 @@ impl Secret {
     }
 }
 
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Secret({} characters)", self.0.chars().count())
@@ -320,9 +326,11 @@ mod tests {
 
     #[test]
     fn secret_zeroizes_and_unjoinable_security_never_panics_in_text() {
+        assert!(std::mem::needs_drop::<Secret>(), "Secret wipes on drop");
         let mut s = Secret("super-secret".into());
         s.zeroize();
         assert!(s.0.is_empty());
+        drop(Secret("wiped-on-drop".into()));
 
         let mut all = SavedNetworks::default();
         all.remember(saved(b"Corp", Security::Enterprise, "pass1234"));

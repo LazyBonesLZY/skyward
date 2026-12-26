@@ -266,13 +266,24 @@ mod tests {
         s.write_all(&reply).unwrap();
     }
 
+    /// Bind a UDP socket and a TCP listener on the same localhost port,
+    /// retrying when the ephemeral UDP port is already bound on TCP.
+    fn bind_udp_and_tcp() -> (UdpSocket, std::net::TcpListener, u16) {
+        for _ in 0..32 {
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = udp.local_addr().unwrap().port();
+            if let Ok(tcp) = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                return (udp, tcp, port);
+            }
+        }
+        panic!("could not find a free localhost port for both UDP and TCP");
+    }
+
     /// A server on this computer that answers the way one on the network
     /// does: over UDP with the answer cut short, then whole over TCP.
     #[test]
     fn an_answer_too_long_for_a_datagram_is_asked_for_again_over_tcp() {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = udp.local_addr().unwrap().port();
-        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (udp, tcp, port) = bind_udp_and_tcp();
         let server = std::thread::spawn(move || {
             let mut buf = [0u8; 1500];
             let (n, from) = udp.recv_from(&mut buf).unwrap();
@@ -288,9 +299,7 @@ mod tests {
     /// never lets the answers back in.
     #[test]
     fn a_server_whose_answers_never_come_over_udp_is_asked_over_tcp() {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = udp.local_addr().unwrap().port();
-        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (udp, tcp, port) = bind_udp_and_tcp();
         let server = std::thread::spawn(move || answer_over_tcp(tcp));
         let found = ask_server("update.example.com", SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
         server.join().unwrap();

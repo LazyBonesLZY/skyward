@@ -121,6 +121,30 @@ pub fn format_auto_ksu_note(locale: TextLocale, results: &[AutoKsuSlotResult]) -
     Some(parts.join(" · "))
 }
 
+/// Summarize background auto-KernelSU results into the localized dock note and
+/// whether any target slot failed.
+pub fn summarize_auto_ksu(locale: TextLocale, results: &[AutoKsuSlotResult]) -> (Option<String>, bool) {
+    let failed = results.iter().any(|r| matches!(r, AutoKsuSlotResult::Failed { .. }));
+    (format_auto_ksu_note(locale, results), failed)
+}
+
+/// Format the localized outcome shown by `Screen::KsuLkm` and reported on
+/// completion of a manual KernelSU LKM patch.
+pub fn format_manual_ksu_result(locale: TextLocale, result: Result<(&str, &str), &str>) -> Result<String, String> {
+    match result {
+        Ok((partition, lkm)) => Ok(match locale {
+            TextLocale::Hans => format!("KernelSU ({lkm}) 已修补刷入 {partition}"),
+            TextLocale::Hant => format!("KernelSU ({lkm}) 已修補刷入 {partition}"),
+            TextLocale::En => format!("KernelSU ({lkm}) patched into {partition}"),
+        }),
+        Err(why) => Err(match locale {
+            TextLocale::Hans => format!("KernelSU 修补失败: {why}"),
+            TextLocale::Hant => format!("KernelSU 修補失敗: {why}"),
+            TextLocale::En => format!("KernelSU patch failed: {why}"),
+        }),
+    }
+}
+
 /// Compute the `poll(2)` timeout in milliseconds, clamping in `u64`/`u128`
 /// before casting to `i32` so distant deadlines can never wrap negative.
 pub fn poll_timeout_ms(ahead: bool, shown: bool, app_deadline: Option<u64>, now: u64, rest_left_ms: Option<u128>) -> i32 {
@@ -226,22 +250,56 @@ mod tests {
 
     #[test]
     fn multi_slot_auto_ksu_note_aggregates_all_slots_in_each_locale() {
-        assert_eq!(format_auto_ksu_note(TextLocale::En, &[]), None);
+        assert_eq!(summarize_auto_ksu(TextLocale::En, &[]), (None, false));
         let results = vec![
             AutoKsuSlotResult::Patched { partition: "boot_a".into(), lkm: "kernelsu.ko".into() },
             AutoKsuSlotResult::AlreadyInstalled { partition: "boot_b".into() },
         ];
-        let en = format_auto_ksu_note(TextLocale::En, &results).unwrap();
+        let (en, failed) = summarize_auto_ksu(TextLocale::En, &results);
+        let en = en.unwrap();
+        assert!(!failed, "patched + already-installed has no failure");
         assert!(en.contains("boot_a") && en.contains("boot_b") && en.contains(" · "), "{en}");
-        let hans = format_auto_ksu_note(TextLocale::Hans, &results).unwrap();
+        let (hans, failed) = summarize_auto_ksu(TextLocale::Hans, &results);
+        let hans = hans.unwrap();
+        assert!(!failed);
         assert!(hans.contains("已自动修补 boot_a") && hans.contains("boot_b 已含 KernelSU"), "{hans}");
 
         let mixed = vec![
             AutoKsuSlotResult::Failed { slot: Slot::A, err: "io error".into() },
             AutoKsuSlotResult::Patched { partition: "boot_b".into(), lkm: "kernelsu.ko".into() },
         ];
-        let hant = format_auto_ksu_note(TextLocale::Hant, &mixed).unwrap();
+        let (hant, failed) = summarize_auto_ksu(TextLocale::Hant, &mixed);
+        let hant = hant.unwrap();
+        assert!(failed, "any failed slot marks auto_ksu_failed");
         assert!(hant.contains("boot_a 自動修補失敗: io error") && hant.contains("已自動修補 boot_b"), "{hant}");
+    }
+
+    #[test]
+    fn manual_ksu_result_formats_success_and_error_in_every_locale() {
+        assert_eq!(
+            format_manual_ksu_result(TextLocale::Hans, Ok(("boot_a", "kernelsu.ko"))),
+            Ok("KernelSU (kernelsu.ko) 已修补刷入 boot_a".into())
+        );
+        assert_eq!(
+            format_manual_ksu_result(TextLocale::Hant, Ok(("boot_b", "kernelsu.ko"))),
+            Ok("KernelSU (kernelsu.ko) 已修補刷入 boot_b".into())
+        );
+        assert_eq!(
+            format_manual_ksu_result(TextLocale::En, Ok(("init_boot_a", "kernelsu.ko"))),
+            Ok("KernelSU (kernelsu.ko) patched into init_boot_a".into())
+        );
+        assert_eq!(
+            format_manual_ksu_result(TextLocale::Hans, Err("ENOSPC")),
+            Err("KernelSU 修补失败: ENOSPC".into())
+        );
+        assert_eq!(
+            format_manual_ksu_result(TextLocale::Hant, Err("ENOSPC")),
+            Err("KernelSU 修補失敗: ENOSPC".into())
+        );
+        assert_eq!(
+            format_manual_ksu_result(TextLocale::En, Err("ENOSPC")),
+            Err("KernelSU patch failed: ENOSPC".into())
+        );
     }
 
     #[test]

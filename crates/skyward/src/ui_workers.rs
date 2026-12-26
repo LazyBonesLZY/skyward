@@ -1,8 +1,8 @@
 use super::*;
 use crate::relabel;
 use crate::runtime_logic::{
-    format_auto_ksu_note, select_auto_ksu_slots, should_restore_usb_gadget, ActiveWorkers,
-    AutoKsuSlotResult, TextLocale,
+    format_manual_ksu_result, select_auto_ksu_slots, should_restore_usb_gadget, summarize_auto_ksu,
+    ActiveWorkers, AutoKsuSlotResult, TextLocale,
 };
 use skyward_crypto::refused::Refused;
 use skyward_install::ksu::EnsureKsuOutcome;
@@ -137,6 +137,7 @@ impl Pages<'_> {
                     && self.ksu_worker.is_none()
                 {
                     let leave_after = leaves;
+                    self.app.state.auto_ksu_failed = false;
                     self.app.state.auto_ksu_note = Some(
                         self.app
                             .state
@@ -180,7 +181,19 @@ impl Pages<'_> {
                         }
                         Err(e) => {
                             let _ = skyward_sys::kmsg(&format!("auto-KSU worker did not start: {e:#}"));
-                            self.app.state.auto_ksu_note = None;
+                            self.app.state.auto_ksu_note = Some(
+                                self.app
+                                    .state
+                                    .lang
+                                    .among(
+                                        "自动修补 KernelSU 启动失败",
+                                        "自動修補 KernelSU 啟動失敗",
+                                        "Auto-patch KernelSU failed to start",
+                                    )
+                                    .into(),
+                            );
+                            self.app.state.auto_ksu_failed = true;
+                            self.app.refresh();
                         }
                     }
                 }
@@ -1119,7 +1132,7 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Scan);
             }
             Effect::JoinWlan { ssid, name, security, password, hidden } => {
-                wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0, hidden })
+                wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password, hidden })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),
             Effect::CheckUpdate => self.check_update()?,
@@ -1657,14 +1670,16 @@ impl Pages<'_> {
                     return Ok(());
                 }
                 if !skyward_install::ksu::builtin_lkm_ready() {
-                    self.app.report(
-                        self.app.state.lang.among(
-                            "未找到内置 KernelSU LKM 模块",
-                            "未找到內建 KernelSU LKM 模組",
-                            "Built-in KernelSU LKM bundle is not available",
-                        ),
-                        now,
+                    let msg = self.app.state.lang.among(
+                        "未找到内置 KernelSU LKM 模块",
+                        "未找到內建 KernelSU LKM 模組",
+                        "Built-in KernelSU LKM bundle is not available",
                     );
+                    self.app.state.ksu_builtin_ready = false;
+                    self.app.state.ksu_patching = false;
+                    self.app.state.ksu_result = Some(Err(msg.into()));
+                    self.app.refresh();
+                    self.app.report(msg, now);
                     return Ok(());
                 }
                 let target_slot = if slot_b { skyward_vab::Slot::B } else { skyward_vab::Slot::A };
@@ -1678,8 +1693,7 @@ impl Pages<'_> {
                     TextLocale::Hant => format!("正在使用內建 LKM 修補 {part_label}…"),
                     TextLocale::En => format!("Patching {part_label} with built-in LKM…"),
                 };
-                self.app.report(&starting, now);
-                self.ksu_worker = Some(skyward_sys::worker::Worker::start("ksu-lkm", move |teller| {
+                match skyward_sys::worker::Worker::start("ksu-lkm", move |teller| {
                     let res = skyward_systems::install::ensure_installed()
                         .and_then(|_| {
                             skyward_install::ksu::install_lkm_to_slot(
@@ -1690,7 +1704,26 @@ impl Pages<'_> {
                         })
                         .map_err(|e| format!("{e:#}"));
                     teller.tell(KsuOutcome::Manual(res));
-                })?);
+                }) {
+                    Ok(worker) => {
+                        self.ksu_worker = Some(worker);
+                        self.app.state.ksu_slot_b = slot_b;
+                        self.app.state.ksu_patching = true;
+                        self.app.state.ksu_result = None;
+                        self.app.refresh();
+                        self.app.report(&starting, now);
+                    }
+                    Err(e) => {
+                        let why = format!("{e:#}");
+                        let _ = skyward_sys::kmsg(&format!("manual KSU worker did not start: {why}"));
+                        let err = format_manual_ksu_result(text_locale(self.app.state.lang), Err(&why))
+                            .unwrap_err();
+                        self.app.state.ksu_patching = false;
+                        self.app.state.ksu_result = Some(Err(err.clone()));
+                        self.app.refresh();
+                        self.app.report(&err, now);
+                    }
+                }
             }
         }
         Ok(())
@@ -1705,14 +1738,20 @@ impl Pages<'_> {
                     self.app.wake(now);
                     self.app.redraw();
                 }
-                self.app.report(
-                    self.app.state.lang.among(
-                        "KernelSU 修补线程异常退出",
-                        "KernelSU 修補執行緒異常退出",
-                        "KernelSU patch worker terminated unexpectedly",
-                    ),
-                    now,
+                let err = self.app.state.lang.among(
+                    "KernelSU 修补线程异常退出",
+                    "KernelSU 修補執行緒異常退出",
+                    "KernelSU patch worker terminated unexpectedly",
                 );
+                if self.app.state.ksu_patching {
+                    self.app.state.ksu_patching = false;
+                    self.app.state.ksu_result = Some(Err(err.into()));
+                } else {
+                    self.app.state.auto_ksu_note = Some(err.into());
+                    self.app.state.auto_ksu_failed = true;
+                }
+                self.app.refresh();
+                self.app.report(err, now);
                 self.start_ksu_probe();
             }
             return Ok(());
@@ -1724,31 +1763,28 @@ impl Pages<'_> {
         }
         let locale = text_locale(self.app.state.lang);
         match done {
-            KsuOutcome::Manual(Ok((partition, lkm))) => {
-                let msg = match locale {
-                    TextLocale::Hans => format!("KernelSU ({lkm}) 已修补刷入 {partition}"),
-                    TextLocale::Hant => format!("KernelSU ({lkm}) 已修補刷入 {partition}"),
-                    TextLocale::En => format!("KernelSU ({lkm}) patched into {partition}"),
+            KsuOutcome::Manual(res) => {
+                let formatted = match &res {
+                    Ok((partition, lkm)) => format_manual_ksu_result(locale, Ok((partition, lkm))),
+                    Err(why) => format_manual_ksu_result(locale, Err(why)),
                 };
-                let _ = skyward_sys::kmsg(&msg);
-                self.app.report(&msg, now);
-            }
-            KsuOutcome::Manual(Err(why)) => {
-                let msg = match locale {
-                    TextLocale::Hans => format!("KernelSU 修补失败: {why}"),
-                    TextLocale::Hant => format!("KernelSU 修補失敗: {why}"),
-                    TextLocale::En => format!("KernelSU patch failed: {why}"),
+                let msg = match &formatted {
+                    Ok(m) | Err(m) => m.clone(),
                 };
+                self.app.state.ksu_patching = false;
+                self.app.state.ksu_result = Some(formatted);
+                self.app.refresh();
                 let _ = skyward_sys::kmsg(&msg);
                 self.app.report(&msg, now);
             }
             KsuOutcome::Auto { results, leave_after } => {
-                if let Some(note) = format_auto_ksu_note(locale, &results) {
+                let (note, failed) = summarize_auto_ksu(locale, &results);
+                self.app.state.auto_ksu_failed = failed;
+                self.app.state.auto_ksu_note = note.clone();
+                self.app.refresh();
+                if let Some(note) = note {
                     let _ = skyward_sys::kmsg(&format!("auto KernelSU: {note}"));
-                    self.app.state.auto_ksu_note = Some(note.clone());
                     self.app.report(&note, now);
-                } else {
-                    self.app.state.auto_ksu_note = None;
                 }
                 if leave_after {
                     self.leave_at = Some(now + LEAVE_AFTER_MS);

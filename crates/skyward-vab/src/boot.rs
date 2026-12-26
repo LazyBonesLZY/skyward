@@ -86,7 +86,7 @@ fn older<T>(
     let mut call = Message::call(version);
     args(&mut call);
     let reply = control.transact(method, &call)?;
-    let mut read = Answer::new(reply.bytes());
+    let mut read = Answer::from_reply(&reply);
     read.status()?;
     answer(&mut read)
 }

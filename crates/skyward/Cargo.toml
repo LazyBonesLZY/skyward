@@ -23,11 +23,10 @@ skyward-install = { path = "../skyward-install" }
 skyward-sys = { path = "../skyward-sys" }
 skyward-lp = { path = "../skyward-lp" }
 
-tempfile = "3.27.0"
-
 [dev-dependencies]
 skyward-backup = { path = "../skyward-backup" }
 skyward-files = { path = "../skyward-files" }
+tempfile = "3.27.0"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = { version = "0.14.3", default-features = false }
 
@@ -50,4 +49,5 @@ skyward-omapi = { path = "../skyward-omapi" }
 skyward-programs = { path = "../skyward-programs" }
 skyward-systems = { path = "../skyward-systems" }
 skyward-net = { path = "../skyward-net" }
+tempfile = "3.27.0"
 ureq = { version = "=3.5.0", default-features = false }

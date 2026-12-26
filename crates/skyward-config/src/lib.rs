@@ -1138,4 +1138,25 @@ mod tests {
             assert!(DeviceConfig::unknown_top_level_keys(known_cfg).unwrap().is_empty());
         }
     }
+
+    #[test]
+    fn all_device_configs_and_marble_510_profile_have_no_unknown_top_level_keys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("devices"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "devices/ must contain device configs");
+        paths.push(root.join("profiles/marble-510.toml"));
+
+        for path in paths {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            DeviceConfig::parse(&text).unwrap_or_else(|e| panic!("parse {}: {e:#}", path.display()));
+            let unknown = DeviceConfig::unknown_top_level_keys(&text)
+                .unwrap_or_else(|e| panic!("inspect {}: {e:#}", path.display()));
+            assert!(unknown.is_empty(), "{} has unknown top-level keys: {unknown:?}", path.display());
+        }
+    }
 }
