@@ -79,13 +79,34 @@ type Lookup = unsafe extern "C" fn(*mut c_void, *mut *mut c_char, *const c_char,
 type Close = unsafe extern "C" fn(*mut c_void);
 type Free = unsafe extern "C" fn(*mut c_char);
 
+/// RAII wrapper ensuring `dlclose` runs on every error path.
+struct DlHandle(*mut c_void);
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { libc::dlclose(self.0) };
+        }
+    }
+}
+
+fn dlerror_message() -> String {
+    let err = unsafe { libc::dlerror() };
+    if err.is_null() {
+        "unknown dlopen error".into()
+    } else {
+        unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+    }
+}
+
 /// Rules for labeling files, read by the recovery's libselinux.
 struct Rules {
-    lib: *mut c_void,
     handle: *mut c_void,
     lookup: Lookup,
     close: Close,
     free: Free,
+    /// Dropped after `handle` is closed in `Drop`.
+    _lib: DlHandle,
 }
 
 impl Rules {
@@ -93,10 +114,11 @@ impl Rules {
     /// one's for the same path, as Android reads them.
     fn open(files: &[PathBuf]) -> Result<Rules> {
         let lib = unsafe { libc::dlopen(c"libselinux.so".as_ptr(), libc::RTLD_NOW) };
-        ensure!(!lib.is_null(), "load libselinux.so: {}", unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy());
+        ensure!(!lib.is_null(), "load libselinux.so: {}", dlerror_message());
+        let lib = DlHandle(lib);
         let find = |name: &CStr| -> Result<*mut c_void> {
-            let symbol = unsafe { libc::dlsym(lib, name.as_ptr()) };
-            ensure!(!symbol.is_null(), "find {} in libselinux.so", name.to_string_lossy());
+            let symbol = unsafe { libc::dlsym(lib.0, name.as_ptr()) };
+            ensure!(!symbol.is_null(), "find {} in libselinux.so: {}", name.to_string_lossy(), dlerror_message());
             Ok(symbol)
         };
         let open: Open = unsafe { std::mem::transmute::<*mut c_void, Open>(find(c"selabel_open")?) };
@@ -108,10 +130,9 @@ impl Rules {
         let handle = unsafe { open(SELABEL_CTX_FILE, opts.as_ptr(), opts.len() as c_uint) };
         if handle.is_null() {
             let e = std::io::Error::last_os_error();
-            unsafe { libc::dlclose(lib) };
             return Err(e).with_context(|| format!("read the labeling rules in {files:?}"));
         }
-        Ok(Rules { lib, handle, lookup, close, free })
+        Ok(Rules { handle, lookup, close, free, _lib: lib })
     }
 
     /// The label the rules give the entry the system names `path`, of the
@@ -126,6 +147,9 @@ impl Rules {
             }
             return Err(e).with_context(|| format!("look up the label of {}", path.display()));
         }
+        if found.is_null() {
+            return Ok(None);
+        }
         let label = unsafe { CStr::from_ptr(found) }.to_bytes_with_nul().to_vec();
         unsafe { (self.free)(found) };
         Ok(Some(label))
@@ -134,10 +158,7 @@ impl Rules {
 
 impl Drop for Rules {
     fn drop(&mut self) {
-        unsafe {
-            (self.close)(self.handle);
-            libc::dlclose(self.lib);
-        }
+        unsafe { (self.close)(self.handle) };
     }
 }
 
@@ -145,20 +166,36 @@ impl Drop for Rules {
 /// an entry that has none.
 fn label(path: &Path) -> Result<Option<Vec<u8>>> {
     let c = CString::new(path.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", path.display()))?;
-    let mut buf = vec![0u8; 256];
-    let n = unsafe { libc::lgetxattr(c.as_ptr(), LABEL.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-    if n < 0 {
+    let mut cap = 256usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u8; cap];
+        let n = unsafe { libc::lgetxattr(c.as_ptr(), LABEL.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            return Ok(Some(buf));
+        }
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::ENODATA) {
             return Ok(None);
         }
+        if e.raw_os_error() == Some(libc::ERANGE) {
+            let needed = unsafe { libc::lgetxattr(c.as_ptr(), LABEL.as_ptr(), std::ptr::null_mut(), 0) };
+            if needed < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ENODATA) {
+                    return Ok(None);
+                }
+                return Err(e).with_context(|| format!("size the label of {}", path.display()));
+            }
+            cap = (needed as usize).max(cap.saturating_mul(2));
+            continue;
+        }
         return Err(e).with_context(|| format!("read the label of {}", path.display()));
     }
-    buf.truncate(n as usize);
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    Ok(Some(buf))
+    anyhow::bail!("label of {} grew repeatedly past {cap} bytes", path.display())
 }
 
 /// Give an entry, a link its own, the label `value`, stored with its NUL

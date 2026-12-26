@@ -55,7 +55,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use workers::refresh_dynamic_ui_state;
+use workers::{refresh_fstab_ui_state, refresh_ksu_meta};
 
 const USB_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -361,7 +361,7 @@ fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone) -> Resu
     for log in logs {
         match log {
             Log::Recovery => {
-                save(Path::new("recovery.log"), &fs::read(skyward_sys::LIVE_LOG).with_context(|| format!("read {}", skyward_sys::LIVE_LOG))?)?;
+                save(Path::new("recovery.log"), &skyward_sys::recovery_log().context("read the Recovery log")?)?;
                 for (name, path) in [("update_engine.log", skyward_install::ENGINE_LOG), ("install-script.log", skyward_install::SCRIPT_LOG)] {
                     match fs::read(path) {
                         Ok(log) => save(Path::new(name), &log)?,
@@ -546,20 +546,22 @@ struct Plugged {
 }
 
 fn look_for_drive(plugged: &mut Option<Plugged>, seen: &mut Option<String>) -> Result<Option<Option<UsbDrive>>> {
-    let found = usb::drives()?.into_iter().find(Drive::ready);
+    let drives = usb::drives()?;
     if let Some(p) = plugged {
-        if found.is_some_and(|d| d.disk == p.drive.disk) {
+        if drives.iter().any(|d| d.ready() && d.disk == p.drive.disk) {
             return Ok(None);
         }
-        if p.shown.is_ok() {
-            skyward_block::mount::umount_detach(Path::new(USB_DRIVE))?;
+        if p.shown.is_ok()
+            && let Err(e) = skyward_block::mount::umount_detach(Path::new(USB_DRIVE))
+        {
+            let _ = skyward_sys::kmsg(&format!("detach USB drive {}: {e:#}", p.drive.disk));
         }
-        skyward_sys::kmsg(&format!("USB drive {} is gone", p.drive.disk))?;
+        let _ = skyward_sys::kmsg(&format!("USB drive {} is gone", p.drive.disk));
         *plugged = None;
         *seen = None;
         return Ok(Some(None));
     }
-    let Some(drive) = found else {
+    let Some(drive) = drives.into_iter().find(Drive::ready) else {
         *seen = None;
         return Ok(None);
     };
@@ -569,11 +571,11 @@ fn look_for_drive(plugged: &mut Option<Plugged>, seen: &mut Option<String>) -> R
     }
     let shown = match usb::mount(&drive, Path::new(USB_DRIVE)) {
         Ok((part, filesystem)) => {
-            skyward_sys::kmsg(&format!("USB drive {part} shown at {USB_DRIVE} as {filesystem}"))?;
+            let _ = skyward_sys::kmsg(&format!("USB drive {part} shown at {USB_DRIVE} as {filesystem}"));
             Ok(())
         }
         Err(e) => {
-            skyward_sys::kmsg(&format!("USB drive {} not shown: {e:#}", drive.disk))?;
+            let _ = skyward_sys::kmsg(&format!("USB drive {} not shown: {e:#}", drive.disk));
             Err(format!("{e:#}"))
         }
     };
@@ -874,10 +876,14 @@ fn show_closed(app: &mut App, closed: &[Closed], now: u64) -> Result<()> {
         (c.user, keys)
     });
     app.data_waiting(waiting);
-    if let Some((user, _)) = waiting
-        && let Some(left) = decrypt::held_off(user)?
-    {
-        app.held_off(left, now);
+    if let Some((user, _)) = waiting {
+        match decrypt::held_off(user) {
+            Ok(Some(left)) => app.held_off(left, now),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("throttle read for user {user} failed: {e:#}"));
+            }
+        }
     }
     Ok(())
 }
@@ -894,18 +900,13 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
         };
         let kind = if meta.file_type().is_symlink() {
             let target = fs::read_link(&full).with_context(|| format!("read the link {}", full.display()))?;
-            let folder = match fs::metadata(&full) {
-                Ok(to) => to.is_dir(),
-                Err(e) if gone(&e) => false,
-                Err(e) => return Err(e).with_context(|| format!("follow {}", full.display())),
-            };
+            let folder = fs::metadata(&full).is_ok_and(|to| to.is_dir());
             FileKind::Link { target: target.to_string_lossy().into_owned(), folder }
         } else if meta.is_dir() {
             let items = match fs::read_dir(&full) {
                 Ok(inside) => Some(inside.count()),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
                 Err(e) if gone(&e) => continue,
-                Err(e) => return Err(e).with_context(|| format!("read {}", full.display())),
+                Err(_) => None,
             };
             FileKind::Folder { items }
         } else if meta.is_file() {
@@ -1103,10 +1104,13 @@ struct Pages<'a> {
     asked: Option<Instant>,
     blanked: bool,
     rested_at: Option<Instant>,
+    present_failed_at: Option<Instant>,
+    rest_failed: bool,
     fastboot: bool,
     port_at: Instant,
     transfer: Option<Transfer>,
     sideloading: bool,
+    was_usb_host: bool,
     misc: PathBuf,
     kept: bool,
     leave: Target,
@@ -1121,7 +1125,8 @@ struct Pages<'a> {
     decryptor: Option<Decryptor>,
     auto_decrypt_boot: bool,
     closed: Vec<Closed>,
-    ksu_worker: Option<skyward_sys::worker::Worker<Result<(String, String), String>>>,
+    ksu_worker: Option<skyward_sys::worker::Worker<workers::KsuOutcome>>,
+    ksu_probe: Option<skyward_sys::worker::Worker<(Option<bool>, Option<bool>)>>,
     part_worker: Option<partwork::Worker>,
     worker: Option<filework::Worker>,
     relabeler: Option<filework::Worker>,
@@ -1232,7 +1237,8 @@ impl<'a> Pages<'a> {
         app.take_settings(kept.held(), named);
         app.state.ksu_slot_b = info.slot == Some(skyward_vab::Slot::B);
         inputs.set_wake_gestures(app.state.double_tap_wake);
-        refresh_dynamic_ui_state(&mut app, info.slot);
+        refresh_ksu_meta(&mut app);
+        refresh_fstab_ui_state(&mut app, info.slot);
         for what in missing {
             app.started_without(what);
         }
@@ -1259,9 +1265,10 @@ impl<'a> Pages<'a> {
         let readings = Readings::start(cfg)?;
         let read_at = Instant::now();
         let fastboot = first == Screen::Fastboot;
+        let sideload_work = matches!(request.work, Work::Sideload { .. } | Work::Rescue);
         let port_at = Instant::now();
         let mut transfer: Option<Transfer> = None;
-        if app.state.file_transfer {
+        if app.state.file_transfer && !fastboot && !sideload_work {
             match Transfer::start(cfg, &info, app.state.zone()) {
                 Ok(t) => transfer = Some(t),
                 Err(e) => {
@@ -1336,10 +1343,13 @@ impl<'a> Pages<'a> {
             asked: None,
             blanked: false,
             rested_at: None,
+            present_failed_at: None,
+            rest_failed: false,
             fastboot,
             port_at,
             transfer,
             sideloading: false,
+            was_usb_host: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
             leave: if request.shutdown_after { Target::PowerOff } else { Target::System },
@@ -1356,6 +1366,7 @@ impl<'a> Pages<'a> {
             auto_decrypt_boot: false,
             closed: Vec::new(),
             ksu_worker: None,
+            ksu_probe: None,
             part_worker: None,
             worker: None,
             relabeler: None,
@@ -1474,15 +1485,19 @@ impl<'a> Pages<'a> {
             let fx = self.app.set_usb_drive(drive_told);
             self.carry_out(fx, monotonic_ms())?;
         }
+        self.was_usb_host = self.usb_host_active();
         if !self.fastboot && !self.sideloading {
             skyward_sys::usb::set_adb(self.app.state.adb);
             skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
-            if self.usb_host_active() {
+            if self.was_usb_host {
                 let _ = skyward_sys::kmsg("USB host/OTG active at UI startup; deferring peripheral gadget switch");
             } else if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
                 skyward_sys::kmsg(&format!("the port did not switch to {}: {e:#}", skyward_sys::usb::resting()))?;
                 self.app.report(&format!("{e:#}"), monotonic_ms());
             }
+        }
+        if !self.fastboot {
+            self.start_ksu_probe();
         }
         if !self.fastboot
             && matches!(self.request.work, Work::Menu)
@@ -1576,21 +1591,34 @@ impl<'a> Pages<'a> {
                 Slept::Woke => {
                     skyward_sys::kmsg("the phone slept and woke")?;
                     if let Data::Locked { user, .. } = self.app.state.data {
-                        self.app.held_off(decrypt::held_off(user)?.unwrap_or(0), now);
+                        let left = match decrypt::held_off(user) {
+                            Ok(left) => left.unwrap_or(0),
+                            Err(e) => {
+                                let _ = skyward_sys::kmsg(&format!("throttle read after wake failed: {e:#}"));
+                                0
+                            }
+                        };
+                        self.app.held_off(left, now);
                     }
                 }
                 Slept::Refused(why) => skyward_sys::kmsg(&format!("the phone did not sleep: {why}"))?,
             }
         }
+        let mut check_usb_edge = false;
         if uevents.heard()? {
             let _ = skyward_sys::ueventd::apply();
             self.readings.ask();
             self.asked = Some(Instant::now());
+            check_usb_edge = true;
         }
         let mut drive_told = None;
         if self.drive_at.elapsed().as_secs() >= 1 {
             drive_told = look_for_drive(&mut self.plugged, &mut self.seen)?;
             self.drive_at = Instant::now();
+            check_usb_edge = true;
+        }
+        if check_usb_edge {
+            self.check_usb_host_edge();
         }
         self.installer_told(now)?;
         self.eraser_told(now)?;
@@ -1607,6 +1635,7 @@ impl<'a> Pages<'a> {
         self.skyward_told(now)?;
         self.decrypt_told(now)?;
         self.ksu_told(now)?;
+        self.ksu_probe_told();
         self.shell_told()?;
         self.take_in(drive_told, now)?;
         self.offer_storage(now)
@@ -1692,6 +1721,7 @@ impl<'a> Pages<'a> {
     }
 
     fn show(&mut self, now: u64) -> Result<(bool, bool)> {
+        const PRESENT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
         let panel = self.app.panel(now);
         let waking = panel.is_some()
             && (!self.surface.is_on()
@@ -1699,13 +1729,22 @@ impl<'a> Pages<'a> {
                 || self.backlight.as_ref().is_some_and(|b| !b.lit));
         let mut shown = false;
         if panel.is_some() {
+            if waking
+                && self.present_failed_at.is_some_and(|at| at.elapsed() < PRESENT_RETRY_BACKOFF)
+            {
+                return Ok((true, false));
+            }
+            let mut present_ok = true;
             if waking || self.app.take_dirty() {
                 let _ = self.app.take_dirty();
                 let t0 = Instant::now();
                 self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
                 if let Err(e) = self.surface.present(&self.screen) {
+                    present_ok = false;
+                    self.present_failed_at = Some(Instant::now());
                     let _ = skyward_sys::kmsg(&format!("display present failed (waking={waking}): {e:#}"));
                 } else {
+                    self.present_failed_at = None;
                     eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
                     if let Some(path) = self.dump {
                         fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
@@ -1713,8 +1752,12 @@ impl<'a> Pages<'a> {
                     shown = true;
                 }
             }
+            if !present_ok && waking {
+                return Ok((true, false));
+            }
             self.blanked = false;
             self.rested_at = None;
+            self.rest_failed = false;
             if let Some(backlight) = &mut self.backlight {
                 if waking {
                     let _ = self.surface.settle();
@@ -1731,6 +1774,7 @@ impl<'a> Pages<'a> {
                 let _ = skyward_sys::kmsg(&format!("display speed_up failed: {e:#}"));
             }
         } else {
+            self.present_failed_at = None;
             let tap_wake = self.app.state.double_tap_wake;
             if !self.blanked {
                 self.screen.data.fill(0);
@@ -1739,16 +1783,24 @@ impl<'a> Pages<'a> {
                 }
                 self.blanked = true;
             }
-            if self.surface.is_on() {
+            if self.surface.is_on() && !self.rest_failed {
                 // Program /proc/touchpanel/double_tap_enable_indep BEFORE resting the
                 // DRM panel so goodix_ts_suspend enters gesture mode with the right mask.
                 self.inputs.set_wake_gestures(self.app.state.double_tap_wake);
                 if let Err(e) = self.surface.rest() {
                     let _ = skyward_sys::kmsg(&format!("display rest failed: {e:#}"));
+                    self.rest_failed = true;
+                    if !tap_wake
+                        && let Err(off_err) = self.surface.turn_off()
+                    {
+                        let _ = skyward_sys::kmsg(&format!("display fallback turn_off failed: {off_err:#}"));
+                    }
+                    self.rested_at = None;
+                } else {
+                    // Keep the panel in Power::Resting (LP2) while DT2W is enabled so
+                    // Goodix_gsx_gesture stays powered and wakes instantaneously.
+                    self.rested_at = (!tap_wake).then(Instant::now);
                 }
-                // Keep the panel in Power::Resting (LP2) while DT2W is enabled so
-                // Goodix_gsx_gesture stays powered and wakes instantaneously.
-                self.rested_at = (!tap_wake).then(Instant::now);
             } else if !tap_wake && self.rested_at.is_some_and(|at| at.elapsed() >= REST) {
                 self.inputs.set_wake_gestures(false);
                 if let Err(e) = self.surface.turn_off() {
@@ -1770,10 +1822,8 @@ impl<'a> Pages<'a> {
 
     fn wait(&mut self, sleeper: &Sleeper, uevents: &uevent::Listener, now: u64, lit: bool, shown: bool) -> Result<()> {
         let ahead = lit && !shown && self.app.draw_ahead(&self.fonts, &self.info);
-        let floor = if shown { 0 } else { 1 };
-        let until_due = self.app.deadline(now).map(|d| d.saturating_sub(now) as i32);
-        let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis() as i32);
-        let timeout = if ahead { 0 } else { until_due.into_iter().chain(rest_left).min().map_or(1000, |t| t.clamp(floor, 1000)) };
+        let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis());
+        let timeout = crate::runtime_logic::poll_timeout_ms(ahead, shown, self.app.deadline(now), now, rest_left);
         sleeper.allow(self.may_sleep()?);
         let mut fds = vec![self.inputs.fd(), uevents.fd(), sleeper.fd()];
         if let Some(i) = &self.installer {
@@ -1802,6 +1852,9 @@ impl<'a> Pages<'a> {
         }
         if let Some(kw) = &self.ksu_worker {
             fds.push(kw.fd());
+        }
+        if let Some(kp) = &self.ksu_probe {
+            fds.push(kp.fd());
         }
         if let Some(m) = &self.merger {
             fds.push(m.fd());
@@ -1848,6 +1901,7 @@ impl<'a> Pages<'a> {
             || self.decryptor.is_some()
             || self.part_worker.is_some()
             || self.ksu_worker.is_some()
+            || self.ksu_probe.is_some()
             || self.checker.is_some()
             || self.downloader.is_some()
             || self.skyward_checker.is_some()
@@ -1855,7 +1909,7 @@ impl<'a> Pages<'a> {
             || systems_busy;
         let joining = self.app.state.wlan.as_ref().and_then(|w| w.joined.as_ref()).is_some_and(|j| matches!(j.stage, Joining::Joining | Joining::Addressing));
         let running = match &self.shell {
-            Some(sh) => !sh.waiting()?,
+            Some(sh) => !sh.waiting().unwrap_or(true),
             None => false,
         };
         Ok(self.surface.is_off()
@@ -1866,7 +1920,7 @@ impl<'a> Pages<'a> {
             && !joining
             && !running
             && self.asked.is_none()
-            && usb_link()? != UsbLink::Connected)
+            && usb_link().unwrap_or(UsbLink::Unplugged) != UsbLink::Connected)
     }
 
     fn done_with_request(&mut self) -> Result<()> {

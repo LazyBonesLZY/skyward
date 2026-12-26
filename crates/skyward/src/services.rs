@@ -355,11 +355,11 @@ impl Credentials {
         done(unsafe { libc::setresuid(self.uid, self.uid, self.uid) })?;
         let Some(kept) = self.kept else { return Ok(()) };
         set_capabilities(kept.dropping)?;
-        for cap in (0..=kept.last).filter(|c| kept.mask & 1 << c == 0) {
+        for cap in (0..=kept.last).filter(|&c| c >= 64 || kept.mask & (1u64 << c) == 0) {
             prctl(libc::PR_CAPBSET_DROP, cap.into(), 0)?;
         }
         set_capabilities(kept.mask)?;
-        for cap in (0..=kept.last).filter(|c| kept.mask & 1 << c != 0) {
+        for cap in (0..=kept.last.min(63)).filter(|&c| kept.mask & (1u64 << c) != 0) {
             prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong, cap.into())?;
         }
         Ok(())
@@ -542,26 +542,39 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    for (name, pid) in running {
-        let process = Process::new(pid as i32).with_context(|| format!("open {name}, pid {pid}"))?;
-        for map in process.maps().with_context(|| format!("read the mappings of {name}"))? {
-            if let MMapPath::Path(p) = map.pathname {
-                files.insert(p);
+    for (_name, pid) in running {
+        let Ok(process) = Process::new(pid as i32) else { continue };
+        if let Ok(maps) = process.maps() {
+            for map in maps {
+                if let MMapPath::Path(p) = map.pathname {
+                    files.insert(p);
+                }
             }
         }
-        for fd in process.fd().with_context(|| format!("read the files {name} has open"))? {
-            if let FDTarget::Path(p) = fd.with_context(|| format!("read a file {name} has open"))?.target {
-                files.insert(p);
+        if let Ok(fds) = process.fd() {
+            for fd in fds.flatten() {
+                if let FDTarget::Path(p) = fd.target {
+                    files.insert(p);
+                }
             }
         }
     }
     let mut busy: Vec<PathBuf> = Vec::new();
     for file in files {
         let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else { continue };
-        if !fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.is_file() {
+        let meta = match fs::metadata(&file) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", file.display())),
+        };
+        if !meta.is_file() {
             continue;
         }
-        lock(&file)?;
+        match lock(&file) {
+            Ok(()) => {}
+            Err(e) if e.chain().any(|c| c.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::NotFound)) => continue,
+            Err(e) => return Err(e),
+        }
         let _ = skyward_sys::kmsg(&format!("kept {} in memory", file.display()));
         if !busy.contains(&m.mount_point) {
             busy.push(m.mount_point.clone());
@@ -583,7 +596,9 @@ fn lock(path: &Path) -> Result<()> {
         return Err(io::Error::last_os_error()).with_context(|| format!("map {}", path.display()));
     }
     if unsafe { libc::mlock(at, len) } != 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("lock {} in memory", path.display()));
+        let err = io::Error::last_os_error();
+        unsafe { libc::munmap(at, len) };
+        return Err(err).with_context(|| format!("lock {} in memory", path.display()));
     }
     Ok(())
 }

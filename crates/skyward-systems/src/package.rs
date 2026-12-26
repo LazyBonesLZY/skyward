@@ -12,6 +12,7 @@ pub const MANIFEST: &str = "system.toml";
 pub const BOOT: &str = "boot.img";
 pub const INIT_BOOT: &str = "init_boot.img";
 pub const ROOT: &str = "rootfs.img";
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +65,14 @@ pub fn is_system<R: Read + Seek>(zip: &ZipArchive<R>) -> bool {
 /// Read what the package holds, and check it is whole: a manifest the
 /// recovery can go by, a boot image and a root image.
 pub fn read<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Contents> {
-    let mut text = String::new();
-    zip.by_name(MANIFEST).context("open system.toml")?.read_to_string(&mut text).context("read system.toml")?;
+    let mut raw = Vec::new();
+    zip.by_name(MANIFEST)
+        .context("open system.toml")?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .context("read system.toml")?;
+    ensure!(raw.len() as u64 <= MAX_MANIFEST_BYTES, "system.toml exceeds {MAX_MANIFEST_BYTES} bytes");
+    let text = String::from_utf8(raw).context("system.toml is not UTF-8")?;
     let manifest: Manifest = toml::from_str(&text).context("read system.toml")?;
     check(&manifest)?;
     let size = |zip: &mut ZipArchive<R>, name: &str| -> Result<u64> { Ok(zip.by_name(name).with_context(|| format!("the package holds no {name}"))?.size()) };
@@ -130,5 +137,8 @@ pub(crate) mod tests {
         let minimum = b"id = \"x\"\nname = \"x\"\nversion = \"1\"\nfilesystem = \"ext4\"\nminimum = 4096\n";
         let c = read_of(&[(MANIFEST, minimum), (BOOT, &[1u8; 3]), (ROOT, &[1u8; 3]), (INIT_BOOT, &[1u8; 3])]).unwrap();
         assert_eq!((c.least(), c.init_boot), (4096, true));
+        let mut oversized = MANIFEST_TEXT.to_vec();
+        oversized.extend(std::iter::repeat_n(b' ', MAX_MANIFEST_BYTES as usize + 16));
+        assert!(read_of(&[(MANIFEST, &oversized), (BOOT, &[1u8; 3]), (ROOT, &[1u8; 3])]).is_err(), "oversized system.toml is refused");
     }
 }

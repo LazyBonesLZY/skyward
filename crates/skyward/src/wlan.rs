@@ -166,6 +166,11 @@ impl Worker {
         self.worker.fd()
     }
 
+    /// Whether the WLAN thread has exited (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
+    }
+
     /// What the thread told since the last call.
     pub fn told(&self) -> Said {
         let mut said = Said::default();
@@ -271,7 +276,10 @@ impl Station {
             let timeout = self.next().map_or(-1, |at| at.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32);
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
                 let e = std::io::Error::last_os_error();
-                assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "poll the WLAN thread's inputs: {e}");
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    self.lost(anyhow::Error::new(e).context("poll the WLAN thread's inputs"));
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
             for message in asked.take() {
                 match message {
@@ -454,14 +462,19 @@ impl Station {
     }
 
     fn read_scan(&mut self) -> Result<()> {
+        const MAX_SCAN_PAGES: usize = 64;
         let r = self.running.as_mut().expect("scan results come from a supplicant running");
         let mut found = Vec::new();
-        let mut first = 0;
-        loop {
+        let mut first = 0u32;
+        for _ in 0..MAX_SCAN_PAGES {
             let page = supplicant::bss_list(&r.control.ask(&supplicant::bss_command(first))?)?;
             let Some(last) = page.last() else { break };
-            first = last.id + 1;
+            let next = last.id.checked_add(1);
             found.extend(page);
+            match next {
+                Some(n) if n > first => first = n,
+                _ => break,
+            }
         }
         self.state.networks = wlan::networks(&found);
         r.found = found;
@@ -717,8 +730,10 @@ impl Station {
         let Some(r) = &mut self.running else { return };
         if let Some(c) = r.counted {
             let secs = now.duration_since(c.at).as_secs_f64();
-            let rate = |total: u64, before: u64| (total.saturating_sub(before) as f64 / secs).round() as u64;
-            self.tell.tell(Report::Traffic(Traffic { rx: rate(rx, c.rx), tx: rate(tx, c.tx) }));
+            if secs > 0.0 {
+                let rate = |total: u64, before: u64| (total.saturating_sub(before) as f64 / secs).round() as u64;
+                self.tell.tell(Report::Traffic(Traffic { rx: rate(rx, c.rx), tx: rate(tx, c.tx) }));
+            }
         }
         r.counted = Some(Counted { at: now, rx, tx });
     }
@@ -883,12 +898,13 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         // Opportunistically include platform QMI/MHI helper .ko modules before
         // cnss2 when present on the device's module partitions.
         if !stage2.is_empty() {
-            let insert_at = stage1.len().saturating_sub(1);
+            let mut insert_at = stage1.len().saturating_sub(1);
             for helper in CNSS_OPTIONAL_HELPERS {
                 let already = stage1.iter().chain(&stage2).any(|m| m == helper);
                 let exists = modules.iter().any(|d| d.join(format!("{helper}.ko")).is_file() || d.join(format!("{}.ko", helper.replace('-', "_"))).is_file());
                 if !already && exists {
                     stage1.insert(insert_at, helper.to_string());
+                    insert_at += 1;
                 }
             }
         }

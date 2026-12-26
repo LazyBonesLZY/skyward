@@ -114,16 +114,19 @@ impl Haptics {
         // Timed from now: a thread may wait a while before it first runs.
         let until = Instant::now() + length;
         let playing = self.playing.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(until.saturating_duration_since(Instant::now()));
-            let mut playing = playing.lock().expect("no thread panics while it holds the click playing");
-            if *playing == Some(this) {
-                *playing = None;
-                if let Err(e) = erase(&dev, this.0) {
-                    eprintln!("take away the click: {e}");
+        std::thread::Builder::new()
+            .name("haptics-erase".into())
+            .spawn(move || {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                let mut playing = playing.lock().expect("no thread panics while it holds the click playing");
+                if *playing == Some(this) {
+                    *playing = None;
+                    if let Err(e) = erase(&dev, this.0) {
+                        eprintln!("take away the click: {e}");
+                    }
                 }
-            }
-        });
+            })
+            .context("schedule haptics click cleanup")?;
         Ok(length)
     }
 }
@@ -246,9 +249,11 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
         replay: libc::ff_replay { length: 0, delay: 0 },
         u: [0; 4],
     };
-    // The union holds the periodic effect; it is exactly as large.
-    const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() == std::mem::size_of::<[u64; 4]>());
-    effect.u = unsafe { std::mem::transmute::<libc::ff_periodic_effect, [u64; 4]>(periodic) };
+    // The union is zero-initialized; write the struct directly so any padding
+    // bytes in ff_periodic_effect stay zero rather than being read as u64s.
+    const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() <= std::mem::size_of::<[u64; 4]>());
+    const _: () = assert!(std::mem::align_of::<libc::ff_periodic_effect>() <= std::mem::align_of::<[u64; 4]>());
+    unsafe { effect.u.as_mut_ptr().cast::<libc::ff_periodic_effect>().write(periodic) };
     upload_effect(dev, &mut effect)?;
     let length = match click {
         Click::Constant(ms) => Duration::from_millis(u64::from(*ms)),

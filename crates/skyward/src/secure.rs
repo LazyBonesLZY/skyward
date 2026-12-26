@@ -108,9 +108,16 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
             .with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     }
     let driver = Path::new(HARDWARE_DRIVER);
-    if !driver.exists() {
-        std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
-            .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
+    if fs::read_link(driver).ok().as_deref() != Some(Path::new(HARDWARE_DRIVER_NODE)) {
+        if let Ok(meta) = driver.symlink_metadata()
+            && meta.file_type().is_symlink()
+        {
+            fs::remove_file(driver).with_context(|| format!("remove stale {HARDWARE_DRIVER} symlink"))?;
+        }
+        if driver.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
+                .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
+        }
     }
     // The system's own init opens the driver to every program, as it does
     // /dev/binder; a recovery's, which uses none of it, leaves it root's

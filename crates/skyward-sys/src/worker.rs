@@ -132,12 +132,13 @@ impl<E> Worker<E> {
 
 impl<E> Drop for Worker<E> {
     /// Whoever holds the worker lets it go once its work has ended, or
-    /// has been told to.
+    /// has been told to. Never panics on a crashed worker thread so a drop
+    /// cannot crash recovery or double-panic abort during unwind.
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
-            panic!("the {} thread panicked", self.name);
+            let _ = crate::kmsg(&format!("the {} thread panicked", self.name));
         }
     }
 }
@@ -230,5 +231,19 @@ mod tests {
         assert_eq!(heard.len(), many as usize);
         assert!(heard.iter().copied().eq(0..many));
         assert!(!readable(told.fd(), Duration::ZERO));
+    }
+
+    #[test]
+    fn dropping_a_panicked_worker_does_not_panic_and_marks_ended() {
+        let worker = Worker::<u8>::start("panics", |_tell| {
+            panic!("intentional test panic");
+        })
+        .unwrap();
+        while !worker.ended() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(worker.ended());
+        assert!(worker.events().is_empty());
+        drop(worker);
     }
 }

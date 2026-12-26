@@ -288,7 +288,7 @@ impl Worker {
                 End::Refused(why) => format!("backup refused: {why}"),
                 End::Failed(why) => format!("backup failed: {why}"),
             };
-            skyward_sys::kmsg(&said).expect("the kernel log takes a line");
+            let _ = skyward_sys::kmsg(&said);
             tell(Event::Ended(end));
         })?;
         Ok(Worker { cancel, worker })
@@ -302,6 +302,11 @@ impl Worker {
     /// The events since the last call.
     pub fn events(&self) -> Vec<Event> {
         self.worker.events()
+    }
+
+    /// Whether the worker thread has terminated (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
     }
 
     /// Ask the work to stop; it does between two chunks, and a restore
@@ -371,10 +376,21 @@ fn copy(from: &mut impl Read, to: &mut impl Write, len: u64, cancel: &AtomicBool
 }
 
 /// The reference of the key the data partition's own folders are encrypted
-/// with, in hex.
-fn data_key() -> Result<String> {
-    let bytes = fs::read(DATA_KEY).with_context(|| format!("read {DATA_KEY}"))?;
-    Ok(hex::encode(bytes))
+/// with, in hex; `None` when `/data` is unencrypted (`NotFound`).
+fn data_key() -> Result<Option<String>> {
+    data_key_from(Path::new(DATA_KEY))
+}
+
+fn data_key_from(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(hex::encode(bytes))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn data_key_differs(backed_up: Option<&str>, current: Option<&str>) -> bool {
+    backed_up != current
 }
 
 /// The bytes free where `path` is, or would be made.
@@ -418,12 +434,15 @@ fn backup(t: BackupTask, extra_fstab: &[ExtraFstabPart], tell: &dyn Fn(Event), c
     if system || extra_fstab.iter().any(|p| p.logical) {
         no_update()?;
     }
+    let needs_boot = boot || extra_fstab.iter().any(|p| !p.logical && !p.is_userdata && BOOT.contains(&p.name.as_str()));
+    if needs_boot {
+        skyward_systems::install::ensure_installed()?;
+    }
     let skipped = data_skipped(&t.skipped, FORMAT);
     let storage_skipped = storage_skipped();
     let mut plan: Vec<(Part, String, Source, u64)> = Vec::new();
     let mut needed = 0;
     if boot {
-        skyward_systems::install::ensure_installed()?;
         for name in BOOT {
             let device = partition(&format!("{name}{}", slot.suffix()));
             if device.exists() {
@@ -549,7 +568,8 @@ fn backup(t: BackupTask, extra_fstab: &[ExtraFstabPart], tell: &dyn Fn(Event), c
                 check(&folder, &item.stored, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
             }
         }
-        let data_key = if data { Some(data_key()?) } else { None };
+        let has_data = plan.iter().any(|(part, _, _, _)| *part == Part::Data);
+        let data_key = if has_data { data_key()? } else { None };
         let manifest = Manifest {
             format: Manifest::layout(&items),
             device: t.device.clone(),
@@ -669,7 +689,7 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
         }
     }
     let afresh = match items.iter().any(|i| i.part == Part::Data) {
-        true => manifest.data_key.as_deref() != Some(data_key()?.as_str()),
+        true => data_key_differs(manifest.data_key.as_deref(), data_key()?.as_deref()),
         false => false,
     };
     tell(Event::Plan(items.iter().map(|i| (i.name.clone(), i.stored.size)).collect()));
@@ -847,9 +867,21 @@ fn empty_apps_folders(storage: &Path) -> Result<()> {
 
 /// The partition a part of a backup goes back to.
 fn target(item: &Item, slot: Slot) -> PathBuf {
-    match item.part {
-        Part::Efs => partition(&item.name),
-        _ => partition(&format!("{}{}", item.name, slot.suffix())),
+    resolve_target(Path::new(BY_NAME), item.part, &item.name, slot)
+}
+
+fn resolve_target(by_name: &Path, part: Part, name: &str, slot: Slot) -> PathBuf {
+    match part {
+        Part::Efs => {
+            let direct = by_name.join(name);
+            if direct.exists() {
+                direct
+            } else {
+                let slotted = by_name.join(format!("{name}{}", slot.suffix()));
+                if slotted.exists() { slotted } else { direct }
+            }
+        }
+        _ => by_name.join(format!("{name}{}", slot.suffix())),
     }
 }
 
@@ -1111,5 +1143,29 @@ mod tests {
             assert_eq!(user_of(Path::new(rel)), user, "{rel}");
         }
         assert_eq!((release("17"), release("8.1.0"), release("Baklava")), (Some(17), Some(8), None));
+    }
+
+    #[test]
+    fn data_key_handles_unencrypted_data_and_target_resolves_slotted_fstab_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ref_path = dir.path().join("ref");
+        assert_eq!(data_key_from(&ref_path).unwrap(), None);
+        fs::write(&ref_path, [0xde, 0xad, 0xbe, 0xef]).unwrap();
+        assert_eq!(data_key_from(&ref_path).unwrap().as_deref(), Some("deadbeef"));
+
+        assert!(!data_key_differs(None, None));
+        assert!(!data_key_differs(Some("abc"), Some("abc")));
+        assert!(data_key_differs(Some("abc"), Some("def")));
+        assert!(data_key_differs(None, Some("abc")));
+        assert!(data_key_differs(Some("abc"), None));
+
+        let by_name = dir.path().join("by-name");
+        fs::create_dir_all(&by_name).unwrap();
+        fs::write(by_name.join("modemst1"), []).unwrap();
+        fs::write(by_name.join("dsp_b"), []).unwrap();
+        fs::write(by_name.join("boot_b"), []).unwrap();
+        assert_eq!(resolve_target(&by_name, Part::Efs, "modemst1", Slot::B), by_name.join("modemst1"));
+        assert_eq!(resolve_target(&by_name, Part::Efs, "dsp", Slot::B), by_name.join("dsp_b"));
+        assert_eq!(resolve_target(&by_name, Part::Boot, "boot", Slot::B), by_name.join("boot_b"));
     }
 }

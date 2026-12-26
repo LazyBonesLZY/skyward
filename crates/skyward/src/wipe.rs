@@ -10,7 +10,8 @@ use skyward_sys::bcb::{self, Keeps};
 use skyward_sys::worker::Worker;
 use skyward_vab::Hold;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -262,11 +263,43 @@ impl Plan {
         }
         tell(Event::At(Step::Metadata));
         remake(&self.metadata, &made_as(&self.metadata)).map_err(failed(Step::Metadata))?;
+        if let Err(e) = ensure_metadata_mounted_ro() {
+            let _ = skyward_sys::kmsg(&format!("remount {METADATA} after format: {e:#}"));
+        }
         if !keep_memtag_mode {
             bcb::forget_memtag_mode(&bcb::misc()).map_err(failed(Step::Metadata))?;
         }
         Ok(())
     }
+}
+
+/// Ensure `/metadata` is mounted, `skyward_sys::RUN` exists with `0o755`, and
+/// `/metadata` is left mounted read-only as recovery expects.
+pub fn ensure_metadata_mounted_ro() -> Result<()> {
+    let at = Path::new(METADATA);
+    let freshly_mounted = if !mount::is_mount_point(at)? {
+        skyward_block::fstab::mount("metadata").context("remount /metadata")?;
+        true
+    } else {
+        false
+    };
+    let run = Path::new(skyward_sys::RUN);
+    if !run.is_dir() {
+        if !freshly_mounted {
+            mount::remount_writable(at, true).context("make /metadata writable for run directory")?;
+        }
+        let made = (|| -> Result<()> {
+            fs::create_dir_all(run).with_context(|| format!("make {}", run.display()))?;
+            fs::set_permissions(run, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("open {} to the recovery's other users", run.display()))
+        })();
+        let ro = mount::remount_writable(at, false).context("remount /metadata read-only");
+        made?;
+        ro?;
+    } else if freshly_mounted {
+        mount::remount_writable(at, false).context("remount /metadata read-only")?;
+    }
+    Ok(())
 }
 
 /// Parts erased on their own: what the data partition holds, each part as
@@ -491,7 +524,7 @@ impl Measurer {
             if let Err(e) = measured
                 && !e.is::<skyward_files::Cancelled>()
             {
-                skyward_sys::kmsg(&format!("the data partition was not measured through: {e:#}")).expect("the kernel log takes a line");
+                let _ = skyward_sys::kmsg(&format!("the data partition was not measured through: {e:#}"));
             }
         })?;
         Ok(Measurer { worker, stop })
@@ -562,7 +595,7 @@ fn used(at: &Path) -> Result<u64> {
     if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("measure {}", at.display()));
     }
-    Ok((stat.f_blocks - stat.f_bfree) * stat.f_frsize)
+    Ok(stat.f_blocks.saturating_sub(stat.f_bfree).saturating_mul(stat.f_frsize))
 }
 
 /// Where the data partition keeps each user's apps' data and shared
@@ -901,17 +934,33 @@ fn path_cstr(path: &Path) -> Result<CString> {
 /// keeps none.
 fn label(path: &Path) -> Result<Option<Vec<u8>>> {
     let (p, name) = (path_cstr(path)?, cstr(LABEL));
-    let mut buf = vec![0u8; 256];
-    let n = unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-    if n < 0 {
+    let mut cap = 256usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u8; cap];
+        let n = unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Ok(Some(buf));
+        }
         let e = std::io::Error::last_os_error();
         if matches!(e.raw_os_error(), Some(libc::ENODATA) | Some(libc::EOPNOTSUPP)) {
             return Ok(None);
         }
+        if e.raw_os_error() == Some(libc::ERANGE) {
+            let needed = unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            if needed < 0 {
+                let e = std::io::Error::last_os_error();
+                if matches!(e.raw_os_error(), Some(libc::ENODATA) | Some(libc::EOPNOTSUPP)) {
+                    return Ok(None);
+                }
+                return Err(e).with_context(|| format!("size the label of {}", path.display()));
+            }
+            cap = (needed as usize).max(cap.saturating_mul(2));
+            continue;
+        }
         return Err(e).with_context(|| format!("read the label of {}", path.display()));
     }
-    buf.truncate(n as usize);
-    Ok(Some(buf))
+    anyhow::bail!("label of {} grew repeatedly past {cap} bytes", path.display())
 }
 
 /// Give `path` the owner, permissions and label of `look`.
@@ -984,8 +1033,12 @@ fn read_logs(device: &Path, at: &Path) -> Result<Option<(Look, Vec<Log>)>> {
             if !(text.starts_with("last_") || text == "log") || !path.is_file() {
                 continue;
             }
-            let mut data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            data.truncate(LOG_KEPT);
+            let mut data = Vec::new();
+            File::open(&path)
+                .with_context(|| format!("open {}", path.display()))?
+                .take(LOG_KEPT as u64)
+                .read_to_end(&mut data)
+                .with_context(|| format!("read {}", path.display()))?;
             logs.push(Log { name: PathBuf::from(name), data, look: look(&path)? });
         }
         Ok(Some((look(&dir)?, logs)))
@@ -1045,6 +1098,11 @@ impl Eraser {
     /// The events since the last call.
     pub fn events(&self) -> Vec<Event> {
         self.worker.events()
+    }
+
+    /// Whether the worker thread has terminated (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
     }
 }
 

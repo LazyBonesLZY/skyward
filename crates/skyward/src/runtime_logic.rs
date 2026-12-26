@@ -1,0 +1,282 @@
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+
+//! Host-testable runtime policy and helper logic shared with the Android UI
+//! and recovery worker loop.
+
+use anyhow::{Context, Result};
+use skyward_vab::Slot;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{compiler_fence, Ordering};
+
+/// Where the recovery service keeps per-user Gatekeeper/Weaver throttle
+/// deadlines (`CLOCK_BOOTTIME` ms). Lives on devtmpfs so it is SELinux-writable
+/// in recovery and volatile across reboots.
+pub const HELD_OFF_DIR: &str = "/dev/skyward-held-off";
+
+/// Coarse locale selector matching [`skyward_ui::Lang::among`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextLocale {
+    Hans,
+    Hant,
+    En,
+}
+
+/// Update `was_host` with `is_host` and report whether recovery should restore
+/// its peripheral MTP/ADB gadget binding (only on a `true -> false` edge when
+/// neither fastbootd nor sideload/rescue owns USB).
+pub fn should_restore_usb_gadget(was_host: &mut bool, is_host: bool, fastboot: bool, sideloading: bool) -> bool {
+    let dropped_to_peripheral = *was_host && !is_host;
+    *was_host = is_host;
+    dropped_to_peripheral && !fastboot && !sideloading
+}
+
+/// Snapshot of active background workers that touch storage, `/metadata`, or
+/// boot partitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveWorkers {
+    pub installer: bool,
+    pub eraser: bool,
+    pub backuper: bool,
+    pub part_worker: bool,
+    pub file_worker: bool,
+    pub relabeler: bool,
+    pub merger: bool,
+    pub ksu_worker: bool,
+    pub downloader: bool,
+    pub skyward_updater: bool,
+    pub systems_busy: bool,
+}
+
+impl ActiveWorkers {
+    /// Returns `true` if any in-process worker could hold files on `/data`,
+    /// `/metadata`, or write boot/dynamic partitions.
+    pub fn any_storage_busy(self) -> bool {
+        self.installer
+            || self.eraser
+            || self.backuper
+            || self.part_worker
+            || self.file_worker
+            || self.relabeler
+            || self.merger
+            || self.ksu_worker
+            || self.downloader
+            || self.skyward_updater
+            || self.systems_busy
+    }
+}
+
+/// Per-slot outcome produced by background auto-KernelSU patching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoKsuSlotResult {
+    AlreadyInstalled { partition: String },
+    Patched { partition: String, lkm: String },
+    Failed { slot: Slot, err: String },
+}
+
+/// Select deduplicated target slots for auto-KernelSU patching, returning an
+/// empty list when disabled or when the built-in LKM bundle is absent.
+pub fn select_auto_ksu_slots(enabled: bool, builtin_ready: bool, candidates: &[Slot]) -> Vec<Slot> {
+    if !enabled || !builtin_ready {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &slot in candidates {
+        if !out.contains(&slot) {
+            out.push(slot);
+        }
+    }
+    out
+}
+
+/// Format an aggregated, localized `auto_ksu_note` covering every slot patched
+/// during an install so multi-slot flashes never lose earlier outcomes.
+pub fn format_auto_ksu_note(locale: TextLocale, results: &[AutoKsuSlotResult]) -> Option<String> {
+    if results.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = results
+        .iter()
+        .map(|r| match r {
+            AutoKsuSlotResult::AlreadyInstalled { partition } => match locale {
+                TextLocale::Hans | TextLocale::Hant => format!("{partition} 已含 KernelSU"),
+                TextLocale::En => format!("{partition} already has KernelSU"),
+            },
+            AutoKsuSlotResult::Patched { partition, lkm } => match locale {
+                TextLocale::Hans => format!("已自动修补 {partition} ({lkm})"),
+                TextLocale::Hant => format!("已自動修補 {partition} ({lkm})"),
+                TextLocale::En => format!("Auto-patched {partition} ({lkm})"),
+            },
+            AutoKsuSlotResult::Failed { slot, err } => {
+                let label = format!("boot{}", slot.suffix());
+                match locale {
+                    TextLocale::Hans => format!("{label} 自动修补失败: {err}"),
+                    TextLocale::Hant => format!("{label} 自動修補失敗: {err}"),
+                    TextLocale::En => format!("{label} auto-patch failed: {err}"),
+                }
+            }
+        })
+        .collect();
+    Some(parts.join(" · "))
+}
+
+/// Compute the `poll(2)` timeout in milliseconds, clamping in `u64`/`u128`
+/// before casting to `i32` so distant deadlines can never wrap negative.
+pub fn poll_timeout_ms(ahead: bool, shown: bool, app_deadline: Option<u64>, now: u64, rest_left_ms: Option<u128>) -> i32 {
+    if ahead {
+        return 0;
+    }
+    let floor = if shown { 0 } else { 1 };
+    let until_due = app_deadline.map(|d| d.saturating_sub(now).min(1000) as i32);
+    let rest_left = rest_left_ms.map(|ms| ms.min(1000) as i32);
+    until_due.into_iter().chain(rest_left).min().map_or(1000, |t| t.clamp(floor, 1000))
+}
+
+/// Overwrite sensitive credential bytes in place using volatile stores.
+pub fn zeroize(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn held_off_file(dir: &Path, user: u32) -> PathBuf {
+    dir.join(user.to_string())
+}
+
+/// Persist `until` (`CLOCK_BOOTTIME` ms) atomically under `dir`.
+pub fn hold_off_in(dir: &Path, user: u32, until: u64) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    let (file, writing) = (held_off_file(dir, user), held_off_file(dir, user).with_extension("new"));
+    fs::write(&writing, until.to_string()).with_context(|| format!("write {}", writing.display()))?;
+    fs::rename(&writing, &file).with_context(|| format!("move {} over {}", writing.display(), file.display()))
+}
+
+/// Read remaining throttle milliseconds for `user` under `dir` relative to
+/// `now_ms`. Trims whitespace and clears corrupt files instead of failing UI.
+pub fn held_off_in(dir: &Path, user: u32, now_ms: u64) -> Result<Option<u64>> {
+    let file = held_off_file(dir, user);
+    let kept = match fs::read_to_string(&file) {
+        Ok(kept) => kept,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    let Ok(until) = kept.trim().parse::<u64>() else {
+        let _ = skyward_sys::kmsg(&format!("clearing corrupt throttle file {} ({kept:?})", file.display()));
+        let _ = fs::remove_file(&file);
+        return Ok(None);
+    };
+    Ok(until.checked_sub(now_ms).filter(|left| *left > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otg_host_to_peripheral_edge_restores_gadget_only_on_exit_in_recovery() {
+        let mut was_host = false;
+        assert!(!should_restore_usb_gadget(&mut was_host, false, false, false));
+        // Entering host mode does not trigger peripheral restore.
+        assert!(!should_restore_usb_gadget(&mut was_host, true, false, false));
+        assert!(was_host);
+        // Staying in host mode does not trigger restore.
+        assert!(!should_restore_usb_gadget(&mut was_host, true, false, false));
+        // Unplugging (true -> false) triggers restore in normal recovery.
+        assert!(should_restore_usb_gadget(&mut was_host, false, false, false));
+        assert!(!was_host);
+        // Subsequent peripheral ticks do not re-trigger.
+        assert!(!should_restore_usb_gadget(&mut was_host, false, false, false));
+
+        // Fastboot and sideload suppress peripheral restore on host exit.
+        was_host = true;
+        assert!(!should_restore_usb_gadget(&mut was_host, false, true, false));
+        was_host = true;
+        assert!(!should_restore_usb_gadget(&mut was_host, false, false, true));
+    }
+
+    #[test]
+    fn busy_worker_guard_rejects_format_data_when_any_worker_is_active() {
+        let idle = ActiveWorkers::default();
+        assert!(!idle.any_storage_busy());
+        for active in [
+            ActiveWorkers { installer: true, ..idle },
+            ActiveWorkers { eraser: true, ..idle },
+            ActiveWorkers { backuper: true, ..idle },
+            ActiveWorkers { part_worker: true, ..idle },
+            ActiveWorkers { file_worker: true, ..idle },
+            ActiveWorkers { relabeler: true, ..idle },
+            ActiveWorkers { merger: true, ..idle },
+            ActiveWorkers { ksu_worker: true, ..idle },
+            ActiveWorkers { downloader: true, ..idle },
+            ActiveWorkers { skyward_updater: true, ..idle },
+            ActiveWorkers { systems_busy: true, ..idle },
+        ] {
+            assert!(active.any_storage_busy(), "{active:?} must block concurrent storage/format work");
+        }
+    }
+
+    #[test]
+    fn auto_ksu_selection_skips_when_disabled_or_lkm_missing_and_deduplicates_slots() {
+        assert!(select_auto_ksu_slots(false, true, &[Slot::A]).is_empty());
+        assert!(select_auto_ksu_slots(true, false, &[Slot::A, Slot::B]).is_empty());
+        assert_eq!(select_auto_ksu_slots(true, true, &[Slot::A, Slot::B, Slot::A]), vec![Slot::A, Slot::B]);
+    }
+
+    #[test]
+    fn multi_slot_auto_ksu_note_aggregates_all_slots_in_each_locale() {
+        assert_eq!(format_auto_ksu_note(TextLocale::En, &[]), None);
+        let results = vec![
+            AutoKsuSlotResult::Patched { partition: "boot_a".into(), lkm: "kernelsu.ko".into() },
+            AutoKsuSlotResult::AlreadyInstalled { partition: "boot_b".into() },
+        ];
+        let en = format_auto_ksu_note(TextLocale::En, &results).unwrap();
+        assert!(en.contains("boot_a") && en.contains("boot_b") && en.contains(" · "), "{en}");
+        let hans = format_auto_ksu_note(TextLocale::Hans, &results).unwrap();
+        assert!(hans.contains("已自动修补 boot_a") && hans.contains("boot_b 已含 KernelSU"), "{hans}");
+
+        let mixed = vec![
+            AutoKsuSlotResult::Failed { slot: Slot::A, err: "io error".into() },
+            AutoKsuSlotResult::Patched { partition: "boot_b".into(), lkm: "kernelsu.ko".into() },
+        ];
+        let hant = format_auto_ksu_note(TextLocale::Hant, &mixed).unwrap();
+        assert!(hant.contains("boot_a 自動修補失敗: io error") && hant.contains("已自動修補 boot_b"), "{hant}");
+    }
+
+    #[test]
+    fn poll_timeout_clamps_distant_u64_deadlines_without_wrapping_negative() {
+        let now = 10_000u64;
+        let far = now + i32::MAX as u64 + 5000;
+        assert_eq!(poll_timeout_ms(false, false, Some(far), now, None), 1000);
+        assert_eq!(poll_timeout_ms(false, true, Some(far), now, None), 1000);
+        assert_eq!(poll_timeout_ms(false, false, Some(now), now, None), 1);
+        assert_eq!(poll_timeout_ms(false, true, Some(now), now, None), 0);
+        assert_eq!(poll_timeout_ms(true, false, Some(far), now, None), 0);
+        assert_eq!(poll_timeout_ms(false, false, None, now, Some(u128::MAX)), 1000);
+        assert_eq!(poll_timeout_ms(false, false, None, now, Some(250)), 250);
+    }
+
+    #[test]
+    fn held_off_uses_devtmpfs_handles_whitespace_and_corruption_and_zeroizes() {
+        assert!(HELD_OFF_DIR.starts_with("/dev/"), "throttle file must live on devtmpfs");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(held_off_in(dir.path(), 0, 1000).unwrap(), None);
+
+        hold_off_in(dir.path(), 0, 5000).unwrap();
+        assert_eq!(held_off_in(dir.path(), 0, 1000).unwrap(), Some(4000));
+        assert_eq!(held_off_in(dir.path(), 0, 5000).unwrap(), None);
+        assert_eq!(held_off_in(dir.path(), 0, 6000).unwrap(), None);
+
+        fs::write(held_off_file(dir.path(), 10), " 9500\n").unwrap();
+        assert_eq!(held_off_in(dir.path(), 10, 9000).unwrap(), Some(500));
+
+        fs::write(held_off_file(dir.path(), 11), "corrupt\n").unwrap();
+        assert_eq!(held_off_in(dir.path(), 11, 9000).unwrap(), None);
+        assert!(!held_off_file(dir.path(), 11).exists());
+
+        let mut secret = b"pin-1234".to_vec();
+        zeroize(&mut secret);
+        assert_eq!(secret, vec![0u8; 8]);
+    }
+}

@@ -1,5 +1,9 @@
 use super::*;
 use crate::relabel;
+use crate::runtime_logic::{
+    format_auto_ksu_note, select_auto_ksu_slots, should_restore_usb_gadget, ActiveWorkers,
+    AutoKsuSlotResult, TextLocale,
+};
 use skyward_crypto::refused::Refused;
 use skyward_install::ksu::EnsureKsuOutcome;
 use skyward_net::download::Failure;
@@ -13,33 +17,76 @@ use skyward_ui::app::{
 use skyward_vab::Merge;
 use std::collections::VecDeque;
 
+pub(super) enum KsuOutcome {
+    Manual(Result<(String, String), String>),
+    Auto {
+        results: Vec<AutoKsuSlotResult>,
+        leave_after: bool,
+    },
+}
+
+fn text_locale(lang: Lang) -> TextLocale {
+    lang.among(TextLocale::Hans, TextLocale::Hant, TextLocale::En)
+}
+
+fn busy_work_message(lang: Lang) -> &'static str {
+    lang.among(
+        "当前有其他存储或刷入任务正在运行，请等待完成",
+        "目前有其他儲存或刷入任務正在執行，請等待完成",
+        "Another storage or flashing task is running; please wait",
+    )
+}
+
+fn fd_hung_up(fd: std::os::fd::RawFd) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
 impl Pages<'_> {
     pub(super) fn installer_told(&mut self, now: u64) -> Result<()> {
         use skyward_install::{Event as Told, Outcome};
-        let told = self.installer.as_ref().map(Installer::events).unwrap_or_default();
+        let mut told = self.installer.as_ref().map(Installer::events).unwrap_or_default();
+        if told.is_empty()
+            && self.installer.as_ref().is_some_and(|i| fd_hung_up(i.fd()))
+        {
+            // Re-check once in case a terminal event raced with pipe close.
+            told = self.installer.as_ref().map(Installer::events).unwrap_or_default();
+            if told.is_empty() {
+                let _ = skyward_sys::kmsg("installer worker terminated unexpectedly");
+                self.installer = None;
+                self.sideloading = false;
+                self.app.install(
+                    Told::Finished(Outcome::Failed(skyward_install::Failure::Error(
+                        "installer worker terminated unexpectedly".into(),
+                    ))),
+                    now,
+                );
+                if matches!(self.request.work, Work::Sideload { .. } | Work::Update(_) | Work::Rescue) {
+                    self.done_with_request()?;
+                }
+                return Ok(());
+            }
+        }
         for ev in told {
             let finished = matches!(ev, Told::Finished(_));
             let installed = matches!(ev, Told::Finished(Outcome::Installed { .. } | Outcome::Ran { .. }));
-            let auto_ksu_slots: Vec<skyward_vab::Slot> = if self.app.state.auto_install_ksu {
-                match &ev {
-                    Told::Finished(Outcome::Installed { slot, .. }) => vec![*slot],
-                    Told::Finished(Outcome::Ran { .. }) => {
-                        let target = read_slots().ok().map(|b| b.active).or(self.info.slot);
-                        target.into_iter().collect()
-                    }
-                    Told::Finished(Outcome::Flashed { partition, slots })
-                        if matches!(partition.as_str(), "init_boot" | "boot") =>
-                    {
-                        if slots.is_empty() {
-                            self.info.slot.into_iter().collect()
-                        } else {
-                            slots.clone()
-                        }
-                    }
-                    _ => Vec::new(),
+            let auto_ksu_candidates: Vec<skyward_vab::Slot> = match &ev {
+                Told::Finished(Outcome::Installed { slot, .. }) => vec![*slot],
+                Told::Finished(Outcome::Ran { .. }) => {
+                    let target = read_slots().ok().map(|b| b.active).or(self.info.slot);
+                    target.into_iter().collect()
                 }
-            } else {
-                Vec::new()
+                Told::Finished(Outcome::Flashed { partition, slots })
+                    if matches!(partition.as_str(), "init_boot" | "boot") =>
+                {
+                    if slots.is_empty() {
+                        self.info.slot.into_iter().collect()
+                    } else {
+                        slots.clone()
+                    }
+                }
+                _ => Vec::new(),
             };
             let wipe_after = matches!(ev, Told::Finished(Outcome::Installed { wipe: true, .. }));
             let script_cache = matches!(ev, Told::Finished(Outcome::Ran { wipe_cache: true, .. }));
@@ -62,34 +109,10 @@ impl Pages<'_> {
             }
             self.app.install(ev, now);
             if finished {
-                for target_slot in auto_ksu_slots {
-                    match skyward_install::ksu::ensure_builtin_ksu_on_slot(
-                        Path::new(skyward_block::BY_NAME),
-                        target_slot,
-                    ) {
-                        Ok(EnsureKsuOutcome::AlreadyInstalled { partition }) => {
-                            let msg = format!("{partition} 已安装 KernelSU，跳过重复修补");
-                            let _ = skyward_sys::kmsg(&msg);
-                            self.app.state.auto_ksu_note = Some(format!("{partition} 已含 KernelSU"));
-                            self.app.report(&msg, now);
-                        }
-                        Ok(EnsureKsuOutcome::Patched { partition, lkm }) => {
-                            let msg = format!("已使用内置 6.6 模块 ({lkm}) 自动修补 {partition}");
-                            let _ = skyward_sys::kmsg(&msg);
-                            self.app.state.auto_ksu_note = Some(format!("已自动修补 {partition} ({lkm})"));
-                            self.app.report(&msg, now);
-                        }
-                        Err(e) => {
-                            let msg = format!("自动修补 KernelSU 失败: {e:#}");
-                            let _ = skyward_sys::kmsg(&msg);
-                            self.app.state.auto_ksu_note = Some(format!("KernelSU 自动修补失败: {e}"));
-                            self.app.report(&msg, now);
-                        }
-                    }
-                }
-                refresh_dynamic_ui_state(&mut self.app, self.info.slot);
                 self.installer = None;
                 self.sideloading = false;
+                refresh_ksu_meta(&mut self.app);
+                refresh_fstab_ui_state(&mut self.app, self.info.slot);
                 if matches!(self.request.work, Work::Sideload { .. } | Work::Update(_) | Work::Rescue) {
                     self.done_with_request()?;
                 }
@@ -101,16 +124,79 @@ impl Pages<'_> {
                 if cache_after && !self.app.state.cache_partition {
                     skyward_sys::kmsg("the install asked for the cache partition to be erased, and the phone has none")?;
                 }
-                if wipe_after {
-                    ensure!(self.eraser.is_none(), "erasing is under way already");
-                    self.eraser = Some(factory_reset(&mut self.app, false, false, None)?);
-                    self.erase_leaves = leaves;
-                } else if cache_after && self.app.state.cache_partition {
-                    ensure!(self.eraser.is_none(), "erasing is under way already");
-                    self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, false, None, false)?);
-                    self.erase_leaves = leaves;
-                } else if leaves {
-                    self.leave_at = Some(now + LEAVE_AFTER_MS);
+                let auto_ksu_slots = select_auto_ksu_slots(
+                    self.app.state.auto_install_ksu,
+                    skyward_install::ksu::builtin_lkm_ready(),
+                    &auto_ksu_candidates,
+                );
+                let mut auto_ksu_started = false;
+                if !auto_ksu_slots.is_empty()
+                    && !wipe_after
+                    && !(cache_after && self.app.state.cache_partition)
+                    && self.rescue_leaves.is_none()
+                    && self.ksu_worker.is_none()
+                {
+                    let leave_after = leaves;
+                    self.app.state.auto_ksu_note = Some(
+                        self.app
+                            .state
+                            .lang
+                            .among(
+                                "正在后台自动修补 KernelSU…",
+                                "正在背景自動修補 KernelSU…",
+                                "Auto-patching KernelSU in background…",
+                            )
+                            .into(),
+                    );
+                    self.app.refresh();
+                    match skyward_sys::worker::Worker::start("ksu-auto", move |teller| {
+                        let mut results = Vec::new();
+                        if let Err(e) = skyward_systems::install::ensure_installed() {
+                            let why = format!("{e:#}");
+                            for slot in auto_ksu_slots {
+                                results.push(AutoKsuSlotResult::Failed { slot, err: why.clone() });
+                            }
+                        } else {
+                            let by_name = Path::new(skyward_block::BY_NAME);
+                            for slot in auto_ksu_slots {
+                                match skyward_install::ksu::ensure_builtin_ksu_on_slot(by_name, slot) {
+                                    Ok(EnsureKsuOutcome::AlreadyInstalled { partition }) => {
+                                        results.push(AutoKsuSlotResult::AlreadyInstalled { partition });
+                                    }
+                                    Ok(EnsureKsuOutcome::Patched { partition, lkm }) => {
+                                        results.push(AutoKsuSlotResult::Patched { partition, lkm });
+                                    }
+                                    Err(e) => {
+                                        results.push(AutoKsuSlotResult::Failed { slot, err: format!("{e:#}") });
+                                    }
+                                }
+                            }
+                        }
+                        teller.tell(KsuOutcome::Auto { results, leave_after });
+                    }) {
+                        Ok(w) => {
+                            self.ksu_worker = Some(w);
+                            auto_ksu_started = true;
+                        }
+                        Err(e) => {
+                            let _ = skyward_sys::kmsg(&format!("auto-KSU worker did not start: {e:#}"));
+                            self.app.state.auto_ksu_note = None;
+                        }
+                    }
+                }
+                if !auto_ksu_started {
+                    self.start_ksu_probe();
+                    if wipe_after {
+                        ensure!(self.eraser.is_none(), "erasing is under way already");
+                        self.eraser = Some(factory_reset(&mut self.app, false, false, None)?);
+                        self.erase_leaves = leaves;
+                    } else if cache_after && self.app.state.cache_partition {
+                        ensure!(self.eraser.is_none(), "erasing is under way already");
+                        self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, false, None, false)?);
+                        self.erase_leaves = leaves;
+                    } else if leaves {
+                        self.leave_at = Some(now + LEAVE_AFTER_MS);
+                    }
                 }
                 if let Some((target, again)) = self.rescue_leaves.take() {
                     if again {
@@ -174,11 +260,30 @@ impl Pages<'_> {
         if erased {
             self.eraser = None;
             self.metadata_remade()?;
+        } else if self.eraser.as_ref().is_some_and(Eraser::ended) {
+            let _ = skyward_sys::kmsg("eraser worker terminated unexpectedly");
+            self.eraser = None;
+            let stop = EraseStop::Failed(Part::Data, "eraser worker terminated unexpectedly".into());
+            if self.rescue_erasing {
+                if let Some(i) = self.installer.as_ref() {
+                    i.wiped(false);
+                }
+                self.app.rescue_wiped(Err(stop), now);
+                self.rescue_erasing = false;
+            } else {
+                self.app.erase_ended(Err(stop), now);
+            }
+            self.metadata_remade()?;
         }
         Ok(())
     }
 
     fn metadata_remade(&mut self) -> Result<()> {
+        if !self.fastboot
+            && let Err(e) = wipe::ensure_metadata_mounted_ro()
+        {
+            let _ = skyward_sys::kmsg(&format!("remount /metadata after format: {e:#}"));
+        }
         self.keeper.remade();
         let kept = settings::read_networks()?;
         if kept == Kept::Nothing {
@@ -206,6 +311,10 @@ impl Pages<'_> {
             self.worker = None;
             let folder = self.app.state.files.path.clone();
             list(&mut self.app, folder)?;
+        } else if self.worker.as_ref().is_some_and(filework::Worker::ended) {
+            let _ = skyward_sys::kmsg("file worker terminated unexpectedly");
+            self.worker = None;
+            self.app.file_job_ended(JobEnd::Failed("file worker terminated unexpectedly".into()), now);
         }
         Ok(())
     }
@@ -225,6 +334,10 @@ impl Pages<'_> {
         }
         if relabeled {
             self.relabeler = None;
+        } else if self.relabeler.as_ref().is_some_and(filework::Worker::ended) {
+            let _ = skyward_sys::kmsg("relabel worker terminated unexpectedly");
+            self.relabeler = None;
+            self.app.relabel_ended(JobEnd::Failed("relabel worker terminated unexpectedly".into()), now);
         }
     }
 
@@ -262,6 +375,11 @@ impl Pages<'_> {
         if parted {
             self.part_worker = None;
             self.metadata_remade()?;
+        } else if self.part_worker.as_ref().is_some_and(partwork::Worker::ended) {
+            let _ = skyward_sys::kmsg("partition worker terminated unexpectedly");
+            self.part_worker = None;
+            self.app.part_work_ended(Err(PartStop::Failed("partition worker terminated unexpectedly".into())), now);
+            self.metadata_remade()?;
         }
         Ok(())
     }
@@ -281,6 +399,10 @@ impl Pages<'_> {
         }
         if backed {
             self.backuper = None;
+        } else if self.backuper.as_ref().is_some_and(backup::Worker::ended) {
+            let _ = skyward_sys::kmsg("backup worker terminated unexpectedly");
+            self.backuper = None;
+            self.app.backup_ended(BackupEnd::Failed("backup worker terminated unexpectedly".into()), now);
         }
     }
 
@@ -386,6 +508,15 @@ impl Pages<'_> {
                 }
             }
         }
+        if self.systems_worker.as_ref().is_some_and(systems::Worker::ended) {
+            let _ = skyward_sys::kmsg("systems worker terminated unexpectedly");
+            self.systems_worker = None;
+            if self.switch_asked {
+                self.done_with_request()?;
+                self.switch_asked = false;
+            }
+            self.app.systems_work_failed("systems worker terminated unexpectedly", now);
+        }
         Ok(())
     }
 
@@ -406,6 +537,18 @@ impl Pages<'_> {
                 self.read_clock()?;
             }
         }
+        if self.wlan.as_ref().is_some_and(wlan::Worker::ended) {
+            let _ = skyward_sys::kmsg("WLAN worker terminated unexpectedly");
+            self.wlan = None;
+            if self.app.state.wlan.is_some() {
+                let failed = Wlan {
+                    power: WlanPower::Failed("WLAN worker terminated unexpectedly".into()),
+                    ..Default::default()
+                };
+                let effects = self.app.set_wlan(failed, now);
+                self.carry_out(effects, now)?;
+            }
+        }
         if let Some(worker) = &self.wlan {
             let named = self.app.state.saved.hidden();
             if named != self.named {
@@ -416,9 +559,31 @@ impl Pages<'_> {
         let wlan_on = self.app.state.wlan.as_ref().is_some_and(|w| w.power == WlanPower::On);
         if self.app.screen() == Screen::Wlan && wlan_on && self.scanned_at.elapsed() >= SCAN_EVERY {
             self.scanned_at = Instant::now();
-            wlan_worker(&self.wlan)?.send(wlan::Command::Scan);
+            if let Some(worker) = &self.wlan {
+                worker.send(wlan::Command::Scan);
+            }
         }
         Ok(())
+    }
+
+    fn active_workers(&self) -> ActiveWorkers {
+        ActiveWorkers {
+            installer: self.installer.is_some(),
+            eraser: self.eraser.is_some(),
+            backuper: self.backuper.is_some(),
+            part_worker: self.part_worker.is_some(),
+            file_worker: self.worker.is_some(),
+            relabeler: self.relabeler.is_some(),
+            merger: self.merger.is_some(),
+            ksu_worker: self.ksu_worker.is_some(),
+            downloader: self.downloader.is_some(),
+            skyward_updater: self.skyward_updater.is_some(),
+            systems_busy: self.systems_worker.as_ref().is_some_and(systems::Worker::busy),
+        }
+    }
+
+    pub(super) fn any_storage_work_busy(&self) -> bool {
+        self.active_workers().any_storage_busy()
     }
 
     pub(super) fn metadata_busy(&self) -> bool {
@@ -428,6 +593,7 @@ impl Pages<'_> {
             || self.eraser.is_some()
             || self.backuper.is_some()
             || self.part_worker.is_some()
+            || self.ksu_worker.is_some()
             || self.systems_worker.as_ref().is_some_and(systems::Worker::busy)
     }
 
@@ -492,6 +658,10 @@ impl Pages<'_> {
         }
         if checked {
             self.checker = None;
+        } else if self.checker.as_ref().is_some_and(updates::Worker::ended) {
+            let _ = skyward_sys::kmsg("update checker worker terminated unexpectedly");
+            self.checker = None;
+            self.app.update_checked(Err(Unanswered::Failed("update checker terminated unexpectedly".into())), Have::Nothing);
         }
         let told = self.downloader.as_ref().map(updates::Worker::events).unwrap_or_default();
         let mut fetched = false;
@@ -521,6 +691,11 @@ impl Pages<'_> {
         }
         if fetched {
             self.downloader = None;
+        } else if self.downloader.as_ref().is_some_and(updates::Worker::ended) {
+            let _ = skyward_sys::kmsg("download worker terminated unexpectedly");
+            self.downloader = None;
+            let have = self.app.state.newest().map(|r| have(&self.app, r)).unwrap_or(Have::Nothing);
+            self.app.download_ended(DownloadEnd::Failed(Failure::Other("download worker terminated unexpectedly".into())), have, now);
         }
         Ok(())
     }
@@ -536,6 +711,10 @@ impl Pages<'_> {
         }
         if asked {
             self.skyward_checker = None;
+        } else if self.skyward_checker.as_ref().is_some_and(updates::Worker::ended) {
+            let _ = skyward_sys::kmsg("Skyward update checker terminated unexpectedly");
+            self.skyward_checker = None;
+            self.app.skyward_checked(Err(Unanswered::Failed("update checker terminated unexpectedly".into())));
         }
         let told = self.skyward_updater.as_ref().map(updates::Worker::events).unwrap_or_default();
         let mut updated = false;
@@ -563,12 +742,34 @@ impl Pages<'_> {
         }
         if updated {
             self.skyward_updater = None;
+        } else if self.skyward_updater.as_ref().is_some_and(updates::Worker::ended) {
+            let _ = skyward_sys::kmsg("Skyward updater worker terminated unexpectedly");
+            self.skyward_updater = None;
+            self.app.skyward_ended(SkywardEnd::NotWritten("update worker terminated unexpectedly".into()), now);
         }
         Ok(())
     }
 
     pub(super) fn decrypt_told(&mut self, now: u64) -> Result<()> {
-        let Some(ended) = self.decryptor.as_ref().and_then(Decryptor::ended) else { return Ok(()) };
+        let Some(ended) = self.decryptor.as_ref().and_then(Decryptor::ended) else {
+            if self.decryptor.as_ref().is_some_and(Decryptor::worker_ended) {
+                let _ = skyward_sys::kmsg("decrypt worker terminated unexpectedly");
+                self.decryptor = None;
+                self.auto_decrypt_boot = false;
+                let why = "decrypt worker terminated unexpectedly".to_string();
+                if self.pending.take().is_some() {
+                    let failed = skyward_install::Outcome::Failed(skyward_install::Failure::Unreadable(why.clone()));
+                    self.app.install(skyward_install::Event::Finished(failed), now);
+                    self.done_with_request()?;
+                }
+                if matches!(self.app.state.data, Data::Locked { .. }) {
+                    self.app.unlock_failed(NotUnlocked::Failed(why), now);
+                } else {
+                    self.app.data_failed(why);
+                }
+            }
+            return Ok(());
+        };
         self.decryptor = None;
         let auto_boot = std::mem::take(&mut self.auto_decrypt_boot);
         match ended {
@@ -579,8 +780,8 @@ impl Pages<'_> {
                 self.closed = opening.closed;
                 show_closed(&mut self.app, &self.closed, now)?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
-                refresh_dynamic_ui_state(&mut self.app, self.info.slot);
-                if auto_boot && matches!(self.app.state.data, Data::Locked { .. }) {
+                refresh_fstab_ui_state(&mut self.app, self.info.slot);
+                if auto_boot && matches!(self.app.state.data, Data::Locked { .. }) && self.app.screen() == Screen::Home {
                     self.app.show_decrypt();
                 }
                 if self.app.state.data.storage_open() {
@@ -599,7 +800,7 @@ impl Pages<'_> {
             decrypt::Ended::Unlocked { still: Ok(still), .. } => {
                 self.closed = still;
                 show_closed(&mut self.app, &self.closed, now)?;
-                refresh_dynamic_ui_state(&mut self.app, self.info.slot);
+                refresh_fstab_ui_state(&mut self.app, self.info.slot);
                 if self.app.state.data.storage_open() {
                     self.reassert_mtp_adb(now)?;
                 }
@@ -611,7 +812,9 @@ impl Pages<'_> {
                     Refused::HoldingOff(None) => NotUnlocked::HeldOff(None),
                     Refused::HoldingOff(Some(wait)) => {
                         let until = at + wait.as_millis() as u64;
-                        decrypt::hold_off(user, until)?;
+                        if let Err(e) = decrypt::hold_off(user, until) {
+                            let _ = skyward_sys::kmsg(&format!("throttle timestamp not persisted: {e:#}"));
+                        }
                         NotUnlocked::HeldOff(Some(until.saturating_sub(decrypt::boottime_ms())))
                     }
                 };
@@ -674,7 +877,8 @@ impl Pages<'_> {
             None => Ok(()),
         };
         if let Err(e) = kept {
-            let why = match self.transfer.take().expect("only file transfer that runs fails").stop(!self.fastboot && !self.sideloading) {
+            let rests = !self.fastboot && !self.sideloading && !self.usb_host_active();
+            let why = match self.transfer.take().expect("only file transfer that runs fails").stop(rests) {
                 Err(cause) => cause,
                 Ok(()) => e,
             };
@@ -683,12 +887,33 @@ impl Pages<'_> {
         }
         Ok(())
     }
+
+    pub(super) fn check_usb_host_edge(&mut self) {
+        let is_host = self.usb_host_active();
+        if should_restore_usb_gadget(&mut self.was_usb_host, is_host, self.fastboot, self.sideloading) {
+            self.restore_peripheral_usb();
+        }
+    }
+
+    fn restore_peripheral_usb(&self) {
+        skyward_sys::usb::set_adb(self.app.state.adb);
+        skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
+        if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
+            let _ = skyward_sys::kmsg(&format!("USB gadget restore after OTG unplug: {e:#}"));
+        }
+    }
 }
 
 impl Pages<'_> {
     pub(super) fn take_in(&mut self, drive_told: Option<Option<UsbDrive>>, now: u64) -> Result<()> {
         let requests = match &self.control {
-            Some(c) => c.requests()?,
+            Some(c) => match c.requests() {
+                Ok(reqs) => reqs,
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("recovery control socket read failed: {e:#}"));
+                    Vec::new()
+                }
+            },
             None => Vec::new(),
         };
         let incoming = self
@@ -701,18 +926,7 @@ impl Pages<'_> {
         for came in incoming {
             let effects = match came {
                 Incoming::Arrived => self.app.arrive(),
-                Incoming::Drive(drive) => {
-                    let unplugged = drive.is_none();
-                    let fx = self.app.set_usb_drive(drive);
-                    if unplugged && !self.fastboot && !self.sideloading && !self.usb_host_active() {
-                        skyward_sys::usb::set_adb(self.app.state.adb);
-                        skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
-                        if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
-                            let _ = skyward_sys::kmsg(&format!("USB gadget restore after OTG unplug: {e:#}"));
-                        }
-                    }
-                    fx
-                }
+                Incoming::Drive(drive) => self.app.set_usb_drive(drive),
                 Incoming::Asked(asked) => {
                     skyward_sys::kmsg(&format!("asked on the recovery socket: {asked:?}"))?;
                     answer(asked, self.fastboot)
@@ -759,6 +973,17 @@ impl Pages<'_> {
         let cfg = self.cfg;
         match fx {
             Effect::Reboot(target) => {
+                if self.ksu_worker.is_some() {
+                    self.app.report(
+                        self.app.state.lang.among(
+                            "正在修补 KernelSU，请等待完成后再重启",
+                            "正在修補 KernelSU，請等待完成後再重啟",
+                            "Patching KernelSU; wait for it to finish before rebooting",
+                        ),
+                        now,
+                    );
+                    return Ok(Vec::new());
+                }
                 self.done_with_request()?;
                 power(target)?
             }
@@ -807,15 +1032,15 @@ impl Pages<'_> {
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
             Effect::ReadSlots => {
                 self.app.set_boot_slots(read_slots());
-                refresh_dynamic_ui_state(&mut self.app, self.info.slot);
+                self.start_ksu_probe();
             }
             Effect::SetSlot(slot) => {
                 self.app.slot_switched(set_slot(slot), now);
-                refresh_dynamic_ui_state(&mut self.app, self.info.slot);
+                refresh_fstab_ui_state(&mut self.app, self.info.slot);
             }
             Effect::ReadSystems => self.systems()?.send(systems::Task::Read),
             Effect::SwitchSystem(to) => {
-                if self.installer.is_some() {
+                if self.installer.is_some() || self.ksu_worker.is_some() {
                     self.app.systems_work_failed(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
                 } else {
                     skyward_sys::kmsg(&format!("switching to the {to:?} system, as the systems page asked"))?;
@@ -823,7 +1048,7 @@ impl Pages<'_> {
                 }
             }
             Effect::RemoveSystem => {
-                if self.installer.is_some() {
+                if self.installer.is_some() || self.ksu_worker.is_some() {
                     self.app.systems_work_failed(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
                 } else {
                     skyward_sys::kmsg("removing the second system, as the systems page asked")?;
@@ -856,7 +1081,7 @@ impl Pages<'_> {
             Effect::Backup { parts, place, compress, verify, name, note } => self.back_up(parts, place, compress, verify, (name, note), now)?,
             Effect::Restore { place, name, parts } => self.restore(place, &name, parts, now)?,
             Effect::FindBackups { storage, usb } => {
-                refresh_dynamic_ui_state(&mut self.app, self.info.slot);
+                refresh_fstab_ui_state(&mut self.app, self.info.slot);
                 find_backups(&mut self.app, storage, usb, now);
             }
             Effect::DeleteBackup { place, name } => {
@@ -1005,12 +1230,18 @@ impl Pages<'_> {
     }
 
     fn may_install(&mut self, now: u64) -> Result<bool> {
-        ensure!(self.installer.is_none(), "an installer is running already");
+        if self.any_storage_work_busy() {
+            self.app.report(busy_work_message(self.app.state.lang), now);
+            return Ok(false);
+        }
         withhold(&mut self.transfer, &mut self.app, now)
     }
 
     fn reset(&mut self, keep: Keep, systems: bool, now: u64) -> Result<()> {
-        ensure!(self.eraser.is_none(), "erasing is under way already");
+        if self.any_storage_work_busy() {
+            self.app.report(busy_work_message(self.app.state.lang), now);
+            return Ok(());
+        }
         if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(());
@@ -1058,7 +1289,10 @@ impl Pages<'_> {
     }
 
     fn wipe(&mut self, chosen: Vec<Wipe>, now: u64) -> Result<()> {
-        ensure!(self.eraser.is_none(), "erasing is under way already");
+        if self.any_storage_work_busy() {
+            self.app.report(busy_work_message(self.app.state.lang), now);
+            return Ok(());
+        }
         if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(());
@@ -1180,7 +1414,10 @@ impl Pages<'_> {
     }
 
     fn filesystem(&mut self, name: &str, action: FsAction, now: u64) -> Result<()> {
-        ensure!(self.eraser.is_none() && self.part_worker.is_none(), "work on partitions is under way already");
+        if self.any_storage_work_busy() {
+            self.app.report(busy_work_message(self.app.state.lang), now);
+            return Ok(());
+        }
         if name == DATA_PARTITION && self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(());
@@ -1205,9 +1442,12 @@ impl Pages<'_> {
     }
 
     fn back_up(&mut self, parts: [bool; 5], place: Place, compress: bool, verify: bool, called: (Option<String>, Option<String>), now: u64) -> Result<()> {
-        ensure!(self.backuper.is_none() && self.ksu_worker.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
+            return Ok(());
+        }
+        if self.any_storage_work_busy() {
+            self.app.report(busy_work_message(self.app.state.lang), now);
             return Ok(());
         }
         let into = backups_in(place);
@@ -1258,9 +1498,12 @@ impl Pages<'_> {
     }
 
     fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], now: u64) -> Result<()> {
-        ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
+            return Ok(());
+        }
+        if self.any_storage_work_busy() {
+            self.app.report(busy_work_message(self.app.state.lang), now);
             return Ok(());
         }
         let task = backup::RestoreTask {
@@ -1308,13 +1551,27 @@ impl Pages<'_> {
     }
 
     fn enter_recovery(&mut self) -> Result<()> {
-        skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
+        if self.app.state.file_transfer && self.transfer.is_none() {
+            match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
+                Ok(t) => self.transfer = Some(t),
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("file transfer did not start on entering recovery: {e:#}"));
+                }
+            }
+        }
+        skyward_sys::usb::set_adb(self.app.state.adb);
+        skyward_sys::usb::set_mtp(self.transfer.is_some() && self.app.state.file_transfer);
+        if !self.usb_host_active() {
+            skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
+        }
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-        crate::prepare(self.cfg, slot)?;
+        crate::prepare(self.cfg, slot, true)?;
         self.read_at = Instant::now();
         read_details(self.cfg, &mut self.info, &mut self.unread.details, &mut self.app)?;
         self.fastboot = false;
+        self.was_usb_host = self.usb_host_active();
         self.app.enter_recovery();
+        self.start_ksu_probe();
         self.refresh_merge(true)?;
         if let Some(w) = self.systems_worker.as_mut() {
             w.send(systems::Task::Resume);
@@ -1379,8 +1636,8 @@ impl Pages<'_> {
                 self.inputs.set_wake_gestures(double_tap);
             }
             RuntimeRequest::FormatData => {
-                if self.eraser.is_some() {
-                    self.app.report("正在执行擦除任务，请稍候", now);
+                if self.any_storage_work_busy() {
+                    self.app.report(busy_work_message(self.app.state.lang), now);
                     return Ok(());
                 }
                 if self.decryptor.is_some() {
@@ -1395,8 +1652,19 @@ impl Pages<'_> {
                 self.erase_leaves = false;
             }
             RuntimeRequest::InstallKsuLkm { slot_b } => {
-                if self.ksu_worker.is_some() || self.installer.is_some() {
-                    self.app.report("已有刷入或修补任务正在运行", now);
+                if self.any_storage_work_busy() || self.decryptor.is_some() {
+                    self.app.report(busy_work_message(self.app.state.lang), now);
+                    return Ok(());
+                }
+                if !skyward_install::ksu::builtin_lkm_ready() {
+                    self.app.report(
+                        self.app.state.lang.among(
+                            "未找到内置 KernelSU LKM 模块",
+                            "未找到內建 KernelSU LKM 模組",
+                            "Built-in KernelSU LKM bundle is not available",
+                        ),
+                        now,
+                    );
                     return Ok(());
                 }
                 let target_slot = if slot_b { skyward_vab::Slot::B } else { skyward_vab::Slot::A };
@@ -1405,15 +1673,23 @@ impl Pages<'_> {
                 } else {
                     self.app.state.ksu_part_a.clone()
                 };
-                self.app.report(&format!("正在使用内置 6.6 LKM 修补 {part_label}..."), now);
+                let starting = match text_locale(self.app.state.lang) {
+                    TextLocale::Hans => format!("正在使用内置 LKM 修补 {part_label}…"),
+                    TextLocale::Hant => format!("正在使用內建 LKM 修補 {part_label}…"),
+                    TextLocale::En => format!("Patching {part_label} with built-in LKM…"),
+                };
+                self.app.report(&starting, now);
                 self.ksu_worker = Some(skyward_sys::worker::Worker::start("ksu-lkm", move |teller| {
-                    let res = skyward_install::ksu::install_lkm_to_slot(
-                        Path::new(skyward_block::BY_NAME),
-                        target_slot,
-                        None,
-                    )
-                    .map_err(|e| format!("{e:#}"));
-                    teller.tell(res);
+                    let res = skyward_systems::install::ensure_installed()
+                        .and_then(|_| {
+                            skyward_install::ksu::install_lkm_to_slot(
+                                Path::new(skyward_block::BY_NAME),
+                                target_slot,
+                                None,
+                            )
+                        })
+                        .map_err(|e| format!("{e:#}"));
+                    teller.tell(KsuOutcome::Manual(res));
                 })?);
             }
         }
@@ -1422,23 +1698,98 @@ impl Pages<'_> {
 
     pub(super) fn ksu_told(&mut self, now: u64) -> Result<()> {
         let Some(done) = self.ksu_worker.as_ref().and_then(|w| w.events().pop()) else {
+            if self.ksu_worker.as_ref().is_some_and(skyward_sys::worker::Worker::ended) {
+                let _ = skyward_sys::kmsg("KernelSU worker terminated unexpectedly");
+                self.ksu_worker = None;
+                if !self.app.display_on() {
+                    self.app.wake(now);
+                    self.app.redraw();
+                }
+                self.app.report(
+                    self.app.state.lang.among(
+                        "KernelSU 修补线程异常退出",
+                        "KernelSU 修補執行緒異常退出",
+                        "KernelSU patch worker terminated unexpectedly",
+                    ),
+                    now,
+                );
+                self.start_ksu_probe();
+            }
             return Ok(());
         };
         self.ksu_worker = None;
+        if !self.app.display_on() {
+            self.app.wake(now);
+            self.app.redraw();
+        }
+        let locale = text_locale(self.app.state.lang);
         match done {
-            Ok((partition, lkm)) => {
-                let msg = format!("KernelSU ({lkm}) 已修补刷入 {partition}");
-                skyward_sys::kmsg(&msg)?;
+            KsuOutcome::Manual(Ok((partition, lkm))) => {
+                let msg = match locale {
+                    TextLocale::Hans => format!("KernelSU ({lkm}) 已修补刷入 {partition}"),
+                    TextLocale::Hant => format!("KernelSU ({lkm}) 已修補刷入 {partition}"),
+                    TextLocale::En => format!("KernelSU ({lkm}) patched into {partition}"),
+                };
+                let _ = skyward_sys::kmsg(&msg);
                 self.app.report(&msg, now);
             }
-            Err(why) => {
-                let msg = format!("KernelSU 修补失败: {why}");
-                skyward_sys::kmsg(&msg)?;
+            KsuOutcome::Manual(Err(why)) => {
+                let msg = match locale {
+                    TextLocale::Hans => format!("KernelSU 修补失败: {why}"),
+                    TextLocale::Hant => format!("KernelSU 修補失敗: {why}"),
+                    TextLocale::En => format!("KernelSU patch failed: {why}"),
+                };
+                let _ = skyward_sys::kmsg(&msg);
                 self.app.report(&msg, now);
+            }
+            KsuOutcome::Auto { results, leave_after } => {
+                if let Some(note) = format_auto_ksu_note(locale, &results) {
+                    let _ = skyward_sys::kmsg(&format!("auto KernelSU: {note}"));
+                    self.app.state.auto_ksu_note = Some(note.clone());
+                    self.app.report(&note, now);
+                } else {
+                    self.app.state.auto_ksu_note = None;
+                }
+                if leave_after {
+                    self.leave_at = Some(now + LEAVE_AFTER_MS);
+                }
             }
         }
-        refresh_dynamic_ui_state(&mut self.app, self.info.slot);
+        self.start_ksu_probe();
         Ok(())
+    }
+
+    pub(super) fn start_ksu_probe(&mut self) {
+        refresh_ksu_meta(&mut self.app);
+        if self.ksu_probe.is_some() || self.ksu_worker.is_some() {
+            return;
+        }
+        match skyward_sys::worker::Worker::start("ksu-probe", move |teller| {
+            let by_name = Path::new(skyward_block::BY_NAME);
+            let slot_a = skyward_install::ksu::inspect_slot_ksu(by_name, skyward_vab::Slot::A)
+                .ok()
+                .map(|st| st.installed);
+            let slot_b = skyward_install::ksu::inspect_slot_ksu(by_name, skyward_vab::Slot::B)
+                .ok()
+                .map(|st| st.installed);
+            teller.tell((slot_a, slot_b));
+        }) {
+            Ok(worker) => self.ksu_probe = Some(worker),
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("KSU slot probe did not start: {e:#}"));
+            }
+        }
+    }
+
+    pub(super) fn ksu_probe_told(&mut self) {
+        if let Some((slot_a, slot_b)) = self.ksu_probe.as_ref().and_then(|w| w.events().pop()) {
+            self.ksu_probe = None;
+            self.app.state.ksu_slot_a_installed = slot_a;
+            self.app.state.ksu_slot_b_installed = slot_b;
+            self.app.refresh();
+        } else if self.ksu_probe.as_ref().is_some_and(skyward_sys::worker::Worker::ended) {
+            self.ksu_probe = None;
+        }
     }
 
     fn adb(&mut self, on: bool, now: u64) -> Result<()> {
@@ -1456,7 +1807,7 @@ impl Pages<'_> {
     }
 }
 
-pub(super) fn refresh_dynamic_ui_state(app: &mut App, current_slot: Option<skyward_vab::Slot>) {
+pub(super) fn refresh_ksu_meta(app: &mut App) {
     app.state.ksu_builtin_ready = skyward_install::ksu::builtin_lkm_ready();
     app.state.ksu_detected_lkm = skyward_install::ksu::find_default_lkm()
         .map(|p| p.to_string_lossy().into_owned());
@@ -1467,13 +1818,9 @@ pub(super) fn refresh_dynamic_ui_state(app: &mut App, current_slot: Option<skywa
     if let Ok((name_b, _)) = skyward_install::ksu::select_target_partition(by_name, skyward_vab::Slot::B) {
         app.state.ksu_part_b = name_b;
     }
-    app.state.ksu_slot_a_installed = skyward_install::ksu::inspect_slot_ksu(by_name, skyward_vab::Slot::A)
-        .ok()
-        .map(|st| st.installed);
-    app.state.ksu_slot_b_installed = skyward_install::ksu::inspect_slot_ksu(by_name, skyward_vab::Slot::B)
-        .ok()
-        .map(|st| st.installed);
+}
 
+pub(super) fn refresh_fstab_ui_state(app: &mut App, current_slot: Option<skyward_vab::Slot>) {
     let logical_sizes: std::collections::BTreeMap<String, u64> = current_slot
         .and_then(|slot| skyward_vab::slot_sizes(slot).ok())
         .map(|v| v.into_iter().collect())

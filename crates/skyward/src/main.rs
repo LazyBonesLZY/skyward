@@ -32,6 +32,8 @@ mod relabel;
 #[cfg(any(target_os = "android", test))]
 mod reset;
 #[cfg(any(target_os = "android", test))]
+mod runtime_logic;
+#[cfg(any(target_os = "android", test))]
 mod apex_fs;
 #[cfg(target_os = "android")]
 mod secure;
@@ -698,17 +700,24 @@ fn setup_binderfs() -> Result<()> {
                 .with_context(|| format!("open {} to every program", node.display()))?;
         }
         let classic = Path::new("/dev").join(name);
-        if !classic.exists() {
-            std::os::unix::fs::symlink(&node, &classic)
-                .with_context(|| format!("point {} at {}", classic.display(), node.display()))?;
-            skyward_sys::kmsg(&format!("{} -> {}", classic.display(), node.display()))?;
+        if std::fs::read_link(&classic).ok().as_ref() != Some(&node) {
+            if let Ok(meta) = classic.symlink_metadata()
+                && meta.file_type().is_symlink()
+            {
+                std::fs::remove_file(&classic).with_context(|| format!("remove stale {} symlink", classic.display()))?;
+            }
+            if classic.symlink_metadata().is_err() {
+                std::os::unix::fs::symlink(&node, &classic)
+                    .with_context(|| format!("point {} at {}", classic.display(), node.display()))?;
+                skyward_sys::kmsg(&format!("{} -> {}", classic.display(), node.display()))?;
+            }
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "android")]
-fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>) -> Result<()> {
+fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>, start_usb: bool) -> Result<()> {
     let nodes = skyward_sys::ueventd::apply()?;
     skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes"))?;
     let props = skyward_info::installed_props(slot)?;
@@ -738,7 +747,6 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         boot_marble_adsp();
         let bg_cfg = cfg.clone();
         let _ = std::thread::Builder::new().name("marble-peripherals".into()).spawn(move || {
-            boot_marble_adsp();
             if !Path::new("/sys/module/qti_battery_charger_main").exists()
                 && let Err(e) = load_modules(&bg_cfg, &["qti_battery_charger_main".into()])
             {
@@ -746,8 +754,10 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
             }
             marble_motor(&bg_cfg);
             let _ = skyward_sys::ueventd::apply();
-            let result = start_marble_usb();
-            let _ = skyward_sys::kmsg(&format!("Marble USB after controller load: {result:#?}"));
+            if start_usb {
+                let result = start_marble_usb();
+                let _ = skyward_sys::kmsg(&format!("Marble USB after controller load: {result:#?}"));
+            }
         });
     }
     #[cfg(target_os = "android")]
@@ -760,20 +770,22 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
             }
         });
     }
-    match std::fs::read_link("/sys/bus/spi/devices/spi4.0/driver") {
-        Ok(target) => skyward_sys::kmsg(&format!("spi4.0 driver -> {}", target.display()))?,
-        Err(e) => skyward_sys::kmsg(&format!("spi4.0 has no driver: {e}"))?,
-    }
-    match std::fs::read_to_string("/sys/bus/spi/devices/spi4.0/modalias") {
-        Ok(m) => skyward_sys::kmsg(&format!("spi4.0 modalias: {}", m.trim()))?,
-        Err(e) => skyward_sys::kmsg(&format!("spi4.0 modalias not readable: {e}"))?,
-    }
-    match std::fs::read_dir("/sys/bus/spi/drivers/gtx8_spi") {
-        Ok(entries) => {
-            let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-            skyward_sys::kmsg(&format!("gtx8_spi driver holds: {}", names.join(", ")))?
+    if cfg.device.codename == "marble" {
+        match std::fs::read_link("/sys/bus/spi/devices/spi4.0/driver") {
+            Ok(target) => skyward_sys::kmsg(&format!("spi4.0 driver -> {}", target.display()))?,
+            Err(e) => skyward_sys::kmsg(&format!("spi4.0 has no driver: {e}"))?,
         }
-        Err(e) => skyward_sys::kmsg(&format!("gtx8_spi driver not there: {e}"))?,
+        match std::fs::read_to_string("/sys/bus/spi/devices/spi4.0/modalias") {
+            Ok(m) => skyward_sys::kmsg(&format!("spi4.0 modalias: {}", m.trim()))?,
+            Err(e) => skyward_sys::kmsg(&format!("spi4.0 modalias not readable: {e}"))?,
+        }
+        match std::fs::read_dir("/sys/bus/spi/drivers/gtx8_spi") {
+            Ok(entries) => {
+                let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                skyward_sys::kmsg(&format!("gtx8_spi driver holds: {}", names.join(", ")))?
+            }
+            Err(e) => skyward_sys::kmsg(&format!("gtx8_spi driver not there: {e}"))?,
+        }
     }
     if let Ok(dir) = std::fs::read_dir("/dev/input") {
         let names: Vec<String> = dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -1031,25 +1043,30 @@ fn recovery() -> Result<()> {
             Err(e) => skyward_sys::kmsg(&format!("performance & I/O boost incomplete: {e:#}"))?,
         }
         #[cfg(target_os = "android")]
-        let _ = std::thread::Builder::new().name("rtc-clock".into()).spawn(|| {
-            match skyward_sys::clock::set_from_rtc() {
-                Ok(ms) => { let _ = skyward_sys::kmsg(&format!("clock set to {} ms from the RTC and persist", ms)); }
-                Err(e) => { let _ = skyward_sys::kmsg(&format!("clock not set: {e:#}")); }
-            }
-        });
-        #[cfg(target_os = "android")]
         {
             use skyward_ui::app::Screen;
             let mut programs = cfg.services.clone();
+            let allow_usb_bind = !matches!(request.work, bcb::Work::Fastboot | bcb::Work::Sideload { .. } | bcb::Work::Rescue);
             if cfg.device.codename == "marble" && request.work == bcb::Work::Fastboot {
                 prepare_marble_fastboot(&cfg)?;
             } else if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
-                programs.extend(prepare(&cfg, booted_slot()?)?);
+                programs.extend(prepare(&cfg, booted_slot()?, allow_usb_bind)?);
             }
-            if cfg.device.codename != "marble" {
+            // Spawn RTC clock sync after prepare() so `persist` is already
+            // mounted RW by bring_up() rather than racing RO vs RW (`EBUSY`).
+            let _ = std::thread::Builder::new().name("rtc-clock".into()).spawn(|| {
+                match skyward_sys::clock::set_from_rtc() {
+                    Ok(ms) => { let _ = skyward_sys::kmsg(&format!("clock set to {} ms from the RTC and persist", ms)); }
+                    Err(e) => { let _ = skyward_sys::kmsg(&format!("clock not set: {e:#}")); }
+                }
+            });
+            if cfg.device.codename != "marble" && kept.adb() && allow_usb_bind {
                 let _ = skyward_sys::set_prop("sys.usb.ffs.ready", "1");
-                if let Err(e) = skyward_sys::set_prop("sys.usb.config", "adb") {
-                    skyward_sys::kmsg(&format!("the USB port was not asked for adb again: {e:#}"))?;
+                let rest = skyward_sys::usb::resting();
+                if rest != "none"
+                    && let Err(e) = skyward_sys::set_prop("sys.usb.config", rest)
+                {
+                    skyward_sys::kmsg(&format!("the USB port was not asked for {rest} again: {e:#}"))?;
                 }
             }
             let is_marble = cfg.device.codename == "marble";
@@ -1073,7 +1090,7 @@ fn recovery() -> Result<()> {
 }
 
 #[cfg(target_os = "android")]
-fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_config::Service>> {
+fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot, start_usb: bool) -> Result<Vec<skyward_config::Service>> {
     match skyward_vab::mount_partitions(slot) {
         Ok(mounts) => {
             for d in &mounts.damaged {
@@ -1085,7 +1102,7 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
             let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());
             let programs = steps.map(keys::programs).unwrap_or_default();
-            if let Err(e) = bring_up(cfg, slot, found) {
+            if let Err(e) = bring_up(cfg, slot, found, start_usb) {
                 skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?;
             }
             Ok(programs)
@@ -1101,10 +1118,11 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
                 boot_marble_adsp();
                 let bg_cfg = cfg.clone();
                 let _ = std::thread::Builder::new().name("marble-fallback-peripherals".into()).spawn(move || {
-                    boot_marble_adsp();
                     marble_motor(&bg_cfg);
                     let _ = skyward_sys::ueventd::apply();
-                    let _ = start_marble_usb();
+                    if start_usb {
+                        let _ = start_marble_usb();
+                    }
                 });
             }
             Ok(Vec::new())
@@ -1277,17 +1295,13 @@ fn usb_host_indicated(
     })
 }
 
-/// Returns `true` when Marble's Type-C / DWC3 controller is currently acting
-/// in USB OTG host role (either via UCSI role switch or an enumerated xHCI
-/// child device), in which case gadget rebinds must yield to host mode.
-#[cfg(target_os = "android")]
-pub(crate) fn marble_usb_in_host_mode() -> bool {
-    let platform = skyward_sys::prop("ro.boot.usb.dwc3_msm").unwrap_or_else(|| "a600000.ssusb".into());
-    let mode_path = Path::new("/sys/bus/platform/devices").join(platform).join("mode");
+#[cfg(any(target_os = "android", test))]
+fn read_usb_host_mode(sys: &Path, dwc3_platform: &str) -> bool {
+    let mode_path = sys.join("bus/platform/devices").join(dwc3_platform).join("mode");
     let dwc3_mode = std::fs::read_to_string(mode_path).ok();
 
     let mut usb_roles = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/usb_role") {
+    if let Ok(entries) = std::fs::read_dir(sys.join("class/usb_role")) {
         for e in entries.flatten() {
             if let Ok(role) = std::fs::read_to_string(e.path().join("role")) {
                 usb_roles.push(role);
@@ -1295,9 +1309,21 @@ pub(crate) fn marble_usb_in_host_mode() -> bool {
         }
     }
 
+    // Only treat `/sys/class/typec/portN/data_role` as active host mode when a
+    // Type-C partner (`portN-partner`) is actually attached; disconnected DRP
+    // ports can keep showing `[host] device`.
     let mut typec_roles = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/typec") {
+    let typec_dir = sys.join("class/typec");
+    if let Ok(entries) = std::fs::read_dir(&typec_dir) {
         for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("port") || name.contains('-') {
+                continue;
+            }
+            if !typec_dir.join(format!("{name}-partner")).exists() {
+                continue;
+            }
             if let Ok(role) = std::fs::read_to_string(e.path().join("data_role")) {
                 typec_roles.push(role);
             }
@@ -1305,7 +1331,7 @@ pub(crate) fn marble_usb_in_host_mode() -> bool {
     }
 
     let mut bus_entries = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
+    if let Ok(entries) = std::fs::read_dir(sys.join("bus/usb/devices")) {
         for e in entries.flatten() {
             bus_entries.push(e.file_name().to_string_lossy().into_owned());
         }
@@ -1315,6 +1341,15 @@ pub(crate) fn marble_usb_in_host_mode() -> bool {
     let typec_refs: Vec<&str> = typec_roles.iter().map(String::as_str).collect();
     let bus_refs: Vec<&str> = bus_entries.iter().map(String::as_str).collect();
     usb_host_indicated(dwc3_mode.as_deref(), &role_refs, &typec_refs, &bus_refs)
+}
+
+/// Returns `true` when Marble's Type-C / DWC3 controller is currently acting
+/// in USB OTG host role (either via UCSI role switch or an enumerated xHCI
+/// child device), in which case gadget rebinds must yield to host mode.
+#[cfg(target_os = "android")]
+pub(crate) fn marble_usb_in_host_mode() -> bool {
+    let platform = skyward_sys::prop("ro.boot.usb.dwc3_msm").unwrap_or_else(|| "a600000.ssusb".into());
+    read_usb_host_mode(Path::new("/sys"), &platform)
 }
 
 #[cfg(target_os = "android")]
@@ -1342,7 +1377,13 @@ fn wait_marble_udc(timeout: std::time::Duration, force_peripheral: bool) -> Resu
 #[cfg(target_os = "android")]
 fn start_marble_usb() -> Result<()> {
     let timeout = std::time::Duration::from_secs(5);
-    if skyward_sys::usb::resting() == "none" { return Ok(()); }
+    let resting = skyward_sys::usb::resting();
+    if resting == "none" {
+        return Ok(());
+    }
+    if matches!(skyward_sys::prop("sys.usb.config").as_deref(), Some("sideload" | "fastboot")) {
+        return Ok(());
+    }
     if marble_usb_in_host_mode() {
         skyward_sys::kmsg("Marble USB port is in OTG host role; skipping peripheral gadget bind")?;
         return Ok(());
@@ -1352,9 +1393,20 @@ fn start_marble_usb() -> Result<()> {
         skyward_sys::kmsg("Marble USB port entered OTG host role during UDC wait; leaving host active")?;
         return Ok(());
     }
+    if matches!(skyward_sys::prop("sys.usb.config").as_deref(), Some("sideload" | "fastboot")) {
+        return Ok(());
+    }
     let gadget = Path::new("/config/usb_gadget/g1");
     anyhow::ensure!(gadget.join("functions/ffs.adb").is_dir(), "init did not create the ADB function");
-    skyward_sys::usb::switch(skyward_sys::usb::resting(), timeout)?;
+    // Avoid bouncing USB if Pages::begin() already bound the resting gadget.
+    let resting = skyward_sys::usb::resting();
+    let already_bound = std::fs::read_to_string(gadget.join("UDC"))
+        .is_ok_and(|u| u.trim() == controller)
+        && skyward_sys::prop("sys.usb.state").as_deref() == Some(resting);
+    if already_bound {
+        return Ok(());
+    }
+    skyward_sys::usb::switch(resting, timeout)?;
     let binding = std::fs::read_to_string(gadget.join("UDC")).context("read the USB gadget's UDC binding")?;
     anyhow::ensure!(binding.trim() == controller, "USB gadget bound to {:?}, expected {controller}", binding.trim());
     Ok(())
@@ -1549,6 +1601,19 @@ mod marble_fastboot_tests {
 "], &[]));
         assert!(usb_host_indicated(None, &[], &["host"], &[]));
         assert!(usb_host_indicated(None, &[], &["host [device]"], &["usb1", "1-1", "1-1:1.0"]));
+    }
+
+    #[test]
+    fn typec_data_role_requires_partner_to_indicate_host_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path();
+        let port0 = sys.join("class/typec/port0");
+        std::fs::create_dir_all(&port0).unwrap();
+        std::fs::write(port0.join("data_role"), "[host] device\n").unwrap();
+        assert!(!read_usb_host_mode(sys, "a600000.ssusb"), "disconnected Type-C DRP port must not trigger host mode");
+
+        std::fs::create_dir_all(sys.join("class/typec/port0-partner")).unwrap();
+        assert!(read_usb_host_mode(sys, "a600000.ssusb"), "attached Type-C partner with [host] triggers host mode");
     }
 
     #[test]

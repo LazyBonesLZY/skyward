@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixListener;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where init says which descriptor holds the socket it made for the
 /// recovery service.
@@ -62,25 +62,74 @@ impl Control {
     }
 
     /// The requests waiting, in the order the programs connected.
+    /// Malformed, timed-out, or closed client connections are logged and
+    /// skipped so a bad peer cannot crash the recovery loop.
     pub fn requests(&self) -> Result<Vec<Request>> {
+        self.requests_with_timeout(READ_TIMEOUT)
+    }
+
+    fn requests_with_timeout(&self, timeout: Duration) -> Result<Vec<Request>> {
         let mut out = Vec::new();
         loop {
             let mut stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(out),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e).context("accept on the recovery socket"),
             };
             // Some systems hand on the listener's non-blocking mode.
-            stream.set_nonblocking(false).context("let the recovery socket's connection block")?;
-            let mut ready = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            match unsafe { libc::poll(&mut ready, 1, READ_TIMEOUT.as_millis() as i32) } {
-                n if n < 0 => return Err(io::Error::last_os_error()).context("wait on the recovery socket's connection"),
-                0 => bail!("a program connected to the recovery socket and sent nothing for {} ms", READ_TIMEOUT.as_millis()),
-                _ => {}
+            if let Err(e) = stream.set_nonblocking(false) {
+                let _ = crate::kmsg(&format!("recovery socket: failed to set blocking mode: {e}"));
+                continue;
+            }
+            let deadline = Instant::now() + timeout;
+            let ready = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let wait_ms = left.as_millis().min(i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let n = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    let _ = crate::kmsg(&format!("recovery socket: poll failed: {e}"));
+                    break false;
+                }
+                if n == 0 {
+                    let _ = crate::kmsg(&format!(
+                        "recovery socket: client sent nothing for {} ms, ignoring",
+                        timeout.as_millis()
+                    ));
+                    break false;
+                }
+                break true;
+            };
+            if !ready {
+                continue;
             }
             let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).context("read what was asked on the recovery socket")?;
-            out.push(Request::parse(byte[0])?);
+            match read_one_byte(&mut stream, &mut byte) {
+                Ok(()) => match Request::parse(byte[0]) {
+                    Ok(req) => out.push(req),
+                    Err(e) => {
+                        let _ = crate::kmsg(&format!("recovery socket: ignoring bad request: {e:#}"));
+                    }
+                },
+                Err(e) => {
+                    let _ = crate::kmsg(&format!("recovery socket: client read failed, ignoring: {e}"));
+                }
+            }
+        }
+    }
+}
+
+fn read_one_byte(stream: &mut impl Read, buf: &mut [u8; 1]) -> io::Result<()> {
+    loop {
+        match stream.read_exact(buf) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
 }
@@ -112,11 +161,23 @@ mod tests {
     }
 
     #[test]
-    fn a_byte_that_asks_for_nothing_is_an_error() {
-        let path = socket("nothing");
+    fn malformed_eof_and_timed_out_clients_are_skipped_without_failing() {
+        assert!(Request::parse(b'x').is_err());
+
+        let path = socket("resilient");
         let control = Control::over(UnixListener::bind(&path).unwrap()).unwrap();
+
+        // 1) Malformed byte
         UnixStream::connect(&path).unwrap().write_all(b"x").unwrap();
-        assert!(control.requests().is_err());
+        // 2) Immediate EOF (connect and drop without sending)
+        drop(UnixStream::connect(&path).unwrap());
+        // 3) Silent client that stays open past timeout
+        let _silent = UnixStream::connect(&path).unwrap();
+        // 4) Valid request queued behind the bad peers
+        UnixStream::connect(&path).unwrap().write_all(b"f").unwrap();
+
+        let got = control.requests_with_timeout(Duration::from_millis(40)).unwrap();
+        assert_eq!(got, vec![Request::Fastboot]);
         std::fs::remove_file(&path).unwrap();
     }
 }

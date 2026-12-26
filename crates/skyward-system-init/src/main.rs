@@ -74,6 +74,37 @@ fn uevent(text: &str) -> Result<(String, Option<String>, (u32, u32))> {
     Ok((field("DEVNAME=").context("no DEVNAME=")?, field("PARTNAME="), (number("MAJOR=")?, number("MINOR=")?)))
 }
 
+/// Scan `block_dir` (e.g. `/sys/class/block`) for the partition named `name`,
+/// ignoring transient disappearing entries or incomplete uevent files.
+fn find_partition_in(block_dir: &std::path::Path, name: &str) -> Result<Option<(u32, u32)>> {
+    let entries = match std::fs::read_dir(block_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", block_dir.display())),
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path().join("uevent");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let Ok((_, partname, dev)) = uevent(&text) else { continue };
+        if partname.as_deref() == Some(name) {
+            return Ok(Some(dev));
+        }
+    }
+    Ok(None)
+}
+
+/// Validate that a root area has at least one extent and holds payload bytes
+/// past its header, returning the payload length (`size - header`).
+fn validate_root_area(extents_len: usize, size: u64, header: u64) -> Result<u64> {
+    anyhow::ensure!(extents_len > 0, "the root area has no extents");
+    anyhow::ensure!(size > header, "the root area size ({size}) does not exceed header ({header})");
+    Ok(size - header)
+}
+
 /// The program as the C library starts it, with none of Rust's own start
 /// before it: that asks the C library where the main thread's stack is,
 /// which bionic reads from /proc, and nothing has mounted /proc yet when
@@ -101,7 +132,7 @@ fn main() {
 
 #[cfg(target_os = "android")]
 mod sys {
-    use super::{loading, reason, stalled, uevent};
+    use super::{find_partition_in, loading, reason, stalled, validate_root_area};
     use anyhow::{bail, ensure, Context, Result};
     use skyward_block::area::HEADER;
     use skyward_block::{dm, BY_NAME};
@@ -303,13 +334,9 @@ mod sys {
     fn partition(name: &str, at: &str, within: Duration) -> Result<(u32, u32)> {
         let start = Instant::now();
         loop {
-            for entry in fs::read_dir("/sys/class/block").context("read /sys/class/block")? {
-                let path = entry?.path().join("uevent");
-                let (_, partname, dev) = uevent(&fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?)?;
-                if partname.as_deref() == Some(name) {
-                    node(at, libc::S_IFBLK, 0o600, dev)?;
-                    return Ok(dev);
-                }
+            if let Some(dev) = find_partition_in(Path::new("/sys/class/block"), name)? {
+                node(at, libc::S_IFBLK, 0o600, dev)?;
+                return Ok(dev);
             }
             if start.elapsed() > within {
                 bail!("no partition {name} showed within {within:?}");
@@ -328,6 +355,7 @@ mod sys {
     /// Lay the root `start` names out as a device, once its area is found
     /// still to start with its header; returns the device's node.
     fn root(start: &Start) -> Result<&'static str> {
+        let payload = validate_root_area(start.root.extents.len(), start.root.size, HEADER)?;
         let at = format!("/dev/block/{}", start.root.partition);
         let device = partition(&start.root.partition, &at, PARTITION_TIMEOUT)?;
         device_mapper()?;
@@ -335,7 +363,7 @@ mod sys {
         let mut header = vec![0u8; HEADER as usize];
         f.read_exact_at(&mut header, start.root.extents[0].0).with_context(|| format!("read {at}"))?;
         start.root.check(&header)?;
-        let targets = start.root.targets(HEADER, start.root.size - HEADER, device)?;
+        let targets = start.root.targets(HEADER, payload, device)?;
         let dev = dm::activate(ROOT_DEVICE, &targets, false)?;
         node(ROOT_NODE, libc::S_IFBLK, 0o600, dev)?;
         Ok(ROOT_NODE)
@@ -437,10 +465,19 @@ mod sys {
             unmount(dir, libc::MNT_DETACH)?;
         }
         for dir in MADE.lock().expect("nothing panics while it holds the folders made").drain(..) {
-            fs::remove_dir(dir).with_context(|| format!("take away {dir}"))?;
+            if let Err(e) = fs::remove_dir(dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e).with_context(|| format!("take away {dir}"));
+            }
         }
         let start = Path::new("/").join(START);
-        fs::remove_file(&start).with_context(|| format!("take away {}", start.display()))
+        if let Err(e) = fs::remove_file(&start)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("take away {}", start.display()));
+        }
+        Ok(())
     }
 
     /// Bring the recovery up in this program's place: Skyward's ramdisk,
@@ -518,6 +555,10 @@ mod sys {
         });
         std::thread::sleep(RESTART_WAIT);
         log("the restart did not finish, so the phone restarts at once");
+        if !Path::new("/proc/sysrq-trigger").exists() {
+            let _ = fs::create_dir("/proc");
+            let _ = mount("proc", "/proc", Some("proc"), 0, None);
+        }
         if let Err(e) = fs::write("/proc/sysrq-trigger", "b") {
             log(&format!("restart at once: {e}"));
         }
@@ -686,5 +727,30 @@ mod tests {
         assert_eq!(uevent(text).unwrap(), ("sda30".into(), Some("userdata".into()), (259, 14)));
         assert_eq!(uevent("MAJOR=8\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\n").unwrap().1, None, "a whole disk has no partition name");
         assert!(uevent("DEVNAME=sda\n").is_err());
+    }
+
+    #[test]
+    fn find_partition_in_skips_missing_and_malformed_block_entries() {
+        let dir = std::env::temp_dir().join(format!("skyward-sysinit-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("loop0")).unwrap();
+        // loop0 has no uevent file; loop1 has incomplete uevent; sda30 is valid.
+        std::fs::create_dir_all(dir.join("loop1")).unwrap();
+        std::fs::write(dir.join("loop1/uevent"), "MAJOR=7\n").unwrap();
+        std::fs::create_dir_all(dir.join("sda30")).unwrap();
+        std::fs::write(dir.join("sda30/uevent"), "MAJOR=259\nMINOR=14\nDEVNAME=sda30\nPARTNAME=misc\n").unwrap();
+
+        assert_eq!(find_partition_in(&dir, "misc").unwrap(), Some((259, 14)));
+        assert_eq!(find_partition_in(&dir, "missing").unwrap(), None);
+        assert_eq!(find_partition_in(&dir.join("nonexistent"), "misc").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_root_area_rejects_empty_extents_and_short_size() {
+        assert!(validate_root_area(0, 8192, 4096).is_err());
+        assert!(validate_root_area(1, 0, 4096).is_err());
+        assert!(validate_root_area(1, 4096, 4096).is_err());
+        assert_eq!(validate_root_area(1, 8192, 4096).unwrap(), 4096);
     }
 }

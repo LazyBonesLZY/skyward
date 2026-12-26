@@ -4,6 +4,7 @@
 //! & `/proc/touchpanel` kernel interface (Linux 5.10 & 6.6), and unconditional
 //! `panel0-backlight` brightness restoration helpers.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -96,7 +97,7 @@ struct ActiveTap {
 pub struct TapWakeMachine {
     pub double_tap: bool,
     active: Option<ActiveTap>,
-    extra_fingers: usize,
+    extra_fingers: BTreeSet<u32>,
     last_tap: Option<(f32, f32, u64)>,
 }
 
@@ -105,7 +106,7 @@ impl TapWakeMachine {
         Self {
             double_tap,
             active: None,
-            extra_fingers: 0,
+            extra_fingers: BTreeSet::new(),
             last_tap: None,
         }
     }
@@ -117,7 +118,7 @@ impl TapWakeMachine {
 
     pub fn reset(&mut self) {
         self.active = None;
-        self.extra_fingers = 0;
+        self.extra_fingers.clear();
         self.last_tap = None;
     }
 
@@ -152,7 +153,7 @@ impl TapWakeMachine {
                 if let Some(cur) = &mut self.active {
                     if cur.finger != finger {
                         cur.spoiled = true;
-                        self.extra_fingers += 1;
+                        self.extra_fingers.insert(finger);
                     } else {
                         *cur = ActiveTap {
                             finger,
@@ -165,6 +166,7 @@ impl TapWakeMachine {
                         };
                     }
                 } else {
+                    self.extra_fingers.remove(&finger);
                     self.active = Some(ActiveTap {
                         finger,
                         start_x: x,
@@ -172,7 +174,7 @@ impl TapWakeMachine {
                         last_x: x,
                         last_y: y,
                         down_at: at,
-                        spoiled: self.extra_fingers > 0,
+                        spoiled: !self.extra_fingers.is_empty(),
                     });
                 }
                 false
@@ -192,17 +194,17 @@ impl TapWakeMachine {
             }
             ScreenOffTouch::Up => {
                 let Some(cur) = self.active.as_ref().copied() else {
-                    self.extra_fingers = self.extra_fingers.saturating_sub(1);
+                    self.extra_fingers.remove(&finger);
                     return false;
                 };
                 if cur.finger != finger {
-                    self.extra_fingers = self.extra_fingers.saturating_sub(1);
+                    self.extra_fingers.remove(&finger);
                     return false;
                 }
                 self.active = None;
                 let duration = at.saturating_sub(cur.down_at);
                 let drift = (cur.last_x - cur.start_x).hypot(cur.last_y - cur.start_y);
-                if cur.spoiled || self.extra_fingers > 0 || duration > MAX_TAP_MS || drift > MAX_TAP_SLOP_PX {
+                if cur.spoiled || !self.extra_fingers.is_empty() || duration > MAX_TAP_MS || drift > MAX_TAP_SLOP_PX {
                     self.last_tap = None;
                     return false;
                 }
@@ -292,8 +294,8 @@ pub fn configure_xiaomi_touch(double_tap: bool) {
         let dt = [1i32, i32::from(double_tap)];
         let st = [0i32, 0i32];
         let rc_dt = unsafe { libc::ioctl(fd, (XIAOMI_TOUCH_IOC_V2 as i32) as libc::Ioctl, dt.as_ptr()) };
-        let rc_st = unsafe { libc::ioctl(fd, (XIAOMI_TOUCH_IOC_V2 as i32) as libc::Ioctl, st.as_ptr()) };
-        applied_v2 = rc_dt >= 0 || rc_st >= 0;
+        let _rc_st = unsafe { libc::ioctl(fd, (XIAOMI_TOUCH_IOC_V2 as i32) as libc::Ioctl, st.as_ptr()) };
+        applied_v2 = rc_dt >= 0;
     }
 
     if !applied_v2 {
@@ -355,6 +357,23 @@ mod tests {
 
         assert!(!m.on_screen_off_touch(0, ScreenOffTouch::Down(712.0, 1010.0), 1150));
         assert!(m.on_screen_off_touch(0, ScreenOffTouch::Up, 1200));
+    }
+
+    #[test]
+    fn duplicate_extra_finger_down_does_not_wedge_subsequent_double_tap() {
+        let mut m = TapWakeMachine::new(true);
+        assert!(!m.on_screen_off_touch(0, ScreenOffTouch::Down(300.0, 400.0), 100));
+        // Duplicate Down on secondary finger 1 followed by a single Up.
+        assert!(!m.on_screen_off_touch(1, ScreenOffTouch::Down(500.0, 400.0), 110));
+        assert!(!m.on_screen_off_touch(1, ScreenOffTouch::Down(500.0, 400.0), 115));
+        assert!(!m.on_screen_off_touch(1, ScreenOffTouch::Up, 120));
+        assert!(!m.on_screen_off_touch(0, ScreenOffTouch::Up, 130));
+
+        // Subsequent clean double-tap still wakes.
+        assert!(!m.on_screen_off_touch(0, ScreenOffTouch::Down(300.0, 400.0), 500));
+        assert!(!m.on_screen_off_touch(0, ScreenOffTouch::Up, 540));
+        assert!(!m.on_screen_off_touch(0, ScreenOffTouch::Down(305.0, 402.0), 650));
+        assert!(m.on_screen_off_touch(0, ScreenOffTouch::Up, 690));
     }
 
     #[test]

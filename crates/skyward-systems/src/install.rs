@@ -31,7 +31,7 @@ pub enum Step {
 /// which the installed system's updates keep for themselves, as Android
 /// keeps it from its dynamic systems.
 pub fn room(free: u64, store: u64, super_size: u64) -> u64 {
-    free.saturating_sub(store + super_size + HEADER)
+    free.saturating_sub(store.saturating_add(super_size).saturating_add(HEADER))
 }
 
 /// The sizes offered for a root that takes at least `least` bytes, with
@@ -50,7 +50,7 @@ pub fn sizes(least: u64, room: u64) -> Vec<u64> {
 pub fn overview(state: &State, installed: Named, changed: bool, held: Held) -> Overview {
     Overview {
         installed,
-        other: state.system.as_ref().map(|s| Other { id: s.id.clone(), name: s.name.clone(), version: s.version.clone(), size: s.root.size - HEADER }),
+        other: state.system.as_ref().map(|s| Other { id: s.id.clone(), name: s.name.clone(), version: s.version.clone(), size: s.root.size.saturating_sub(HEADER) }),
         other_starts: state.occupied.is_some(),
         changed,
         held,
@@ -284,7 +284,8 @@ mod sys {
         }
         let id = contents.manifest.id.clone();
         let file = folder.join(format!("{id}.img"));
-        let root = area::create(&file, size + HEADER, &mut |done, total| progress(Step::Allocating { done, total }))?;
+        let area_size = size.checked_add(HEADER).context("root size overflows u64")?;
+        let root = area::create(&file, area_size, &mut |done, total| progress(Step::Allocating { done, total }))?;
         let made = (|| -> Result<System> {
             write_root(zip, &root, contents.root, progress)?;
             progress(Step::Finishing);
@@ -308,7 +309,16 @@ mod sys {
             let (init_boot, own_ramdisk) = match contents.init_boot {
                 true => {
                     let mut own = Vec::new();
-                    zip.by_name(INIT_BOOT).context("open init_boot.img")?.read_to_end(&mut own).context("read init_boot.img")?;
+                    zip.by_name(INIT_BOOT)
+                        .context("open init_boot.img")?
+                        .take(store.init_boot.saturating_add(1))
+                        .read_to_end(&mut own)
+                        .context("read init_boot.img")?;
+                    ensure!(
+                        !own.is_empty() && own.len() as u64 <= store.init_boot,
+                        "init_boot.img is empty or exceeds the init_boot partition ({} bytes)",
+                        store.init_boot
+                    );
                     let (image, own_ramdisk) = boot::with_start(&own, program, &start)?;
                     (image, Some(own_ramdisk))
                 }
@@ -349,7 +359,8 @@ mod sys {
     /// Write the root image from the package into the root area, after its
     /// header, then read it back.
     fn write_root<R: Read + Seek>(zip: &mut ZipArchive<R>, root: &Area, len: u64, progress: &mut dyn FnMut(Step)) -> Result<()> {
-        ensure!(len <= root.size - HEADER, "the root image takes {len} bytes, more than its area's {}", root.size - HEADER);
+        let capacity = root.size.saturating_sub(HEADER);
+        ensure!(len <= capacity, "the root image takes {len} bytes, more than its area's {capacity}");
         if dm::status(ROOT_DEVICE)?.is_some() {
             dm::remove(ROOT_DEVICE)?;
         }
@@ -423,6 +434,7 @@ mod tests {
     fn the_room_for_a_root_keeps_a_supers_worth_for_updates() {
         assert_eq!(room(59 * GB, 600 << 20, 9 * GB), 59 * GB - (600 << 20) - 9 * GB - HEADER);
         assert_eq!(room(GB, 0, 9 * GB), 0, "none to spare");
+        assert_eq!(room(100, u64::MAX, 10), 0, "saturates instead of overflowing");
     }
 
     #[test]

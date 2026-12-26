@@ -135,7 +135,12 @@ pub fn rules(text: &str, known: &HashMap<String, u32>) -> Vec<Rule> {
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
         let [path, mode, user, group, ..] = fields[..] else { continue };
-        let (Ok(mode), Some(uid), Some(gid)) = (u32::from_str_radix(mode.trim_start_matches('0'), 8), account(known, user), account(known, group)) else {
+        let parsed_mode = if !mode.is_empty() && mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            u32::from_str_radix(mode, 8).ok().filter(|&m| m <= 0o7777)
+        } else {
+            None
+        };
+        let (Some(mode), Some(uid), Some(gid)) = (parsed_mode, account(known, user), account(known, group)) else {
             continue;
         };
         out.push(Rule { path: path.to_string(), mode, uid, gid });
@@ -155,8 +160,11 @@ pub fn apply() -> anyhow::Result<usize> {
     let mut changed = 0;
     for node in nodes(Path::new("/dev"))? {
         if let Some(rule) = rules.iter().rev().find(|r| r.matches(&node)) {
-            set(&node, rule).with_context(|| format!("give {node} the owner and permissions its phone describes"))?;
-            changed += 1;
+            match set(&node, rule) {
+                Ok(()) => changed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("give {node} the owner and permissions its phone describes")),
+            }
         }
     }
     Ok(changed)
@@ -189,7 +197,7 @@ fn described() -> Vec<Rule> {
 
 /// Every device node under `dir`, which a recovery's /dev holds few enough
 /// of to walk whole.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 fn nodes(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
     let mut out = Vec::new();
@@ -201,8 +209,16 @@ fn nodes(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
             Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
         };
         for entry in listing {
-            let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-            let kind = entry.file_type().with_context(|| format!("look at {}", entry.path().display()))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("look at {}", entry.path().display())),
+            };
             if kind.is_symlink() {
                 continue;
             }
@@ -217,15 +233,14 @@ fn nodes(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
 }
 
 #[cfg(target_os = "android")]
-fn set(node: &str, rule: &Rule) -> anyhow::Result<()> {
-    use anyhow::Context;
+fn set(node: &str, rule: &Rule) -> std::io::Result<()> {
     use std::ffi::CString;
-    let path = CString::new(node)?;
+    let path = CString::new(node).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in node path"))?;
     if unsafe { libc::chown(path.as_ptr(), rule.uid, rule.gid) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("set the owner");
+        return Err(std::io::Error::last_os_error());
     }
     if unsafe { libc::chmod(path.as_ptr(), rule.mode as libc::mode_t) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("set the permissions");
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -313,5 +328,16 @@ mod tests {
         assert_eq!(account(&known, "vendor_qti_diag"), Some(2901));
         assert_eq!(account(&known, "system"), Some(1000));
         assert_eq!(account(&known, "nothing"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_zero_is_preserved_and_missing_dirs_are_skipped() {
+        let parsed = rules("/dev/locked 0000 root root\n/dev/bad +660 root root\n/dev/high 10000 root root\n", &known());
+        assert_eq!(parsed, vec![Rule { path: "/dev/locked".into(), mode: 0o000, uid: 0, gid: 0 }]);
+
+        let missing = std::env::temp_dir().join(format!("skyward-ueventd-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(nodes(&missing).unwrap().is_empty());
     }
 }

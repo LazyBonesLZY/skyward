@@ -5,8 +5,9 @@ use anyhow::{anyhow, bail, Result};
 pub const PERSIST: &str = "/dev/block/by-name/persist";
 
 /// Where the recovery mounts persist while it reads, read-only, when it is
-/// not mounted already.
-pub const MOUNT: &str = "/metadata/ota/skyward/persist";
+/// not mounted already. Placed on devtmpfs so it remains writable even when
+/// `/metadata` is mounted read-only.
+pub const MOUNT: &str = "/dev/skyward-persist";
 
 /// The time daemon's offset for the time of day, relative to persist's root:
 /// milliseconds as a little-endian u64.
@@ -49,8 +50,13 @@ pub fn set_from_rtc() -> Result<u64> {
             fs::create_dir_all(mount).with_context(|| format!("make {}", mount.display()))?;
             skyward_block::mount::mount_ro(Path::new(PERSIST), mount)?;
             let read = fs::read(mount.join(OFFSET)).with_context(|| format!("read persist's {OFFSET}"));
-            skyward_block::mount::umount(mount)?;
-            read
+            let unmounted = skyward_block::mount::umount(mount);
+            let _ = fs::remove_dir(mount);
+            match (read, unmounted) {
+                (Ok(bytes), Ok(())) => Ok(bytes),
+                (Err(e), _) => Err(e),
+                (Ok(_), Err(e)) => Err(e),
+            }
         }
     };
     let offset_ms = offset(&read?)?;

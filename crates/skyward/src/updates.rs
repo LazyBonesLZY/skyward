@@ -115,8 +115,10 @@ impl Worker {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
                     let mut answer = release::ask(&a, &server, &installed).map_err(|e| unanswered(&e, &server, &probe, &servers));
-                    if let Ok(Some(r)) = &mut answer {
-                        match release::length(&a, &r.urls[0]) {
+                    if let Ok(Some(r)) = &mut answer
+                        && let Some(first) = r.urls.first()
+                    {
+                        match release::length(&a, first) {
                             Ok(length) => r.length = Some(length),
                             Err(e) => {
                                 let _ = skyward_sys::kmsg(&format!("how long {} is: {e:#}", r.name));
@@ -220,6 +222,11 @@ impl Worker {
         self.worker.events()
     }
 
+    /// Whether the worker thread has exited (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
+    }
+
     /// Stop at once, cutting the connection in use.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -290,6 +297,13 @@ fn fetch(
         if stop.load(Ordering::Relaxed) {
             return End::Stopped;
         }
+        if urls.is_empty() {
+            return End::Failed(Failure::Other("no download URLs available".into()));
+        }
+        if url >= urls.len() {
+            url = 0;
+        }
+        samples.clear();
         let a = http::agent(servers.clone());
         *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
         let mut came = None::<u64>;
@@ -302,6 +316,9 @@ fn fetch(
                     gained = true;
                 }
                 came = Some(done);
+                if samples.last().is_some_and(|(_, prev)| done < *prev) {
+                    samples.clear();
+                }
                 samples.push((now, done));
                 samples.retain(|(at, _)| now.duration_since(*at) <= RATE_OVER);
                 if waiting {
@@ -309,10 +326,7 @@ fn fetch(
                     let _ = skyward_sys::kmsg(&format!("downloading {name} goes on from {}, at {done} bytes", host(&urls[url])));
                 }
             }
-            let rate = match (samples.first(), samples.last()) {
-                (Some((t0, d0)), Some((t1, d1))) if t1 > t0 => ((d1 - d0) as f64 / t1.duration_since(*t0).as_secs_f64()) as u64,
-                _ => 0,
-            };
+            let rate = sample_rate(&samples);
             if told.elapsed() >= PROGRESS_EVERY {
                 told = Instant::now();
                 tell(Event::Progress(p, rate));
@@ -406,8 +420,22 @@ fn reaches(probe: &str, servers: &Servers, stop: &AtomicBool) -> Option<Reach> {
         match finding.recv_timeout(STOP_POLL) {
             Ok(reach) => return Some(reach),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => panic!("the thread asking {probe} ended without telling what it found"),
+            Err(RecvTimeoutError::Disconnected) => return Some(Reach::Offline("network probe ended unexpectedly".into())),
         }
+    }
+}
+
+fn sample_rate(samples: &[(Instant, u64)]) -> u64 {
+    match (samples.first(), samples.last()) {
+        (Some((t0, d0)), Some((t1, d1))) if t1 > t0 => {
+            let secs = t1.duration_since(*t0).as_secs_f64();
+            if secs > 0.0 {
+                (d1.saturating_sub(*d0) as f64 / secs) as u64
+            } else {
+                0
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -590,5 +618,29 @@ mod tests {
         assert_eq!(why, "the server answered 404");
         assert_eq!(asked, TRIES, "each try is turned down, and no more are made");
         assert!(!waited.load(Ordering::Relaxed), "the network is not waited for");
+    }
+
+    #[test]
+    fn empty_url_list_fails_without_panicking_and_sample_rate_saturates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.zip");
+        let sum = Sum::Sha256(SUM.into());
+        let package = Package { name: "empty.zip", sum: &sum, length: Some(10), path: &path };
+        let end = fetch(
+            &Servers::default(),
+            "http://127.0.0.1:1/generate_204",
+            Vec::new(),
+            &package,
+            &AtomicBool::new(false),
+            &Mutex::new(None),
+            &|_| {},
+            &mut |_| Again::Retry,
+        );
+        assert!(matches!(end, End::Failed(Failure::Other(_))));
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(sample_rate(&[(t0, 5000), (t1, 1000)]), 0, "regressed offset must not underflow");
+        assert_eq!(sample_rate(&[(t0, 1000), (t1, 3000)]), 2000);
     }
 }

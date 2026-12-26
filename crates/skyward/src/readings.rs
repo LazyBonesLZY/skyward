@@ -72,7 +72,9 @@ impl Readings {
 
     /// Read the battery at once.
     pub fn ask(&self) {
-        self.asks.send(()).expect("the readings thread runs while its readings are taken");
+        if self.asks.send(()).is_err() {
+            let _ = skyward_sys::kmsg("readings thread stopped unexpectedly");
+        }
     }
 
     /// The readings taken since the last call.

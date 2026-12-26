@@ -558,7 +558,40 @@ pub fn codename(text: &str) -> Result<String> {
     Ok(named.device.codename)
 }
 
+/// Known top-level keys accepted by [`DeviceConfig`].
+const KNOWN_TOP_LEVEL_KEYS: [&str; 16] = [
+    "device",
+    "display",
+    "modules",
+    "touch",
+    "partitions",
+    "firmware",
+    "service",
+    "haptics",
+    "logd",
+    "libraries",
+    "owners",
+    "wipe",
+    "backup",
+    "wlan",
+    "update",
+    "stock",
+];
+
 impl DeviceConfig {
+    /// Top-level keys in `text` that [`DeviceConfig`] does not recognize,
+    /// such as a plural `[[services]]` typo for `[[service]]`.
+    pub fn unknown_top_level_keys(text: &str) -> Result<Vec<String>> {
+        let table: toml::Table = toml::from_str(text).context("parse device config")?;
+        let mut unknown: Vec<String> = table
+            .keys()
+            .filter(|k| !KNOWN_TOP_LEVEL_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        unknown.sort();
+        Ok(unknown)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         let text = std::fs::read_to_string(p)
@@ -1088,5 +1121,21 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    #[test]
+    fn unknown_top_level_keys_flags_plural_services_typo() {
+        let with_typo = "[device]\ncodename = \"x\"\n[[services]]\npath = \"/vendor/bin/a\"\n";
+        let parsed = DeviceConfig::parse(with_typo).unwrap();
+        assert!(parsed.services.is_empty(), "plural [[services]] is ignored by serde");
+        assert_eq!(DeviceConfig::unknown_top_level_keys(with_typo).unwrap(), vec!["services"]);
+
+        let valid = "[device]\ncodename = \"x\"\n[[service]]\npath = \"/vendor/bin/a\"\n";
+        assert_eq!(DeviceConfig::parse(valid).unwrap().services.len(), 1);
+        assert!(DeviceConfig::unknown_top_level_keys(valid).unwrap().is_empty());
+
+        for known_cfg in [include_str!("../../../devices/nezha.toml"), include_str!("../../../devices/ishtar.toml")] {
+            assert!(DeviceConfig::unknown_top_level_keys(known_cfg).unwrap().is_empty());
+        }
     }
 }

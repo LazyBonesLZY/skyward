@@ -139,8 +139,11 @@ impl Worker {
     }
 
     pub fn send(&mut self, task: Task) {
-        self.tasks.send(task).expect("the systems' worker takes tasks while the screen holds it");
-        self.pending += 1;
+        if self.tasks.send(task).is_ok() {
+            self.pending += 1;
+        } else {
+            let _ = skyward_sys::kmsg("systems worker stopped unexpectedly");
+        }
     }
 
     /// Readable while events wait.
@@ -150,13 +153,18 @@ impl Worker {
 
     /// Whether a task is under way or waiting.
     pub fn busy(&self) -> bool {
-        self.pending > 0
+        self.pending > 0 && !self.worker.ended()
+    }
+
+    /// Whether the worker thread has terminated (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
     }
 
     /// The events since the last call.
     pub fn events(&mut self) -> Vec<Event> {
         let events = self.worker.events();
-        self.pending -= events.iter().filter(|e| matches!(e, Event::Read(_))).count();
+        self.pending = self.pending.saturating_sub(events.iter().filter(|e| matches!(e, Event::Read(_))).count());
         events
     }
 }

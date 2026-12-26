@@ -118,6 +118,11 @@ impl Worker {
     pub fn events(&self) -> Vec<Event> {
         self.worker.events()
     }
+
+    /// Whether the worker thread has terminated (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
+    }
 }
 
 /// Why something failed, as the page shows it.
@@ -187,8 +192,7 @@ fn unshare(slot: Slot, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
         let ran = (|| -> Result<(Fixed, tools::Ran)> {
             let whole = skyward_vab::map_whole(slot, base, WORK_MAPPING, false)?;
             let ran = fsck::unshare_blocks(&e2fsck, &whole.device);
-            skyward_vab::unmap_whole(&whole)?;
-            ran
+            preserve_error(ran, skyward_vab::unmap_whole(&whole), "unmap partition")
         })();
         let (item, words) = match ran {
             Ok((Fixed::Failed, ran)) => (Item::Fixed(Fixed::Failed), ran.said),
@@ -205,8 +209,7 @@ fn unshare(slot: Slot, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
 fn filesystem_of(slot: Slot, base: &str) -> Result<Option<String>> {
     let whole = skyward_vab::map_whole(slot, base, WORK_MAPPING, true)?;
     let held = probe::filesystem(&whole.device);
-    skyward_vab::unmap_whole(&whole)?;
-    held
+    preserve_error(held, skyward_vab::unmap_whole(&whole), "unmap partition")
 }
 
 /// e2fsck as it runs once the slot's partitions are let go: the recovery's
@@ -302,6 +305,15 @@ fn name(part: &Part) -> String {
     }
 }
 
+fn preserve_error<T>(primary: Result<T>, cleanup: Result<()>, what: &str) -> Result<T> {
+    match (primary, cleanup) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(_), Err(c)) => Err(c),
+        (Err(e), Err(c)) => Err(e.context(format!("{what} failed too: {c:#}"))),
+    }
+}
+
 /// Do `work` with the device the partition's filesystem is reached through,
 /// nothing mounted from it.
 fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
@@ -310,8 +322,7 @@ fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
             crate::wipe::release_data()?;
             let reached = crate::decrypt::with_data_keys(data::reach_unmounted).map_err(anyhow::Error::msg)?;
             let done = work(&reached.device);
-            reached.close()?;
-            done
+            preserve_error(done, reached.close(), "closing data mapping")
         }
         Part::Entry(entry) => {
             let at = Path::new(&entry.mount_point);
@@ -321,10 +332,8 @@ fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
             }
             let device = PathBuf::from(fstab::device(entry)?);
             let done = work(&device);
-            if mounted {
-                mount::mount_ro(&device, at)?;
-            }
-            done
+            let remounted = if mounted { mount::mount_ro(&device, at).map(|_| ()) } else { Ok(()) };
+            preserve_error(done, remounted, &format!("remounting {}", at.display()))
         }
     }
 }

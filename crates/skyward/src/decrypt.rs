@@ -2,16 +2,15 @@
 //! own, so the screen keeps up: the keys come from the secure world, and
 //! what a user enters at their screen lock is checked slowly on purpose.
 
-use anyhow::{Context, Result};
+use crate::runtime_logic::{held_off_in, hold_off_in, zeroize, HELD_OFF_DIR};
+use anyhow::Result;
 use skyward_binder::driver::Binder;
 use skyward_crypto::data::{self, Closed, Opening};
 use skyward_crypto::keymint::KeyMint;
 use skyward_crypto::refused::Refused;
 use skyward_sys::worker::Worker;
-use std::fs;
-use std::io::ErrorKind;
 use std::os::fd::RawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub enum Job {
     /// Open the partition as far as it opens with nothing a user knows.
@@ -46,12 +45,25 @@ pub struct Decryptor {
     worker: Worker<Ended>,
 }
 
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize(&mut self.0);
+    }
+}
+
 impl Decryptor {
     pub fn start(job: Job) -> Result<Decryptor> {
         let worker = Worker::start("decrypt", move |tell| {
             tell.tell(match job {
                 Job::Open => Ended::Opened(with_data_keys(data::open_without_credential)),
-                Job::Unlock { closed, user, credential } => Ended::Unlocked { user, still: unlock(&closed, user, &credential) },
+                Job::Unlock { closed, user, credential } => {
+                    let credential = Secret(credential);
+                    let still = unlock(&closed, user, &credential.0);
+                    drop(credential);
+                    Ended::Unlocked { user, still }
+                }
             });
         })?;
         Ok(Decryptor { worker })
@@ -65,6 +77,11 @@ impl Decryptor {
     /// How the job ended, once it has.
     pub fn ended(&self) -> Option<Ended> {
         self.worker.events().pop()
+    }
+
+    /// Whether the worker thread has terminated (including on panic).
+    pub fn worker_ended(&self) -> bool {
+        self.worker.ended()
     }
 }
 
@@ -93,40 +110,16 @@ pub fn boottime_ms() -> u64 {
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
-/// Where the recovery service keeps when the phone's secure hardware next
-/// takes a try at a user's screen lock: a file named after each user it
-/// holds off, holding the time on [`boottime_ms`]'s clock. The hardware
-/// tells how long it holds off only as it answers a try, and asking again
-/// would be another try, so what it told is kept here, where a recovery
-/// service started again finds it for as long as the phone stays on.
-const HELD_OFF: &str = "/skyward/run/held-off";
-
-fn held_off_file(user: u32) -> PathBuf {
-    Path::new(HELD_OFF).join(user.to_string())
-}
-
 /// Keep that the secure hardware takes no try at the screen lock of
 /// `user` until `until` on [`boottime_ms`]'s clock.
 pub fn hold_off(user: u32, until: u64) -> Result<()> {
-    fs::create_dir_all(HELD_OFF).with_context(|| format!("make {HELD_OFF}"))?;
-    // Written beside the file and moved over it whole, so a recovery
-    // service ended meanwhile leaves no file cut short.
-    let (file, writing) = (held_off_file(user), held_off_file(user).with_extension("new"));
-    fs::write(&writing, until.to_string()).with_context(|| format!("write {}", writing.display()))?;
-    fs::rename(&writing, &file).with_context(|| format!("move {} over {}", writing.display(), file.display()))
+    hold_off_in(Path::new(HELD_OFF_DIR), user, until)
 }
 
 /// How many milliseconds the secure hardware still holds off tries at the
 /// screen lock of `user`, as far as it told; none once it takes them.
 pub fn held_off(user: u32) -> Result<Option<u64>> {
-    let file = held_off_file(user);
-    let kept = match fs::read_to_string(&file) {
-        Ok(kept) => kept,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
-    };
-    let until: u64 = kept.parse().with_context(|| format!("{} holds {kept:?}, which is no time", file.display()))?;
-    Ok(until.checked_sub(boottime_ms()).filter(|left| *left > 0))
+    held_off_in(Path::new(HELD_OFF_DIR), user, boottime_ms())
 }
 
 /// Do `work` with what reaching the data partition takes: the phone's key

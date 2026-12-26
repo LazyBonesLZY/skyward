@@ -347,15 +347,17 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         android: system.get("ro.build.version.release"),
         locale: system.get("ro.product.locale"),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
-        security_patch: system.get("ro.build.version.security_patch").map(|s| s.parse()).transpose()?,
+        security_patch: parse_security_patch(system.get("ro.build.version.security_patch")),
         kernel: Some(kernel_release()?),
         storage: match storage() {
             Ok(s) => Some(s),
-            Err(err) if cfg.device.codename == "marble" => {
-                skyward_sys::kmsg(&format!("userdata size unavailable: {err:#}"))?;
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if STORAGE_UNREAD.lock().expect("nothing panics while it is held").untold(Some(&msg)) {
+                    let _ = skyward_sys::kmsg(&format!("userdata size unavailable: {msg}"));
+                }
                 None
             }
-            Err(err) => return Err(err),
         },
         battery,
         slot: skyward_vab::current_slot()?,
@@ -421,6 +423,26 @@ enum SystemProps {
 /// Why the installed system's properties could last not be read, as the
 /// log was told: the details are collected again and again.
 static PROPS_UNREAD: Mutex<ToldOnce> = Mutex::new(ToldOnce::new());
+static PATCH_UNREAD: Mutex<ToldOnce> = Mutex::new(ToldOnce::new());
+static STORAGE_UNREAD: Mutex<ToldOnce> = Mutex::new(ToldOnce::new());
+
+fn parse_security_patch(raw: Option<String>) -> Option<PatchLevel> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse() {
+        Ok(level) => Some(level),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if PATCH_UNREAD.lock().expect("nothing panics while it is held").untold(Some(&msg)) {
+                let _ = skyward_sys::kmsg(&format!("ignoring malformed security_patch {trimmed:?}: {msg}"));
+            }
+            None
+        }
+    }
+}
 
 impl SystemProps {
     /// A recovery has to come up whatever state the installed system's
@@ -623,14 +645,18 @@ fn storage() -> Result<Storage> {
     let sectors: u64 = parse(&read(Path::new(SYS_BLOCK).join(name).join("size"))?, "block size")?;
     let data = Path::new("/data");
     let free = if is_mountpoint(data)? { Some(skyward_block::mount::space(data).context("read the room in /data")?.free) } else { None };
-    Ok(Storage { total: sectors * 512, free })
+    Ok(Storage { total: sectors.saturating_mul(512), free })
 }
 
 /// A directory is a mountpoint when it lives on a different filesystem from
 /// its parent.
 fn is_mountpoint(path: &Path) -> Result<bool> {
     let parent = path.parent().ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
-    let here = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let here = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
     let up = fs::metadata(parent).with_context(|| format!("stat {}", parent.display()))?;
     Ok(here.dev() != up.dev())
 }
@@ -653,7 +679,7 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
     let mut first = None;
     let mut plugged = false;
     for dir in dirs {
-        match read_opt(dir.join("type"))?.as_deref() {
+        match read_opt_sysfs(dir.join("type"))?.as_deref() {
             Some("Battery") => {
                 if dir.join("capacity").is_file() && dir.join("status").is_file() {
                     first.get_or_insert(dir);
@@ -683,9 +709,34 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
         voltage: parse_opt(dir.join("voltage_now"), "voltage_now")?,
         // How quickly the charger charges: 0 normally, then fast, flash,
         // turbo and super, which the stock SystemUI all counts quick.
-        quick: parse_opt::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type"), "quick_charge_type")?.is_some_and(|k| (1..=4).contains(&k)),
+        quick: read_quick_charge(&root.with_file_name("qcom-battery").join("quick_charge_type"))?,
         plugged,
     }))
+}
+
+fn is_transient_sysfs_err(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock)
+        || matches!(
+            e.raw_os_error(),
+            Some(libc::ENODATA | libc::EINVAL | libc::ENODEV | libc::EIO | libc::EAGAIN)
+        )
+}
+
+fn read_opt_sysfs(path: impl AsRef<Path>) -> Result<Option<String>> {
+    let p = path.as_ref();
+    match fs::read_to_string(p) {
+        Ok(s) => Ok(Some(s.trim().to_string())),
+        Err(e) if is_transient_sysfs_err(&e) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
+fn read_quick_charge(path: &Path) -> Result<bool> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(matches!(s.trim().parse::<i32>(), Ok(1..=4))),
+        Err(e) if is_transient_sysfs_err(&e) => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// Whether the power supply in `dir` says a charger or a computer is
@@ -697,12 +748,13 @@ fn online(dir: &Path) -> Result<bool> {
 
 /// What a power supply's `online` file says, as reading it went. A supply
 /// without one has no say, and one whose driver cannot tell yet, as
-/// Qualcomm's USB-C connector cannot early in a boot, answers "try again":
-/// either is taken as offline, and the next reading asks again.
+/// Qualcomm's USB-C connector cannot early in a boot or during OTG switch,
+/// answers a transient sysfs error: either is taken as offline, and the
+/// next reading asks again.
 fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
     match read {
         Ok(s) => Ok(s.trim() == "1"),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) => Ok(false),
+        Err(e) if is_transient_sysfs_err(&e) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -950,7 +1002,37 @@ mod tests {
         assert!(!said_online(Ok("0\n".into())).unwrap());
         assert!(!said_online(Err(Error::from(ErrorKind::WouldBlock))).unwrap(), "Qualcomm's USB-C connector early in a boot");
         assert!(!said_online(Err(Error::from(ErrorKind::NotFound))).unwrap(), "a supply without the file");
+        for code in [libc::ENODATA, libc::EINVAL, libc::ENODEV, libc::EIO] {
+            assert!(!said_online(Err(Error::from_raw_os_error(code))).unwrap(), "transient sysfs errno {code}");
+        }
         assert!(said_online(Err(Error::from(ErrorKind::PermissionDenied))).is_err(), "anything else is an error");
+    }
+
+    #[test]
+    fn security_patch_tolerates_empty_and_malformed_values() {
+        assert_eq!(parse_security_patch(None), None);
+        assert_eq!(parse_security_patch(Some("".into())), None);
+        assert_eq!(parse_security_patch(Some("   ".into())), None);
+        assert_eq!(parse_security_patch(Some("not-a-date".into())), None);
+        assert_eq!(parse_security_patch(Some("2026-13-40".into())), None);
+        assert_eq!(
+            parse_security_patch(Some(" 2026-04-05 ".into())),
+            Some(PatchLevel { year: 2026, month: 4, day: 5 })
+        );
+    }
+
+    #[test]
+    fn quick_charge_and_missing_mountpoint_tolerate_edge_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let qc = dir.path().join("quick_charge_type");
+        assert!(!read_quick_charge(&qc).unwrap(), "missing file is not quick");
+        fs::write(&qc, "-1\n").unwrap();
+        assert!(!read_quick_charge(&qc).unwrap(), "negative value is tolerated");
+        fs::write(&qc, "bad\n").unwrap();
+        assert!(!read_quick_charge(&qc).unwrap(), "non-numeric value is tolerated");
+        fs::write(&qc, "2\n").unwrap();
+        assert!(read_quick_charge(&qc).unwrap());
+        assert!(!is_mountpoint(&dir.path().join("no-such-data-dir")).unwrap());
     }
 }
 

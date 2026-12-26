@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// The shell a recovery ramdisk carries.
 const SHELL: &str = "/system/bin/sh";
@@ -67,10 +68,13 @@ impl Shell {
                 Ok(())
             });
         }
-        let child = command.spawn().with_context(|| format!("start {SHELL}"))?;
+        let mut child = command.spawn().with_context(|| format!("start {SHELL}"))?;
         let ended = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
         if ended < 0 {
-            return Err(io::Error::last_os_error()).context("watch the shell");
+            let err = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("watch the shell");
         }
         let ended = unsafe { OwnedFd::from_raw_fd(ended as RawFd) };
         Ok(Shell { master: File::from(master), child, ended })
@@ -104,11 +108,22 @@ impl Shell {
             match self.master.write(&bytes[at..]) {
                 Ok(n) => at += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let mut room = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
-                    match unsafe { libc::poll(&mut room, 1, WRITE_TIMEOUT_MS) } {
-                        n if n < 0 => return Err(io::Error::last_os_error()).context("wait for the shell to take what was typed"),
-                        0 => bail!("the shell has taken nothing typed for {WRITE_TIMEOUT_MS} ms"),
-                        _ => {}
+                    let deadline = Instant::now() + Duration::from_millis(WRITE_TIMEOUT_MS as u64);
+                    loop {
+                        let wait_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+                        let mut room = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                        let n = unsafe { libc::poll(&mut room, 1, wait_ms) };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err).context("wait for the shell to take what was typed");
+                        }
+                        if n == 0 {
+                            bail!("the shell has taken nothing typed for {WRITE_TIMEOUT_MS} ms");
+                        }
+                        break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -124,11 +139,16 @@ impl Shell {
     }
 
     /// Whether the shell waits for a command: it, not a command it started,
-    /// holds the terminal.
+    /// holds the terminal. Returns `Ok(true)` if the shell has already exited
+    /// (`EIO`/`ENOTTY`/`ESRCH`) so callers like `may_sleep()` do not abort.
     pub fn waiting(&self) -> Result<bool> {
         let holder = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if holder < 0 {
-            return Err(io::Error::last_os_error()).context("ask who holds the terminal");
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EIO | libc::ENOTTY | libc::ESRCH)) {
+                return Ok(true);
+            }
+            return Err(err).context("ask who holds the terminal");
         }
         Ok(holder as u32 == self.child.id())
     }
@@ -137,6 +157,15 @@ impl Shell {
     /// typed on its line is cleared, and the command shows as if typed.
     pub fn change_to(&mut self, folder: &str) -> Result<()> {
         self.write(&cd(folder))
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

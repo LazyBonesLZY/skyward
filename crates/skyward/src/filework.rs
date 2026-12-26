@@ -89,6 +89,11 @@ impl Worker {
         self.worker.events()
     }
 
+    /// Whether the worker thread has terminated (including on panic).
+    pub fn ended(&self) -> bool {
+        self.worker.ended()
+    }
+
     /// Ask the work to stop; it does between two chunks of a file.
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
