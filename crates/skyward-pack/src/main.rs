@@ -14,6 +14,7 @@ use skyward_bootimg::{BootImage, Ramdisk};
 
 /// Default Marble recovery partition size (100 MiB).
 const MARBLE_RECOVERY_PARTITION_BYTES: usize = 104_857_600;
+const NTFS_3G_RAMDISK_PATH: &str = "system/bin/ntfs-3g";
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const QCOM_TUNING_BEGIN: &str = "# BEGIN SKYWARD QCOM TUNING";
@@ -101,6 +102,9 @@ enum Cmd {
         /// Optional pre-staged `ksuinit` aarch64 binary to bundle at `/skyward/lkm/ksuinit`.
         #[arg(long)]
         ksu_init: Option<PathBuf>,
+        /// Optional static/Android aarch64 `ntfs-3g` binary to bundle at `/system/bin/ntfs-3g`.
+        #[arg(long = "ntfs-3g")]
+        ntfs_3g: Option<PathBuf>,
         /// Skip bundling built-in 6.6 KernelSU LKM assets into the recovery ramdisk.
         #[arg(long)]
         no_builtin_ksu: bool,
@@ -165,6 +169,9 @@ enum Cmd {
         /// Marble's staged Fastbootd drivers, dependencies and load list.
         #[arg(long)]
         marble_fastboot_modules: Option<PathBuf>,
+        /// Optional static/Android aarch64 `ntfs-3g` binary to bundle at `/system/bin/ntfs-3g`.
+        #[arg(long = "ntfs-3g")]
+        ntfs_3g: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -276,6 +283,7 @@ fn main() -> Result<()> {
             mono_license,
             ksu_lkm,
             ksu_init,
+            ntfs_3g,
             no_builtin_ksu,
             partition_size,
             rollback_index,
@@ -367,6 +375,11 @@ fn main() -> Result<()> {
                 rd.entries.retain(|e| e.name != "skyward-diag");
             }
 
+            if let Some(path) = &ntfs_3g {
+                let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                pack_ntfs_3g(&mut rd, bytes)?;
+            }
+
             if no_builtin_ksu {
                 rd.entries.retain(|e| e.name != paths::KSU_LKM && e.name != paths::KSU_INIT);
             } else {
@@ -390,7 +403,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, diag, marble_fastboot_modules, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, diag, marble_fastboot_modules, ntfs_3g, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -431,6 +444,10 @@ fn main() -> Result<()> {
             }
             if diag {
                 rd.add("skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
+            }
+            if let Some(path) = &ntfs_3g {
+                let bytes = read(path)?;
+                pack_ntfs_3g(&mut rd, bytes)?;
             }
             patch_prop_default(&mut rd)?;
             img.ramdisk = rd.encode()?;
@@ -578,6 +595,15 @@ fn pack_builtin_ksu_bundle(rd: &mut Ramdisk, lkm_bytes: Vec<u8>, init_bytes: Vec
     upsert_file(rd, paths::KSU_LKM, 0o644, lkm_bytes)?;
     upsert_file(rd, paths::KSU_INIT, 0o755, init_bytes)?;
     Ok(())
+}
+
+fn pack_ntfs_3g(rd: &mut Ramdisk, bytes: Vec<u8>) -> Result<()> {
+    let e_type = elf64_aarch64_type(&bytes, "ntfs-3g")?;
+    ensure!(
+        matches!(e_type, 2 | 3),
+        "ntfs-3g must be an ELF executable (ET_EXEC=2 or ET_DYN=3, got {e_type})"
+    );
+    upsert_file(rd, NTFS_3G_RAMDISK_PATH, 0o755, bytes)
 }
 
 /// Replace an existing regular file in `rd` (updating its mode) or add it with `mode`.
@@ -975,6 +1001,8 @@ mod tests {
             "ksu/kernelsu.ko",
             "--ksu-init",
             "ksu/ksuinit",
+            "--ntfs-3g",
+            "tools/ntfs-3g",
             "--partition-size",
             "104857600",
             "--rollback-index",
@@ -985,8 +1013,40 @@ mod tests {
         .expect("marble-66 CLI flags parse");
         assert!(matches!(
             cli.cmd,
-            Cmd::Marble66 { partition_size: 104_857_600, rollback_index: Some(1), diag: false, no_builtin_ksu: false, .. }
+            Cmd::Marble66 {
+                partition_size: 104_857_600,
+                rollback_index: Some(1),
+                diag: false,
+                no_builtin_ksu: false,
+                ntfs_3g: Some(_),
+                ..
+            }
         ));
+
+        let recovery_cli = Cli::try_parse_from([
+            "skyward-pack",
+            "recovery",
+            "--stock",
+            "stock.img",
+            "--binary",
+            "skyward",
+            "--system-init",
+            "system-init",
+            "--config",
+            "devices/ishtar.toml",
+            "--font",
+            "MiSansVF.ttf",
+            "--mono",
+            "KirkMono-Regular.ttf",
+            "--mono-license",
+            "KirkMono-OFL.txt",
+            "--ntfs-3g",
+            "tools/ntfs-3g",
+            "--out",
+            "out/recovery.img",
+        ])
+        .expect("recovery CLI flags parse");
+        assert!(matches!(recovery_cli.cmd, Cmd::Recovery { ntfs_3g: Some(_), .. }));
     }
 
     fn fake_elf64_aarch64(e_type: u16, e_machine: u16, tail: &[u8]) -> Vec<u8> {
@@ -1026,6 +1086,30 @@ mod tests {
         assert!(pack_builtin_ksu_bundle(&mut rd, x86_lkm, good_init.clone()).is_err(), "x86_64 LKM rejected");
         assert!(pack_builtin_ksu_bundle(&mut rd, k510_lkm, good_init.clone()).is_err(), "5.10 vermagic rejected");
         assert!(pack_builtin_ksu_bundle(&mut rd, good_lkm, fake_elf64_aarch64(3, 62, b"x86")).is_err(), "x86_64 ksuinit rejected");
+    }
+
+    #[test]
+    fn pack_ntfs_3g_validates_elf_and_packs_at_system_bin_with_0755() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        let static_bin = fake_elf64_aarch64(2, 183, b"ntfs-3g-static");
+        let pie_bin = fake_elf64_aarch64(3, 183, b"ntfs-3g-pie");
+
+        pack_ntfs_3g(&mut rd, static_bin.clone()).unwrap();
+        let entry = rd.find(NTFS_3G_RAMDISK_PATH).expect("ntfs-3g packed");
+        assert_eq!(entry.mode, S_IFREG | 0o755);
+        assert_eq!(entry.data, static_bin);
+
+        // Replacing an existing entry updates both contents and mode cleanly.
+        rd.entries.iter_mut().find(|e| e.name == NTFS_3G_RAMDISK_PATH).unwrap().mode = S_IFREG | 0o644;
+        pack_ntfs_3g(&mut rd, pie_bin.clone()).unwrap();
+        let updated = rd.find(NTFS_3G_RAMDISK_PATH).unwrap();
+        assert_eq!(updated.mode, S_IFREG | 0o755);
+        assert_eq!(updated.data, pie_bin);
+
+        // Reject invalid magic, non-AArch64, and ET_REL objects.
+        assert!(pack_ntfs_3g(&mut rd, b"not an elf".to_vec()).is_err());
+        assert!(pack_ntfs_3g(&mut rd, fake_elf64_aarch64(2, 62, b"x86_64")).is_err());
+        assert!(pack_ntfs_3g(&mut rd, fake_elf64_aarch64(1, 183, b"relocatable")).is_err());
     }
 
     #[test]

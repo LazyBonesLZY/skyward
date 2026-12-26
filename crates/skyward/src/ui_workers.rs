@@ -978,7 +978,7 @@ impl Pages<'_> {
 }
 
 impl Pages<'_> {
-    pub(super) fn take_in(&mut self, drive_told: Option<Option<UsbDrive>>, now: u64) -> Result<()> {
+    pub(super) fn take_in(&mut self, drive_told: Option<DriveEvent>, now: u64) -> Result<()> {
         let requests = match &self.control {
             Some(c) => match c.requests() {
                 Ok(reqs) => reqs,
@@ -999,7 +999,7 @@ impl Pages<'_> {
         for came in incoming {
             let effects = match came {
                 Incoming::Arrived => self.app.arrive(),
-                Incoming::Drive(drive) => self.app.set_usb_drive(drive),
+                Incoming::Drive(drive) => self.apply_drive_event(drive),
                 Incoming::Asked(asked) => {
                     skyward_sys::kmsg(&format!("asked on the recovery socket: {asked:?}"))?;
                     answer(asked, self.fastboot)
@@ -1143,7 +1143,9 @@ impl Pages<'_> {
             Effect::Paste { op, paths, into, clash } => self.paste(op, paths, into, clash, now)?,
             Effect::Delete(paths) => {
                 ensure!(self.worker.is_none(), "work on files is under way already");
-                self.worker = Some(filework::Worker::start(filework::Task::Delete { paths: paths.iter().map(PathBuf::from).collect() })?);
+                let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                let usb_remount = self.usb_mount().map(|m| usb_parts_for_paths(m, &targets)).unwrap_or_default();
+                self.worker = Some(filework::Worker::start(filework::Task::Delete { paths: targets, usb_remount })?);
                 self.app.file_job_started(FileTask::Delete { paths });
             }
             Effect::StopJob => self.worker.as_ref().context("there is no work on files to stop")?.stop(),
@@ -1155,14 +1157,17 @@ impl Pages<'_> {
             Effect::Restore { place, name, parts } => self.restore(place, &name, parts, now)?,
             Effect::FindBackups { storage, usb } => {
                 refresh_fstab_ui_state(&mut self.app, self.info.slot);
-                find_backups(&mut self.app, storage, usb, now);
+                let usb_mount = self.usb_mount().cloned();
+                find_backups(&mut self.app, usb_mount.as_ref(), storage, usb, now);
             }
             Effect::DeleteBackup { place, name } => {
-                let deleted = delete_backup(place, &backups_in(place).join(&name)).map_err(|e| format!("{e:#}"));
+                let folder = self.resolve_backup_folder(place, &name);
+                let deleted = delete_backup(place, self.usb_mount(), &folder).map_err(|e| format!("{e:#}"));
                 return Ok(self.app.backup_deleted(deleted, now));
             }
             Effect::NameBackup { place, folder, name, note } => {
-                let named = name_backup(place, &backups_in(place).join(&folder), name.as_deref(), note.as_deref()).map_err(|e| format!("{e:#}"));
+                let path = self.resolve_backup_folder(place, &folder);
+                let named = name_backup(place, self.usb_mount(), &path, name.as_deref(), note.as_deref()).map_err(|e| format!("{e:#}"));
                 self.app.backup_named(named, now);
             }
             Effect::StopBackup => self.backuper.as_ref().context("there is no backup or restore to stop")?.stop(),
@@ -1233,33 +1238,42 @@ impl Pages<'_> {
                 }
             },
             Effect::SetMode { path, mode } => {
-                let outcome = skyward_files::set_mode(Path::new(&path), mode).map_err(|e| format!("{e:#}"));
+                let target = Path::new(&path);
+                let outcome = with_usb_writable(self.usb_mount(), target, || skyward_files::set_mode(target, mode)).map_err(|e| format!("{e:#}"));
                 self.app.mode_set(mode, outcome, now);
             }
             Effect::OpenText(path) => {
                 let read = skyward_files::read_up_to(Path::new(&path), skyward_ui::editor::MAX_BYTES).map_err(|e| format!("{e:#}"));
                 self.app.text_opened(&self.fonts, path, read, now);
             }
-            Effect::SaveText { path, bytes } => match skyward_files::replace(Path::new(&path), &bytes) {
-                Ok(()) => {
-                    self.app.text_saved(Ok(()), now);
-                    let folder = self.app.state.files.path.clone();
-                    list(&mut self.app, folder)?;
+            Effect::SaveText { path, bytes } => {
+                let target = Path::new(&path);
+                match with_usb_writable(self.usb_mount(), target, || skyward_files::replace(target, &bytes)) {
+                    Ok(()) => {
+                        self.app.text_saved(Ok(()), now);
+                        let folder = self.app.state.files.path.clone();
+                        list(&mut self.app, folder)?;
+                    }
+                    Err(e) => self.app.text_saved(Err(format!("{e:#}")), now),
                 }
-                Err(e) => self.app.text_saved(Err(format!("{e:#}")), now),
-            },
-            Effect::Rename { path, name } => match skyward_files::rename(Path::new(&path), &name) {
-                Ok(_) => {
-                    self.app.renamed(Ok(()), now);
-                    let folder = self.app.state.files.path.clone();
-                    list(&mut self.app, folder)?;
+            }
+            Effect::Rename { path, name } => {
+                let target = Path::new(&path);
+                match with_usb_writable(self.usb_mount(), target, || skyward_files::rename(target, &name)) {
+                    Ok(_) => {
+                        self.app.renamed(Ok(()), now);
+                        let folder = self.app.state.files.path.clone();
+                        list(&mut self.app, folder)?;
+                    }
+                    Err(e) if e.is::<skyward_files::Taken>() => self.app.renamed(Err(RenameRefused::Taken), now),
+                    Err(e) => self.app.renamed(Err(RenameRefused::Failed(format!("{e:#}"))), now),
                 }
-                Err(e) if e.is::<skyward_files::Taken>() => self.app.renamed(Err(RenameRefused::Taken), now),
-                Err(e) => self.app.renamed(Err(RenameRefused::Failed(format!("{e:#}"))), now),
-            },
+            }
             Effect::MakeFolder { into, name } => {
                 let at = Path::new(&into);
-                match ownership(at).and_then(|ownership| skyward_files::make_folder(at, &name, ownership)) {
+                match with_usb_writable(self.usb_mount(), at, || {
+                    ownership(at).and_then(|ownership| skyward_files::make_folder(at, &name, ownership))
+                }) {
                     Ok(_) => {
                         list(&mut self.app, into)?;
                         self.app.folder_made(Ok(name), now);
@@ -1269,7 +1283,9 @@ impl Pages<'_> {
             }
             Effect::MakeFile { into, name } => {
                 let at = Path::new(&into);
-                match ownership(at).and_then(|ownership| skyward_files::new_file(at, &name, ownership)) {
+                match with_usb_writable(self.usb_mount(), at, || {
+                    ownership(at).and_then(|ownership| skyward_files::new_file(at, &name, ownership))
+                }) {
                     Ok(_) => {
                         list(&mut self.app, into)?;
                         self.app.file_made(&self.fonts, Ok(name), now);
@@ -1461,9 +1477,19 @@ impl Pages<'_> {
             }
         };
         let to = PathBuf::from(&into);
+        let usb_remount = self
+            .usb_mount()
+            .map(|m| {
+                let mut touched = vec![to.clone()];
+                if op == FileOp::Move {
+                    touched.extend(from.iter().cloned());
+                }
+                usb_parts_for_paths(m, &touched)
+            })
+            .unwrap_or_default();
         let (task, shown) = match op {
-            FileOp::Copy => (filework::Task::Copy { from, into: to, clash, ownership }, FileTask::Copy { paths, into }),
-            FileOp::Move => (filework::Task::Move { from, into: to, clash, ownership }, FileTask::Move { paths, into }),
+            FileOp::Copy => (filework::Task::Copy { from, into: to, clash, ownership, usb_remount }, FileTask::Copy { paths, into }),
+            FileOp::Move => (filework::Task::Move { from, into: to, clash, ownership, usb_remount }, FileTask::Move { paths, into }),
         };
         self.worker = Some(filework::Worker::start(task)?);
         self.app.file_job_started(shown);
@@ -1523,7 +1549,22 @@ impl Pages<'_> {
             self.app.report(busy_work_message(self.app.state.lang), now);
             return Ok(());
         }
-        let into = backups_in(place);
+        let (into, remount) = if place == Place::UsbDrive {
+            let Some(part) = self.usb_mount().and_then(UsbMount::preferred_writable_part).cloned() else {
+                self.app.report(
+                    self.app.state.lang.among(
+                        "当前没有可写入的 U 盘分区",
+                        "目前沒有可寫入的 USB 隨身碟分割區",
+                        "No writable USB partition is mounted",
+                    ),
+                    now,
+                );
+                return Ok(());
+            };
+            (part.mountpoint.join(skyward_backup::FOLDER), Some(part))
+        } else {
+            (backups_in(place), None)
+        };
         let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
         let ownership = match ownership(there) {
             Ok(ownership) => ownership,
@@ -1543,7 +1584,7 @@ impl Pages<'_> {
             ownership,
             compress,
             verify,
-            remount: (place == Place::UsbDrive).then(|| PathBuf::from(USB_DRIVE)),
+            remount,
             made,
             device: self.cfg.device.codename.clone(),
             system: self.info.os_version.clone(),
@@ -1565,7 +1606,7 @@ impl Pages<'_> {
                 size: p.size,
             })
             .collect();
-        self.backuper = Some(backup::Worker::start_with_fstab(backup::Task::Backup(task), extra_fstab)?);
+        self.backuper = Some(backup::Worker::start_with_fstab(backup::Task::Backup(Box::new(task)), extra_fstab)?);
         self.app.backup_started(false, place, verify);
         Ok(())
     }
@@ -1580,7 +1621,7 @@ impl Pages<'_> {
             return Ok(());
         }
         let task = backup::RestoreTask {
-            folder: backups_in(place).join(name),
+            folder: self.resolve_backup_folder(place, name),
             parts,
             device: self.cfg.device.codename.clone(),
             android: self.info.android.clone(),

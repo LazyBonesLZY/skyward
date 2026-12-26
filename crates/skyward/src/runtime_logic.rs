@@ -4,6 +4,7 @@
 //! and recovery worker loop.
 
 use anyhow::{Context, Result};
+use skyward_block::usb::{Drive, MountedPart, UsbMount};
 use skyward_vab::Slot;
 use std::fs;
 use std::io::ErrorKind;
@@ -83,6 +84,111 @@ pub fn should_rebind_usb_gadget(
     }
     *last_rebind_ms = Some(now_ms);
     UsbGadgetAction::RebindUnbound
+}
+
+/// Action to take after comparing the currently plugged USB drives snapshot
+/// against the newly discovered ready drives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsbWatchAction {
+    /// Steady state, debouncing a topology change, or deferring a remount
+    /// while a USB-using worker is active.
+    NoChange,
+    /// All USB drives were unplugged: unmount everything and clear UI state.
+    Unplug,
+    /// A new or updated set of ready drives has settled across two polls:
+    /// unmount any prior mount and mount this snapshot.
+    Mount(Vec<Drive>),
+}
+
+/// Reconcile ready USB drives against the currently active mounted snapshot
+/// and the pending debounce snapshot:
+/// - Immediately emits [`UsbWatchAction::Unplug`] when all drives vanish.
+/// - Detects any disk addition/removal OR partition list change (`parts`) so
+///   late-arriving partitions (`sdg2`, `sdg3`) or additional LUNs/disks (`sdh`)
+///   trigger a clean remount once stable for one poll interval.
+/// - Defers non-removal topology remounts while `busy` is true (e.g. during an
+///   active backup, install, or file manager job).
+pub fn reconcile_usb_drives(
+    active: Option<&[Drive]>,
+    pending: &mut Option<Vec<Drive>>,
+    ready: Vec<Drive>,
+    busy: bool,
+) -> UsbWatchAction {
+    if ready.is_empty() {
+        *pending = None;
+        return if active.is_some() { UsbWatchAction::Unplug } else { UsbWatchAction::NoChange };
+    }
+    if active == Some(ready.as_slice()) {
+        *pending = None;
+        return UsbWatchAction::NoChange;
+    }
+    let removed = active.is_some_and(|prev| {
+        prev.iter().any(|old| {
+            !ready.iter().any(|cur| {
+                cur.disk == old.disk && old.parts.iter().all(|part| cur.parts.contains(part))
+            })
+        })
+    });
+    if busy && !removed {
+        *pending = None;
+        return UsbWatchAction::NoChange;
+    }
+    if pending.as_deref() == Some(ready.as_slice()) {
+        *pending = None;
+        UsbWatchAction::Mount(ready)
+    } else {
+        *pending = Some(ready);
+        UsbWatchAction::NoChange
+    }
+}
+
+/// Resolve a USB backup entry name (either `<stamp>` for single-partition mode
+/// or `<part>/<stamp>` for multi-partition mode) back to its on-disk folder.
+pub fn resolve_usb_backup_folder(
+    usb_root: &Path,
+    mount: Option<&UsbMount>,
+    backup_folder: &str,
+    name: &str,
+) -> PathBuf {
+    if let Some((part, stamp)) = name.split_once('/')
+        && !part.is_empty()
+        && !stamp.is_empty()
+        && !part.contains("..")
+        && !stamp.contains("..")
+        && !stamp.contains('/')
+    {
+        if let Some(m) = mount
+            && let Some(found) = m.parts.iter().find(|p| p.part == part)
+        {
+            return found.mountpoint.join(backup_folder).join(stamp);
+        }
+        return usb_root.join(part).join(backup_folder).join(stamp);
+    }
+    if let Some(m) = mount
+        && m.container_tmpfs
+    {
+        for part in &m.parts {
+            let candidate = part.mountpoint.join(backup_folder).join(name);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    usb_root.join(backup_folder).join(name)
+}
+
+/// Collect the deduplicated set of mounted USB partitions covering any path
+/// in `paths` (e.g. copy destination, move source + destination, delete targets).
+pub fn usb_parts_for_paths(mount: &UsbMount, paths: &[PathBuf]) -> Vec<MountedPart> {
+    let mut parts: Vec<MountedPart> = Vec::new();
+    for path in paths {
+        if let Some(part) = mount.part_for_path(path)
+            && !parts.iter().any(|existing| existing.mountpoint == part.mountpoint)
+        {
+            parts.push(part.clone());
+        }
+    }
+    parts
 }
 
 /// Snapshot of active background workers that touch storage, `/metadata`, or
@@ -468,5 +574,96 @@ mod tests {
         let mut secret = b"pin-1234".to_vec();
         zeroize(&mut secret);
         assert_eq!(secret, vec![0u8; 8]);
+    }
+
+    fn drive(disk: &str, parts: &[(&str, u64)]) -> Drive {
+        Drive {
+            disk: disk.into(),
+            bytes: parts.iter().map(|(_, b)| *b).sum::<u64>().max(1 << 30),
+            parts: parts.iter().map(|(n, b)| ((*n).into(), *b)).collect(),
+        }
+    }
+
+    #[test]
+    fn reconcile_usb_drives_detects_late_partitions_multi_disk_and_busy_deferral() {
+        let mut pending = None;
+        let sdg_one = vec![drive("sdg", &[("sdg1", 10 << 30)])];
+        let sdg_two = vec![drive("sdg", &[("sdg1", 10 << 30), ("sdg2", 20 << 30)])];
+        let two_disks = vec![
+            drive("sdg", &[("sdg1", 10 << 30), ("sdg2", 20 << 30)]),
+            drive("sdh", &[("sdh1", 32 << 30)]),
+        ];
+
+        // First poll seeds pending; second identical poll mounts.
+        assert_eq!(reconcile_usb_drives(None, &mut pending, sdg_one.clone(), false), UsbWatchAction::NoChange);
+        assert_eq!(reconcile_usb_drives(None, &mut pending, sdg_one.clone(), false), UsbWatchAction::Mount(sdg_one.clone()));
+
+        // Steady state does nothing.
+        assert_eq!(reconcile_usb_drives(Some(&sdg_one), &mut pending, sdg_one.clone(), false), UsbWatchAction::NoChange);
+
+        // Late-arriving partition sdg2 is detected and remounts after 1-tick settle.
+        assert_eq!(reconcile_usb_drives(Some(&sdg_one), &mut pending, sdg_two.clone(), false), UsbWatchAction::NoChange);
+        assert_eq!(reconcile_usb_drives(Some(&sdg_one), &mut pending, sdg_two.clone(), false), UsbWatchAction::Mount(sdg_two.clone()));
+
+        // Second disk arriving while busy is deferred until idle.
+        assert_eq!(reconcile_usb_drives(Some(&sdg_two), &mut pending, two_disks.clone(), true), UsbWatchAction::NoChange);
+        assert_eq!(reconcile_usb_drives(Some(&sdg_two), &mut pending, two_disks.clone(), true), UsbWatchAction::NoChange);
+        assert_eq!(reconcile_usb_drives(Some(&sdg_two), &mut pending, two_disks.clone(), false), UsbWatchAction::NoChange);
+        assert_eq!(reconcile_usb_drives(Some(&sdg_two), &mut pending, two_disks.clone(), false), UsbWatchAction::Mount(two_disks.clone()));
+
+        // Partial unplug settles to remaining disk; full unplug fires immediately even if busy.
+        assert_eq!(reconcile_usb_drives(Some(&two_disks), &mut pending, sdg_two.clone(), true), UsbWatchAction::NoChange);
+        assert_eq!(reconcile_usb_drives(Some(&two_disks), &mut pending, sdg_two.clone(), true), UsbWatchAction::Mount(sdg_two.clone()));
+        assert_eq!(reconcile_usb_drives(Some(&sdg_two), &mut pending, Vec::new(), true), UsbWatchAction::Unplug);
+        assert_eq!(reconcile_usb_drives(None, &mut pending, Vec::new(), false), UsbWatchAction::NoChange);
+    }
+
+    #[test]
+    fn usb_backup_folder_resolution_and_mountpoint_lookup_handle_multi_partition() {
+        use skyward_block::usb::MountedFs;
+
+        let p1 = MountedPart {
+            disk: "sdg".into(),
+            part: "sdg1".into(),
+            dev: PathBuf::from("/dev/block/sdg1"),
+            mountpoint: PathBuf::from("/mnt/usb/sdg1"),
+            fs: MountedFs::Kernel { fs: "vfat", ro_options: "utf8".into() },
+            bytes: 4 << 30,
+        };
+        let p2 = MountedPart {
+            disk: "sdg".into(),
+            part: "sdg10".into(),
+            dev: PathBuf::from("/dev/block/sdg10"),
+            mountpoint: PathBuf::from("/mnt/usb/sdg10"),
+            fs: MountedFs::Ntfs3g { bin: PathBuf::from("/system/bin/ntfs-3g") },
+            bytes: 64 << 30,
+        };
+        let mount = UsbMount {
+            root: PathBuf::from("/mnt/usb"),
+            parts: vec![p1.clone(), p2.clone()],
+            skipped: Vec::new(),
+            container_tmpfs: true,
+        };
+
+        assert_eq!(
+            resolve_usb_backup_folder(Path::new("/mnt/usb"), Some(&mount), "Skyward/backups", "sdg10/20261226-105000"),
+            PathBuf::from("/mnt/usb/sdg10/Skyward/backups/20261226-105000")
+        );
+        assert_eq!(
+            resolve_usb_backup_folder(Path::new("/mnt/usb"), None, "Skyward/backups", "20261226-105000"),
+            PathBuf::from("/mnt/usb/Skyward/backups/20261226-105000")
+        );
+
+        let parts = usb_parts_for_paths(
+            &mount,
+            &[
+                PathBuf::from("/sdcard/foo.zip"),
+                PathBuf::from("/mnt/usb"),
+                PathBuf::from("/mnt/usb/sdg10/a.zip"),
+                PathBuf::from("/mnt/usb/sdg10/b.zip"),
+                PathBuf::from("/mnt/usb/sdg1/c.zip"),
+            ],
+        );
+        assert_eq!(parts, vec![p2, p1], "deduplicates repeated partition and ignores non-USB/container paths");
     }
 }

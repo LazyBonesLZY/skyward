@@ -3,6 +3,7 @@
 
 use crate::relabel;
 use anyhow::Result;
+use skyward_block::usb::MountedPart;
 use skyward_files::{Cancelled, Clash, Ownership, Progress, Relabeling};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -14,9 +15,9 @@ use std::time::{Duration, Instant};
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 pub enum Task {
-    Copy { from: Vec<PathBuf>, into: PathBuf, clash: Clash, ownership: Ownership },
-    Move { from: Vec<PathBuf>, into: PathBuf, clash: Clash, ownership: Ownership },
-    Delete { paths: Vec<PathBuf> },
+    Copy { from: Vec<PathBuf>, into: PathBuf, clash: Clash, ownership: Ownership, usb_remount: Vec<MountedPart> },
+    Move { from: Vec<PathBuf>, into: PathBuf, clash: Clash, ownership: Ownership, usb_remount: Vec<MountedPart> },
+    Delete { paths: Vec<PathBuf>, usb_remount: Vec<MountedPart> },
     /// Give the data partition's files the labels the rules in `rules`
     /// give them.
     Relabel { rules: Vec<PathBuf> },
@@ -58,12 +59,45 @@ impl Worker {
                 last = Some(event);
             };
             let mut progress = |p: Progress| report(Event::Progress(p));
-            let ended = match task {
-                Task::Copy { from, into, clash, ownership } => skyward_files::copy(&from, &into, clash, ownership, &stop, &mut progress),
-                Task::Move { from, into, clash, ownership } => {
-                    skyward_files::move_into(&from, &into, clash, ownership, &stop, &mut progress)
+            let with_usb = |parts: Vec<MountedPart>, work: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+                let mut toggled: Vec<MountedPart> = Vec::with_capacity(parts.len());
+                for part in parts {
+                    if let Err(e) = part.set_writable(true) {
+                        for prev in toggled.iter().rev() {
+                            let _ = prev.set_writable(false);
+                        }
+                        return Err(e);
+                    }
+                    toggled.push(part);
                 }
-                Task::Delete { paths } => skyward_files::delete(&paths, &stop, &mut progress),
+                let done = work();
+                if !toggled.is_empty() {
+                    unsafe { libc::sync() };
+                }
+                let mut restore_err = None;
+                for part in toggled.iter().rev() {
+                    if let Err(e) = part.set_writable(false)
+                        && restore_err.is_none()
+                    {
+                        restore_err = Some(e);
+                    }
+                }
+                done?;
+                if let Some(e) = restore_err {
+                    return Err(e);
+                }
+                Ok(())
+            };
+            let ended = match task {
+                Task::Copy { from, into, clash, ownership, usb_remount } => {
+                    with_usb(usb_remount, &mut || skyward_files::copy(&from, &into, clash, ownership, &stop, &mut progress))
+                }
+                Task::Move { from, into, clash, ownership, usb_remount } => {
+                    with_usb(usb_remount, &mut || skyward_files::move_into(&from, &into, clash, ownership, &stop, &mut progress))
+                }
+                Task::Delete { paths, usb_remount } => {
+                    with_usb(usb_remount, &mut || skyward_files::delete(&paths, &stop, &mut progress))
+                }
                 Task::Relabel { rules } => relabel::run(&rules, &stop, &mut |r| report(Event::Relabeling(r))),
             };
             // Work that stops or fails shows how far it came in the end.

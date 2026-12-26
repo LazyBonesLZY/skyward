@@ -10,6 +10,9 @@ use crate::merge;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
+use crate::runtime_logic::{
+    reconcile_usb_drives, resolve_usb_backup_folder, usb_parts_for_paths, UsbWatchAction,
+};
 use crate::secure;
 use crate::services;
 use crate::settings;
@@ -28,7 +31,7 @@ use skyward_sys::bcb::{self, Keeps, Work, REFORMATS};
 use skyward_sys::control::{Control, Request};
 use skyward_sys::Power;
 use skyward_files::Ownership;
-use skyward_block::usb::{self, Drive};
+use skyward_block::usb::{self, Drive, UsbMount};
 use skyward_net::download;
 use skyward_net::http::Servers;
 use skyward_net::release::{Installed, Release};
@@ -430,9 +433,8 @@ fn backups_in(place: Place) -> PathBuf {
     in_place(place, skyward_backup::FOLDER)
 }
 
-fn backups_at(place: Place) -> Result<Vec<BackupEntry>> {
-    let folder = backups_in(place);
-    let entries = match fs::read_dir(&folder) {
+fn backups_in_folder(place: Place, folder: &Path, prefix: Option<&str>) -> Result<Vec<BackupEntry>> {
+    let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("read {}", folder.display())),
@@ -440,12 +442,50 @@ fn backups_at(place: Place) -> Result<Vec<BackupEntry>> {
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("read {}", folder.display()))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !entry.file_type().with_context(|| format!("look at {}", entry.path().display()))?.is_dir() {
+        let stamp = entry.file_name().to_string_lossy().into_owned();
+        if stamp.starts_with('.') || !entry.file_type().with_context(|| format!("look at {}", entry.path().display()))?.is_dir() {
             continue;
         }
+        let name = match prefix {
+            Some(part) => format!("{part}/{stamp}"),
+            None => stamp,
+        };
         let held = skyward_backup::Manifest::read(&entry.path()).map(|m| held(&m)).map_err(|e| format!("{e:#}"));
         found.push(BackupEntry { place, name, held });
+    }
+    Ok(found)
+}
+
+fn backups_at(place: Place, usb_mount: Option<&UsbMount>) -> Result<Vec<BackupEntry>> {
+    if place == Place::Storage {
+        return backups_in_folder(Place::Storage, &backups_in(Place::Storage), None);
+    }
+    let mut found = Vec::new();
+    if let Some(mount) = usb_mount {
+        if mount.container_tmpfs {
+            for part in &mount.parts {
+                let folder = part.mountpoint.join(skyward_backup::FOLDER);
+                found.extend(backups_in_folder(Place::UsbDrive, &folder, Some(&part.part))?);
+            }
+        } else {
+            let folder = mount.root.join(skyward_backup::FOLDER);
+            found.extend(backups_in_folder(Place::UsbDrive, &folder, None)?);
+        }
+        return Ok(found);
+    }
+    // Defensive fallback if /mnt/usb was mounted outside UsbMount: scan both
+    // /mnt/usb/Skyward/backups and /mnt/usb/*/Skyward/backups.
+    found.extend(backups_in_folder(Place::UsbDrive, &backups_in(Place::UsbDrive), None)?);
+    if let Ok(entries) = fs::read_dir(USB_DRIVE) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let part = entry.file_name().to_string_lossy().into_owned();
+                if !part.starts_with('.') && part != "Skyward" {
+                    let folder = entry.path().join(skyward_backup::FOLDER);
+                    found.extend(backups_in_folder(Place::UsbDrive, &folder, Some(&part))?);
+                }
+            }
+        }
     }
     Ok(found)
 }
@@ -464,11 +504,11 @@ fn held(m: &skyward_backup::Manifest) -> Held {
     }
 }
 
-fn find_backups(app: &mut App, storage: bool, usb: bool, now: u64) {
+fn find_backups(app: &mut App, usb_mount: Option<&UsbMount>, storage: bool, usb: bool, now: u64) {
     let mut found = Vec::new();
     for (place, look) in [(Place::Storage, storage), (Place::UsbDrive, usb)] {
         if look {
-            match backups_at(place) {
+            match backups_at(place, usb_mount) {
                 Ok(mut there) => found.append(&mut there),
                 Err(e) => app.report(&format!("{e:#}"), now),
             }
@@ -477,26 +517,33 @@ fn find_backups(app: &mut App, storage: bool, usb: bool, now: u64) {
     app.set_backups(found);
 }
 
-fn change_backups(place: Place, change: impl FnOnce() -> Result<()>) -> Result<()> {
-    let drive = Path::new(USB_DRIVE);
-    if place == Place::UsbDrive {
-        skyward_block::mount::remount_writable(drive, true)?;
-    }
-    let changed = change();
-    if place == Place::UsbDrive {
-        let read_only = skyward_block::mount::remount_writable(drive, false);
-        changed?;
-        return read_only;
-    }
-    changed
+fn with_usb_writable<T>(usb_mount: Option<&UsbMount>, target: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let Some(part) = usb_mount.and_then(|m| m.part_for_path(target)) else {
+        return work();
+    };
+    part.set_writable(true)?;
+    let done = work();
+    unsafe { libc::sync() };
+    let read_only = part.set_writable(false);
+    let value = done?;
+    read_only?;
+    Ok(value)
 }
 
-fn delete_backup(place: Place, folder: &Path) -> Result<()> {
-    change_backups(place, || fs::remove_dir_all(folder).with_context(|| format!("delete {}", folder.display())))
+fn change_backups(place: Place, usb_mount: Option<&UsbMount>, folder: &Path, change: impl FnOnce() -> Result<()>) -> Result<()> {
+    if place == Place::UsbDrive {
+        with_usb_writable(usb_mount, folder, change)
+    } else {
+        change()
+    }
 }
 
-fn name_backup(place: Place, folder: &Path, name: Option<&str>, note: Option<&str>) -> Result<()> {
-    change_backups(place, || {
+fn delete_backup(place: Place, usb_mount: Option<&UsbMount>, folder: &Path) -> Result<()> {
+    change_backups(place, usb_mount, folder, || fs::remove_dir_all(folder).with_context(|| format!("delete {}", folder.display())))
+}
+
+fn name_backup(place: Place, usb_mount: Option<&UsbMount>, folder: &Path, name: Option<&str>, note: Option<&str>) -> Result<()> {
+    change_backups(place, usb_mount, folder, || {
         let manifest = skyward_backup::Manifest::call(folder, name, note)?;
         skyward_sys::kmsg(&format!("the backup in {} is called {:?}, with the note {:?}", folder.display(), manifest.name, manifest.note))
     })
@@ -541,51 +588,80 @@ fn unix_ms_now() -> Result<i64> {
 }
 
 struct Plugged {
-    drive: Drive,
-    shown: Result<(), String>,
+    drives: Vec<Drive>,
+    shown: Result<UsbMount, String>,
 }
 
-fn look_for_drive(plugged: &mut Option<Plugged>, seen: &mut Option<String>) -> Result<Option<Option<UsbDrive>>> {
-    let drives = usb::drives()?;
-    if let Some(p) = plugged {
-        if drives.iter().any(|d| d.ready() && d.disk == p.drive.disk) {
-            return Ok(None);
+enum DriveEvent {
+    Changed(Option<UsbDrive>),
+    Remounted(UsbDrive),
+}
+
+fn look_for_drive(
+    plugged: &mut Option<Plugged>,
+    seen: &mut Option<Vec<Drive>>,
+    busy: bool,
+) -> Result<Option<DriveEvent>> {
+    let ready: Vec<Drive> = usb::drives()?.into_iter().filter(Drive::ready).collect();
+    let active = plugged.as_ref().map(|p| p.drives.as_slice());
+    match reconcile_usb_drives(active, seen, ready, busy) {
+        UsbWatchAction::NoChange => Ok(None),
+        UsbWatchAction::Unplug => {
+            if let Some(old) = plugged.take() {
+                let disks: Vec<&str> = old.drives.iter().map(|d| d.disk.as_str()).collect();
+                if let Ok(mount) = old.shown {
+                    for (point, err) in mount.unmount() {
+                        let _ = skyward_sys::kmsg(&format!("unmount USB {}: {err:#}", point.display()));
+                    }
+                }
+                let _ = skyward_sys::kmsg(&format!("USB drive {} is gone", disks.join(", ")));
+            }
+            Ok(Some(DriveEvent::Changed(None)))
         }
-        if p.shown.is_ok()
-            && let Err(e) = skyward_block::mount::umount_detach(Path::new(USB_DRIVE))
-        {
-            let _ = skyward_sys::kmsg(&format!("detach USB drive {}: {e:#}", p.drive.disk));
+        UsbWatchAction::Mount(drives) => {
+            let was_plugged = plugged.is_some();
+            if let Some(old) = plugged.take()
+                && let Ok(mount) = old.shown
+            {
+                for (point, err) in mount.unmount() {
+                    let _ = skyward_sys::kmsg(&format!("unmount previous USB {}: {err:#}", point.display()));
+                }
+            }
+            let disks: Vec<&str> = drives.iter().map(|d| d.disk.as_str()).collect();
+            let shown = match usb::mount_all(&drives, Path::new(USB_DRIVE)) {
+                Ok(mount) => {
+                    let summary: Vec<String> = mount
+                        .parts
+                        .iter()
+                        .map(|p| format!("{} at {} as {}", p.part, p.mountpoint.display(), p.fs.name()))
+                        .collect();
+                    let space_note = mount
+                        .total_space()
+                        .map(|s| format!(" ({} free / {} total)", s.available, s.total))
+                        .unwrap_or_default();
+                    let _ = skyward_sys::kmsg(&format!("USB shown: {}{space_note}", summary.join(", ")));
+                    if !mount.skipped.is_empty() {
+                        let _ = skyward_sys::kmsg(&format!("USB skipped partitions: {}", mount.skipped.join("; ")));
+                    }
+                    Ok(mount)
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("USB drive {} not shown: {e:#}", disks.join(", ")));
+                    Err(format!("{e:#}"))
+                }
+            };
+            let told = match &shown {
+                Ok(_) => UsbDrive::Shown,
+                Err(why) => UsbDrive::Unreadable(why.clone()),
+            };
+            *plugged = Some(Plugged { drives, shown });
+            Ok(Some(if was_plugged {
+                DriveEvent::Remounted(told)
+            } else {
+                DriveEvent::Changed(Some(told))
+            }))
         }
-        let _ = skyward_sys::kmsg(&format!("USB drive {} is gone", p.drive.disk));
-        *plugged = None;
-        *seen = None;
-        return Ok(Some(None));
     }
-    let Some(drive) = drives.into_iter().find(Drive::ready) else {
-        *seen = None;
-        return Ok(None);
-    };
-    if seen.as_deref() != Some(drive.disk.as_str()) {
-        *seen = Some(drive.disk.clone());
-        return Ok(None);
-    }
-    let shown = match usb::mount(&drive, Path::new(USB_DRIVE)) {
-        Ok((part, filesystem)) => {
-            let _ = skyward_sys::kmsg(&format!("USB drive {part} shown at {USB_DRIVE} as {filesystem}"));
-            Ok(())
-        }
-        Err(e) => {
-            let _ = skyward_sys::kmsg(&format!("USB drive {} not shown: {e:#}", drive.disk));
-            Err(format!("{e:#}"))
-        }
-    };
-    let told = match &shown {
-        Ok(()) => UsbDrive::Shown,
-        Err(why) => UsbDrive::Unreadable(why.clone()),
-    };
-    *plugged = Some(Plugged { drive, shown });
-    *seen = None;
-    Ok(Some(Some(told)))
 }
 
 fn clash_rule(choice: ClashChoice) -> skyward_files::Clash {
@@ -818,7 +894,7 @@ enum Incoming {
     Arrived,
     Input(Event),
     Asked(Request),
-    Drive(Option<UsbDrive>),
+    Drive(DriveEvent),
 }
 
 fn answer(request: Request, fastboot: bool) -> Vec<Effect> {
@@ -1146,7 +1222,7 @@ struct Pages<'a> {
     skyward_updater: Option<updates::Worker>,
     shell: Option<pty::Shell>,
     plugged: Option<Plugged>,
-    seen: Option<String>,
+    seen: Option<Vec<Drive>>,
     drive_at: Instant,
 }
 
@@ -1478,13 +1554,10 @@ impl<'a> Pages<'a> {
         if let (Some(worker), false, false) = (self.systems_worker.as_mut(), self.switch_asked, self.fastboot) {
             worker.send(systems::Task::Resume);
         }
-        if let Some(drive_told) = look_for_drive(&mut self.plugged, &mut self.seen)? {
-            let fx = self.app.set_usb_drive(drive_told);
-            self.carry_out(fx, monotonic_ms())?;
-        } else if self.seen.is_some()
-            && let Some(drive_told) = look_for_drive(&mut self.plugged, &mut self.seen)?
-        {
-            let fx = self.app.set_usb_drive(drive_told);
+        // Seed USB drive detection once so any pre-connected drive settles
+        // through the 1s debounce in `turn()` and captures all partitions/LUNs.
+        if let Some(drive_told) = look_for_drive(&mut self.plugged, &mut self.seen, false)? {
+            let fx = self.apply_drive_event(drive_told);
             self.carry_out(fx, monotonic_ms())?;
         }
         self.was_usb_host = self.usb_host_active();
@@ -1623,7 +1696,8 @@ impl<'a> Pages<'a> {
         }
         let mut drive_told = None;
         if self.drive_at.elapsed().as_secs() >= 1 {
-            drive_told = look_for_drive(&mut self.plugged, &mut self.seen)?;
+            let usb_busy = self.usb_busy();
+            drive_told = look_for_drive(&mut self.plugged, &mut self.seen, usb_busy)?;
             self.drive_at = Instant::now();
             check_usb_edge = true;
         }
@@ -1941,8 +2015,41 @@ impl<'a> Pages<'a> {
         Ok(())
     }
 
+    pub(super) fn usb_mount(&self) -> Option<&UsbMount> {
+        self.plugged.as_ref().and_then(|p| p.shown.as_ref().ok())
+    }
+
+    pub(super) fn usb_busy(&self) -> bool {
+        self.installer.is_some() || self.backuper.is_some() || self.worker.is_some()
+    }
+
+    pub(super) fn resolve_backup_folder(&self, place: Place, name: &str) -> PathBuf {
+        if place == Place::UsbDrive {
+            resolve_usb_backup_folder(Path::new(USB_DRIVE), self.usb_mount(), skyward_backup::FOLDER, name)
+        } else {
+            backups_in(place).join(name)
+        }
+    }
+
+    pub(super) fn apply_drive_event(&mut self, event: DriveEvent) -> Vec<Effect> {
+        match event {
+            DriveEvent::Changed(drive) => self.app.set_usb_drive(drive),
+            DriveEvent::Remounted(told) => {
+                let mut fx = self.app.set_usb_drive(None);
+                fx.extend(self.app.set_usb_drive(Some(told)));
+                if self.app.screen() == Screen::Files
+                    && Path::new(&self.app.state.files.path).starts_with(USB_DRIVE)
+                {
+                    fx.push(Effect::ReadDir(USB_DRIVE.into()));
+                }
+                fx
+            }
+        }
+    }
+
     pub(super) fn usb_host_active(&self) -> bool {
         self.plugged.is_some()
+            || self.seen.is_some()
             || (self.cfg.device.codename == "marble" && crate::marble_usb_in_host_mode())
     }
 

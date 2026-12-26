@@ -221,8 +221,13 @@ mod sys {
         let (flags, own) = super::split_options(options);
         let (src, dst) = (cstr(device)?, cstr(target)?);
         let ty = CString::new(filesystem).with_context(|| format!("{filesystem} holds a NUL"))?;
-        let data = CString::new(own.as_str()).with_context(|| format!("{own} holds a NUL"))?;
-        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), flags as libc::c_ulong, data.as_ptr().cast()) } != 0 {
+        let data = if own.is_empty() {
+            None
+        } else {
+            Some(CString::new(own.as_str()).with_context(|| format!("{own} holds a NUL"))?)
+        };
+        let data_ptr = data.as_ref().map_or(null(), |d| d.as_ptr().cast());
+        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), flags as libc::c_ulong, data_ptr) } != 0 {
             return Err(os_error())
                 .with_context(|| format!("mount {} on {} as {filesystem} with {}", device.display(), target.display(), options.join(",")));
         }

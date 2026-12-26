@@ -64,6 +64,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lz4 python3-cryptography
       - name: Check packaging scripts and workflow sync
         run: |
+          bash -n scripts/build_ntfs3g_android.sh
           python3 -m py_compile scripts/*.py
           python3 -m unittest discover -s scripts -v
           diff -u ci/build.yml .github/workflows/build.yml
@@ -91,6 +92,15 @@ jobs:
           cargo ndk -t arm64-v8a --platform 30 build --locked --release
           -p skyward-system-init -p skyward-install --bin system-init --bin skyward-tools
           --target-dir target/system-init
+      - name: Restore cached static Android aarch64 ntfs-3g
+        id: ntfs3g-cache
+        uses: actions/cache@v6
+        with:
+          path: target/ntfs3g/ntfs-3g
+          key: ntfs3g-android-aarch64-api30-v1-${{ hashFiles('scripts/build_ntfs3g_android.sh', '.github/actions/setup/action.yml') }}
+      - name: Build static Android aarch64 ntfs-3g
+        if: steps.ntfs3g-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build_ntfs3g_android.sh --out target/ntfs3g/ntfs-3g
       - name: Build the packer
         run: cargo build --locked --release -p skyward-pack
       - name: Gather them
@@ -98,6 +108,7 @@ jobs:
           mkdir tools
           cp target/aarch64-linux-android/release/skyward target/release/skyward-pack tools/
           cp target/system-init/aarch64-linux-android/release/{system-init,skyward-tools} tools/
+          cp target/ntfs3g/ntfs-3g tools/
       - uses: actions/upload-artifact@v7
         with:
           name: tools
@@ -292,7 +303,7 @@ jobs:
           name: marble66-bundle
           path: marble66-bundle
       - name: Make the tools runnable
-        run: chmod +x tools/skyward tools/skyward-pack tools/system-init tools/skyward-tools
+        run: chmod +x tools/skyward tools/skyward-pack tools/system-init tools/skyward-tools tools/ntfs-3g
 
       - name: Restore Marble recovery base container
         id: base-cache
@@ -363,6 +374,7 @@ jobs:
             --modules-66 marble66-bundle/modules \
             --ksu-lkm ksu/kernelsu.ko \
             --ksu-init ksu/ksuinit \
+            --ntfs-3g tools/ntfs-3g \
             --partition-size 104857600 \
             --rollback-index 1 \
             --out "out/$name.img"
@@ -386,6 +398,7 @@ jobs:
             "lib/modules/6.6/qcom-hv-haptics.ko" \
             "skyward/lkm/kernelsu.ko" \
             "skyward/lkm/ksuinit" \
+            "system/bin/ntfs-3g" \
             "skyward/MiSansVF.ttf" \
             "skyward/KirkMono-Regular.ttf" \
             "skyward/device.toml"; do
@@ -484,7 +497,7 @@ jobs:
           name: tools
           path: tools
       - name: Make the tools runnable
-        run: chmod +x tools/skyward tools/skyward-pack
+        run: chmod +x tools/skyward tools/skyward-pack tools/ntfs-3g
       - name: Read the stock build the recovery is made on
         id: stock
         run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" >> "$GITHUB_OUTPUT"
@@ -514,7 +527,7 @@ jobs:
           mkdir out
           tools/skyward-pack recovery --stock stock/recovery.img --binary tools/skyward --system-init tools/system-init \
             --config "devices/$DEVICE.toml" --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf \
-            --mono-license resources/fonts/KirkMono-OFL.txt --out "out/$name.img"
+            --mono-license resources/fonts/KirkMono-OFL.txt --ntfs-3g tools/ntfs-3g --out "out/$name.img"
           echo "name=$name" >> "$GITHUB_OUTPUT"
       # The image is the whole partition, flashed as it is, and most of it
       # is the room the recovery leaves empty; it is handed out zipped.

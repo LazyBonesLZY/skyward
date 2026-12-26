@@ -7,6 +7,7 @@ import contextlib
 import io
 import os
 import struct
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -263,6 +264,24 @@ class TestStageMarble66Modules(unittest.TestCase):
         for wlan in ("qrtr-mhi", "cnss2", "qca_cld3_kiwi_v2"):
             self.assertNotIn(wlan, run6_load)
             self.assertNotIn(f"{wlan}.ko", run6_deps)
+
+
+class TestBuildNtfs3gScript(unittest.TestCase):
+    def test_script_syntax_and_pinned_source_flags(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        script = repo / "scripts" / "build_ntfs3g_android.sh"
+        self.assertTrue(script.is_file())
+        subprocess.run(["bash", "-n", str(script)], check=True)
+        text = script.read_text(encoding="utf-8")
+        for expected in (
+            'NTFS3G_VERSION="2022.10.3"',
+            'NTFS3G_SHA256="f20e36ee68074b845e3629e6bced4706ad053804cbaf062fbae60738f854170c"',
+            "--with-fuse=internal",
+            "--disable-mtab",
+            "--disable-plugins",
+            "--enable-really-static",
+        ):
+            self.assertIn(expected, text)
 
 
 if __name__ == "__main__":

@@ -145,9 +145,10 @@ pub struct BackupTask {
     pub ownership: Ownership,
     pub compress: bool,
     pub verify: bool,
-    /// The mount the place is, when it is shown read-only and so is made
-    /// writable for the backup, and read-only again after: a USB drive.
-    pub remount: Option<PathBuf>,
+    /// The mounted USB partition the backup targets, when shown read-only and
+    /// so made writable for the backup and read-only again after (supports both
+    /// kernel filesystems and FUSE `ntfs-3g`).
+    pub remount: Option<skyward_block::usb::MountedPart>,
     /// When the backup is made, in Unix seconds, the phone by its
     /// codename, and the system it runs, by its version and by the
     /// Android it is.
@@ -178,7 +179,7 @@ pub struct RestoreTask {
 }
 
 pub enum Task {
-    Backup(BackupTask),
+    Backup(Box<BackupTask>),
     Restore(RestoreTask),
 }
 
@@ -266,7 +267,7 @@ impl Worker {
                 teller.tell(event);
             };
             let ended = match task {
-                Task::Backup(t) => backup(t, &extra_fstab, &tell, &stop).map(|(folder, unread)| End::Saved { folder, unread }),
+                Task::Backup(t) => backup(*t, &extra_fstab, &tell, &stop).map(|(folder, unread)| End::Saved { folder, unread }),
                 Task::Restore(t) => restore(t, &tell, &stop).map(|unmade| End::Restored { unmade }),
             };
             let end = match ended {
@@ -515,8 +516,8 @@ fn backup(t: BackupTask, extra_fstab: &[ExtraFstabPart], tell: &dyn Fn(Event), c
         return Err(Refusal::Room { needed, free }.into());
     }
     tell(Event::Plan(plan.iter().map(|(_, name, _, size)| (name.clone(), *size)).collect()));
-    if let Some(at) = &t.remount {
-        mount::remount_writable(at, true)?;
+    if let Some(part) = &t.remount {
+        part.set_writable(true)?;
     }
     let folder = t.into.join(&t.stamp);
     let made = (|| -> Result<Vec<Unread>> {
@@ -593,8 +594,8 @@ fn backup(t: BackupTask, extra_fstab: &[ExtraFstabPart], tell: &dyn Fn(Event), c
         },
         other => other,
     };
-    let left_out = if let Some(at) = &t.remount {
-        let read_only = mount::remount_writable(at, false);
+    let left_out = if let Some(part) = &t.remount {
+        let read_only = part.set_writable(false);
         let left_out = made?;
         read_only?;
         left_out
